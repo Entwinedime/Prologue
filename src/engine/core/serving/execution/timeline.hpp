@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <queue>
 #include <set>
@@ -51,7 +54,7 @@ public:
     std::size_t defer();
     void resolve(std::size_t event, std::span<const std::size_t> sources, Relation relation = Relation::Communication,
                  std::optional<TimeWindow> window = {}, ServiceDuration service_ns = 0);
-    void retain(std::set<std::size_t> external);
+    void retain(std::span<const std::size_t> events);
     bool done() const;
     std::int64_t now_ns() const;
     std::size_t work_count() const;
@@ -75,6 +78,7 @@ private:
         std::optional<std::int64_t> completed_ns;
         std::optional<std::int64_t> latest_ns;
         bool activated = false;
+        bool retained = false;
         std::vector<Dependency> next;
         std::vector<Wait> waits;
         std::vector<std::size_t> enqueues;
@@ -86,12 +90,35 @@ private:
         std::size_t pending;
     };
 
+    class Events {
+    public:
+        void append(std::size_t identity, Event event);
+        const Event * find(std::size_t identity) const;
+        Event * find(std::size_t identity) { return const_cast<Event *>(std::as_const(*this).find(identity)); }
+        const Event & at(std::size_t identity) const;
+        Event & at(std::size_t identity);
+        void retire(std::size_t identity);
+
+    private:
+        static constexpr std::size_t block_size = 256;
+        static constexpr std::size_t reclamation_batch = 4096;
+        struct Block {
+            std::array<Event, block_size> records;
+            std::bitset<block_size> live;
+            std::size_t occupied = 0;
+        };
+
+        std::vector<std::unique_ptr<Block>> blocks_;
+        std::vector<std::size_t> retired_;
+    };
+
     void connect(std::size_t source, std::size_t target, std::int64_t delay_ns, Relation relation,
                  std::optional<std::size_t> activation = {});
     void schedule(std::size_t event);
 
     std::vector<Resource> resources_;
-    std::unordered_map<std::size_t, Event> events_;
+    Events events_;
+    std::vector<std::size_t> completed_events_;
     std::unordered_map<std::size_t, Command> commands_;
     std::size_t next_event_ = 0;
     std::size_t next_command_ = 0;

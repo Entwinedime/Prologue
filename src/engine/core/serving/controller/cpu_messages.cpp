@@ -71,10 +71,11 @@ ServiceDuration CpuMessages::estimate(const Endpoint & owner, const nlohmann::js
 CpuMessages::Service CpuMessages::service(const nlohmann::json & key, const Endpoint & endpoint,
                                          const nlohmann::json & execution, bool posting, std::optional<std::size_t> prerequisite) {
     const auto & resource = actors_.at(endpoint.group).control;
-    ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, execution.at("work"),
+    ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, std::make_shared<const nlohmann::json>(execution.at("work")),
                     {{ "cpu_protocol", {{ "key", key }, { "descriptor", endpoint.descriptor }, { "execution", execution }} }}, {} };
     CoarseGraph graph;
-    graph.environment = nlohmann::json::object();
+    static const auto environment = std::make_shared<const nlohmann::json>(nlohmann::json::object());
+    graph.environment = environment;
     graph.resources.push_back(resource);
     const auto finish = posting ? 2U : 1U;
     graph.scopes.push_back({ std::move(info), {
@@ -277,17 +278,15 @@ std::vector<std::pair<std::size_t, nlohmann::json>> CpuMessages::take_replies() 
     return replies;
 }
 
-std::set<std::size_t> CpuMessages::retained_events() const {
-    std::set<std::size_t> events;
+void CpuMessages::append_retained_events(std::vector<std::size_t> & events) const {
     for (const auto & [_, message] : messages_) {
         for (const auto & endpoint : message.endpoints) {
             if (!endpoint) continue;
             for (const auto event : { endpoint->entered, endpoint->posted, endpoint->returned, endpoint->wait_return, endpoint->ready_event }) {
-                if (event) events.insert(*event);
+                if (event) events.push_back(*event);
             }
         }
     }
-    return events;
 }
 
 bool CpuMessages::shutdown_ready() const {

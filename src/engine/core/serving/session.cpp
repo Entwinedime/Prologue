@@ -4,11 +4,12 @@
 #include "core/serving/service_times.hpp"
 #include "core/templates/library.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,7 +35,10 @@ nlohmann::json ServingSession::run() {
     std::map<std::string, std::size_t> actions;
     std::size_t event_count = 0;
     std::vector<TemplateInterval> origins;
+    std::vector<std::string_view> live_bindings;
+    std::vector<std::size_t> retained;
     auto outputs = nlohmann::json::array();
+    const auto no_bindings = nlohmann::json::object();
     bool plan = true;
 
     while (!control_.done() || !timeline_.done()) {
@@ -48,7 +52,9 @@ nlohmann::json ServingSession::run() {
             auto & participant = participants_.at(action->task.group);
             const auto supplied = times_.action_input(*action);
             const auto * native_bindings = supplied ? supplied->bindings() : nullptr;
-            const auto bindings = native_bindings ? *native_bindings : action->work.value("bindings", nlohmann::json::object());
+            const auto inferred = action->work.find("bindings");
+            const auto & bindings = native_bindings ? *native_bindings
+                : inferred == action->work.end() ? no_bindings : *inferred;
             const auto graph = participant.graphs.build(*action, bindings, times_.modeled() ? &origins : nullptr);
 
             // Resolve all service times before this action can commit any events or dependency bindings.
@@ -73,12 +79,14 @@ nlohmann::json ServingSession::run() {
         if (planning) {
 
             // A consumer can retain another participant's signal or value; owners prune against all live references.
-            std::set<std::string> bindings;
-            for (const auto & [_, participant] : participants_) bindings.merge(participant.graphs.retained_bindings());
-            auto retained = communication.retained_events();
-            retained.merge(control_.retained_events());
-            for (auto & [_, participant] : participants_) { retained.merge(participant.dependencies.retain(bindings, timeline_)); }
-            timeline_.retain(std::move(retained));
+            for (const auto & [_, participant] : participants_) participant.graphs.append_retained_bindings(live_bindings);
+            std::ranges::sort(live_bindings);
+            communication.append_retained_events(retained);
+            control_.append_retained_events(retained);
+            for (auto & [_, participant] : participants_) participant.dependencies.retain(live_bindings, timeline_, retained);
+            timeline_.retain(retained);
+            live_bindings.clear();
+            retained.clear();
         }
         const auto wakeup = control_.next_wakeup_ns(timeline_.now_ns());
         const auto completion = timeline_.advance(wakeup);

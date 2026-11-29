@@ -1,9 +1,9 @@
 #include "core/serving/execution/timeline.hpp"
 
+#include "core/graph/dependency_order.hpp"
+
 #include <algorithm>
 #include <limits>
-#include <map>
-#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -12,25 +12,28 @@ namespace {
 
 class SubmissionRoots {
 public:
-    explicit SubmissionRoots(const std::map<std::size_t, std::vector<std::size_t>> & incoming) : incoming_(incoming) {}
+    explicit SubmissionRoots(const EventAdjacency & incoming) : incoming_(incoming), roots_(incoming.size()) {}
 
-    const std::set<std::size_t> & at(std::size_t event) {
-        const auto [entry, inserted] = roots_.try_emplace(event);
-        if (!inserted) return entry->second;
-        const auto parents = incoming_.find(event);
-        if (parents == incoming_.end()) entry->second.insert(event);
+    const std::vector<std::size_t> & at(std::size_t event) {
+        auto & result = roots_[event];
+        if (!result.empty()) return result;
+        const auto parents = incoming_[event];
+        if (parents.empty()) result.push_back(event);
         else {
-            for (const auto parent : parents->second) {
+            for (const auto parent : parents) {
                 const auto & roots = at(parent);
-                entry->second.insert(roots.begin(), roots.end());
+                result.insert(result.end(), roots.begin(), roots.end());
             }
+            std::ranges::sort(result);
+            const auto duplicates = std::ranges::unique(result);
+            result.erase(duplicates.begin(), duplicates.end());
         }
-        return entry->second;
+        return result;
     }
 
 private:
-    const std::map<std::size_t, std::vector<std::size_t>> & incoming_;
-    std::map<std::size_t, std::set<std::size_t>> roots_;
+    const EventAdjacency & incoming_;
+    std::vector<std::vector<std::size_t>> roots_;
 };
 
 std::int64_t after(std::int64_t time_ns, std::int64_t delay_ns) {
@@ -46,6 +49,48 @@ Timeline::Timeline(std::vector<Resource> resources, ExecutionObserver * observer
       queued_(resources_.size()),
       completed_commands_(resources_.size()),
       observer_(observer) {}
+
+void Timeline::Events::append(std::size_t identity, Event event) {
+    const auto block_index = identity / block_size;
+    const auto slot = identity % block_size;
+    if (block_index == blocks_.size()) blocks_.push_back(nullptr);
+    auto & block = blocks_[block_index];
+    if (!block) block = std::make_unique<Block>();
+    block->records[slot] = std::move(event);
+    block->live.set(slot);
+    ++block->occupied;
+}
+
+const Timeline::Event * Timeline::Events::find(std::size_t identity) const {
+    const auto block = identity / block_size;
+    const auto slot = identity % block_size;
+    if (block >= blocks_.size() || !blocks_[block] || !blocks_[block]->live[slot]) return nullptr;
+    return &blocks_[block]->records[slot];
+}
+
+const Timeline::Event & Timeline::Events::at(std::size_t identity) const {
+    const auto * event = find(identity);
+    if (!event) throw std::out_of_range("execution event is no longer live");
+    return *event;
+}
+
+Timeline::Event & Timeline::Events::at(std::size_t identity) {
+    return const_cast<Event &>(std::as_const(*this).at(identity));
+}
+
+void Timeline::Events::retire(std::size_t identity) {
+    // Drop visibility at the original boundary and release storage in bounded batches.
+    blocks_[identity / block_size]->live.reset(identity % block_size);
+    retired_.push_back(identity);
+    if (retired_.size() < reclamation_batch) return;
+
+    for (const auto retired : retired_) {
+        auto & block = blocks_[retired / block_size];
+        if (--block->occupied == 0) block.reset();
+        else block->records[retired % block_size] = Event{};
+    }
+    retired_.clear();
+}
 
 std::vector<std::int64_t> Timeline::replay(std::span<const std::int64_t> releases_ns, std::span<const TimedDependency> dependencies) {
     Timeline timeline({}, nullptr);
@@ -70,6 +115,7 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     const auto & boundaries = timing.boundaries;
     if (work_ns.size() != graph.work.size()) throw std::invalid_argument("execution requires one service duration or completion condition per work interval");
     std::vector<std::size_t> resources;
+    resources.reserve(graph.resources.size());
     for (const auto & resource : graph.resources) {
         const auto found = std::ranges::find(resources_, resource);
         if (found == resources_.end()) throw std::invalid_argument("action uses an undeclared execution resource");
@@ -79,48 +125,53 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
         if (duration && *duration < 0) throw std::invalid_argument("service duration must be nonnegative nanoseconds");
     }
     for (const auto & input : inputs) {
-        if (!events_.contains(input.source) || input.target >= graph.events.size()) throw std::invalid_argument("undefined invocation input boundary");
+        if (!events_.find(input.source) || input.target >= graph.events.size()) throw std::invalid_argument("undefined invocation input boundary");
     }
-    std::map<std::size_t, const BoundaryCondition *> conditions;
+    std::vector<const BoundaryCondition *> conditions(boundaries.empty() ? 0 : graph.events.size());
     for (const auto & boundary : boundaries) {
         if (boundary.event >= graph.events.size() || (!boundary.window && !boundary.source_event))
             throw std::invalid_argument("invalid invocation boundary condition");
         if (const auto & window = boundary.window; window && (window->begin_ns < 0 || window->end_ns < std::max(now_ns_, window->begin_ns)))
             throw std::invalid_argument("invalid completion window for event " + std::to_string(boundary.event)
                                         + " at submission " + std::to_string(now_ns_));
-        if (!conditions.emplace(boundary.event, &boundary).second) throw std::invalid_argument("duplicate invocation boundary condition");
+        if (std::exchange(conditions[boundary.event], &boundary)) throw std::invalid_argument("duplicate invocation boundary condition");
     }
 
     for (std::size_t index = 0; index < graph.work.size(); ++index) {
         if (work_ns[index]) continue;
-        const auto finish = conditions.find(graph.work[index].finish);
-        if (finish == conditions.end() || !finish->second->window)
+        const auto * finish = conditions.empty() ? nullptr : conditions[graph.work[index].finish];
+        if (!finish || !finish->window)
             throw std::invalid_argument("missing service cost and completion condition for work " + std::to_string(index)
                                         + " in scope " + std::to_string(graph.work[index].scope));
     }
 
-    std::map<std::size_t, std::vector<std::size_t>> launches;
+    std::vector<EventAdjacency::Edge> submissions;
     for (const auto & edge : graph.edges) {
-        if (edge.kind == Relation::Submission) launches[edge.target].push_back(edge.source);
+        if (edge.kind == Relation::Submission) submissions.emplace_back(edge.target, edge.source);
     }
-    std::map<std::size_t, std::set<std::size_t>> finishes;
+    const auto launch_events = submissions.empty() ? 0 : graph.events.size();
+    const EventAdjacency launches(launch_events, std::move(submissions));
+    std::vector<std::optional<std::size_t>> finishes(launch_events);
     for (const auto & work : graph.work) {
         if (resources_[resources[work.resource]].kind != ResourceKind::Stream) continue;
-        if (!launches.contains(work.start)) throw std::invalid_argument("device work has no explicit submission boundary");
-        finishes[work.start].insert(work.finish);
+        if (launch_events == 0 || launches[work.start].empty()) throw std::invalid_argument("device work has no explicit submission boundary");
+        finishes[work.start] = work.finish;
     }
 
     // Check execution inputs before publishing boundaries; graph construction already established structural validity.
     const auto offset = next_event_;
     std::vector<std::size_t> identities;
+    identities.reserve(graph.events.size());
     for (const auto & event : graph.events) {
         identities.push_back(next_event_);
-        events_.emplace(next_event_++, Event{ resources[event.resource], 0, 0, now_ns_, {}, {}, false, {}, {}, {} });
+        events_.append(next_event_++, Event{ resources[event.resource], 0, 0, now_ns_, {}, {}, false, false, {}, {}, {} });
     }
     unfinished_ += graph.events.size();
     work_count_ += graph.work.size();
     if (observer_) observer_->inserted(graph, identities, timing, now_ns_);
-    for (const auto & [event, boundary] : conditions) {
+    for (std::size_t event = 0; event < conditions.size(); ++event) {
+        const auto * boundary = conditions[event];
+        if (!boundary) continue;
         if (const auto & window = boundary->window) {
             auto & node = events_.at(offset + event);
             node.ready_ns = std::max(now_ns_, window->begin_ns);
@@ -152,7 +203,8 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
         has_next[work.start] = true;
     }
     SubmissionRoots origins(launches);
-    for (const auto & [target, _] : launches) {
+    for (std::size_t target = 0; target < launches.size(); ++target) {
+        if (launches[target].empty()) continue;
         const auto resource = resources[graph.events[target].resource];
         if (resources_[resource].kind != ResourceKind::Stream) continue;
 
@@ -160,13 +212,9 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
         const auto & enqueues = origins.at(target);
 
         // Fences and event records are commands too, even when they carry no timed work.
-        auto & completions = finishes[target];
-        if (completions.empty()) completions.insert(target);
-        for (const auto finish : completions) {
-            const auto command = next_command_++;
-            commands_.emplace(command, Command{ resource, offset + finish, enqueues.size() });
-            for (const auto enqueue : enqueues) events_.at(offset + enqueue).enqueues.push_back(command);
-        }
+        const auto command = next_command_++;
+        commands_.emplace(command, Command{ resource, offset + finishes[target].value_or(target), enqueues.size() });
+        for (const auto enqueue : enqueues) events_.at(offset + enqueue).enqueues.push_back(command);
     }
     for (const auto & scope : graph.scopes) {
         for (const auto & port : scope.ports) {
@@ -215,7 +263,7 @@ std::size_t Timeline::defer() {
     const auto event = next_event_++;
 
     // External completions have causal dependencies but occupy no device queue or CPU thread.
-    events_.emplace(event, Event{ {}, 1, 1, now_ns_, {}, {}, false, {}, {}, {} });
+    events_.append(event, Event{ {}, 1, 1, now_ns_, {}, {}, false, false, {}, {}, {} });
     ++unfinished_;
     return event;
 }
@@ -227,7 +275,7 @@ void Timeline::resolve(std::size_t event, std::span<const std::size_t> sources, 
     if ((service_ns && *service_ns < 0) || (!service_ns && !window))
         throw std::invalid_argument("external service requires nonnegative nanoseconds or an explicit completion window");
     for (const auto source : sources) {
-        if (!events_.contains(source) || source == event) throw std::invalid_argument("invalid cross-action communication input");
+        if (!events_.find(source) || source == event) throw std::invalid_argument("invalid cross-action communication input");
     }
     if (window) {
         if (window->begin_ns < 0 || window->end_ns < window->begin_ns || target.latest_ns)
@@ -267,9 +315,9 @@ std::optional<EventCompletion> Timeline::advance(std::optional<std::int64_t> unt
             return std::nullopt;
         }
         ready_.pop();
-        const auto found = events_.find(identity);
-        if (found == events_.end()) continue;
-        auto & event = found->second;
+        auto * found = events_.find(identity);
+        if (!found) continue;
+        auto & event = *found;
         if (event.completed_ns || event.pending != 0 || event.ready_ns != time_ns) continue;
         now_ns_ = time_ns;
         if (!event.activated) {
@@ -297,6 +345,7 @@ std::optional<EventCompletion> Timeline::advance(std::optional<std::int64_t> unt
         }
 
         event.completed_ns = time_ns;
+        completed_events_.push_back(identity);
         --unfinished_;
         if (event.resource && queued_[*event.resource].erase(identity)) completed_commands_[*event.resource] = identity;
         for (const auto & edge : event.next) {
@@ -319,19 +368,28 @@ bool Timeline::in_flight(std::size_t event) const {
 
     // Physical access histories can outlive the event records for finished work.
     const auto found = events_.find(event);
-    return found != events_.end() && !found->second.completed_ns;
+    return found && !found->completed_ns;
 }
 
-void Timeline::retain(std::set<std::size_t> external) {
+void Timeline::retain(std::span<const std::size_t> retained) {
+    const auto mark = [&](std::size_t identity) {
+        auto * event = events_.find(identity);
+        if (event && event->completed_ns) event->retained = true;
+    };
+    for (const auto identity : retained) mark(identity);
     for (const auto tail : tails_) {
-        if (tail) external.insert(*tail);
+        if (tail) mark(*tail);
     }
     for (const auto completion : completed_commands_) {
-        if (completion) external.insert(*completion);
+        if (completion) mark(*completion);
     }
 
     // Owners keep data and unmatched protocol boundaries; unfinished events still own their outgoing dependencies.
-    std::erase_if(events_, [&](const auto & entry) { return entry.second.completed_ns && !external.contains(entry.first); });
+    std::erase_if(completed_events_, [&](const auto identity) {
+        if (std::exchange(events_.at(identity).retained, false)) return false;
+        events_.retire(identity);
+        return true;
+    });
 }
 
 bool Timeline::done() const { return unfinished_ == 0; }

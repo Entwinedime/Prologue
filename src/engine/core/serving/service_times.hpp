@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <span>
@@ -9,18 +10,30 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/serving/execution/timing.hpp"
+#include "core/contracts/json_io.hpp"
 #include "core/performance/work_costs.hpp"
+#include "core/serving/execution/timing.hpp"
 #include "core/serving/execution_inputs.hpp"
 
 namespace prologue {
 
+class ServiceCosts {
+public:
+    explicit ServiceCosts(const std::filesystem::path & path);
+    bool available() const { return asset_.has_value(); }
+    const WorkCosts & bind(std::size_t source, const nlohmann::json & domain, std::span<const SharedTemplateDefinition> definitions);
+
+private:
+    std::optional<JsonFile> asset_;
+    std::map<std::pair<std::size_t, nlohmann::json>, WorkCosts> models_;
+};
+
 class ServiceTimes {
 public:
-    ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, const nlohmann::json & assets, ExecutionObserver * observer);
+    ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, bool modeled, ExecutionObserver * observer);
 
-    void bind(const std::string & group, nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions);
-    bool modeled() const { return !assets_.is_null(); }
+    void bind(const std::string & group, const WorkCosts & costs);
+    bool modeled() const { return modeled_; }
     ExecutionInputs * conditions() const { return conditions_; }
     std::optional<InvocationInput> action_input(const ServingAction & action);
     GraphTiming action(const ServingAction & action, const CoarseGraph & graph, std::span<const TemplateInterval> origins,
@@ -31,9 +44,9 @@ public:
 private:
     ServiceDuration given_;
     ExecutionInputs * conditions_;
-    const nlohmann::json & assets_;
+    bool modeled_;
     ExecutionObserver * observer_;
-    std::map<std::string, WorkCosts> participants_;
+    std::map<std::string, const WorkCosts *> participants_;
     std::size_t queries_ = 0;
     std::chrono::nanoseconds query_time_{};
 };

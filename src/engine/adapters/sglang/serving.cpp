@@ -30,11 +30,11 @@ namespace prologue::sglang {
 namespace {
 
 struct Participant {
-    Participant(const TemplateLibrary & library, const nlohmann::json & environment, std::vector<Resource> execution_resources, const std::string & group,
+    Participant(const TemplateSelection & selection, const nlohmann::json & environment, std::vector<Resource> execution_resources, const std::string & group,
                 const std::string & instance, const ServingSettings & capacity, std::span<const Request> requests, ResourceObserver * observer)
         : pool(requests.size(), capacity),
           resources(pool),
-          graphs(library, environment, std::move(execution_resources), group, instance),
+          graphs(selection, environment, std::move(execution_resources), group, instance),
           dependencies(pool, resources, requests, observer) {}
 
     KvPool pool;
@@ -45,13 +45,13 @@ struct Participant {
 
 } // namespace
 
-nlohmann::json serve(const std::map<std::size_t, TemplateLibrary> & libraries, const nlohmann::json & task,
-                     const nlohmann::json & timing, const nlohmann::json & costs, ControlPeer & peer, ExecutionObserver * execution_observer,
+nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & task,
+                     const nlohmann::json & timing, ServiceCosts & costs, ControlPeer & peer, ExecutionObserver * execution_observer,
                      ResourceObserver * resource_observer, ControlObserver * control_observer) {
     const auto & workload = task.at("workload");
     auto requests = Request::read(workload.at("requests"));
     const auto given = task.contains("given_work_ns");
-    if (given + !timing.is_null() + !costs.is_null() != 1)
+    if (given + !timing.is_null() + costs.available() != 1)
         throw std::invalid_argument("expected exactly one serving timing source");
 
     ServiceDuration duration;
@@ -61,7 +61,7 @@ nlohmann::json serve(const std::map<std::size_t, TemplateLibrary> & libraries, c
     }
     std::optional<ExecutionInputs> inputs;
     if (!timing.is_null()) inputs.emplace(timing, control_observer);
-    ServiceTimes service_times(duration, inputs ? &*inputs : nullptr, costs, execution_observer);
+    ServiceTimes service_times(duration, inputs ? &*inputs : nullptr, costs.available(), execution_observer);
     const nlohmann::json empty;
     const auto & ingress = timing.is_null() ? empty : timing.at("ingress");
     if (!ingress.is_null() && !ingress.is_object()) throw std::invalid_argument("ingress must be an instance mapping");
@@ -105,7 +105,8 @@ nlohmann::json serve(const std::map<std::size_t, TemplateLibrary> & libraries, c
             const auto group = binding.at("id").get<std::string>();
             if (group.empty() || participants.contains(group)) throw std::invalid_argument("serving participant identities must be unique and nonempty");
             const auto template_source = binding.at("template").get<std::size_t>();
-            const auto & library = libraries.at(template_source);
+            const auto & selection = selections.get(template_source);
+            const auto & library = selection.library();
             const auto & environment = binding.at("environment");
             const auto & parallel = environment.at("parallel");
 
@@ -152,11 +153,12 @@ nlohmann::json serve(const std::map<std::size_t, TemplateLibrary> & libraries, c
             auto & participant =
                 *participants
                      .emplace(group,
-                              std::make_unique<Participant>(library, environment, std::move(local_resources), group, id, capacity, requests, resource_observer))
+                              std::make_unique<Participant>(selection, environment, std::move(local_resources), group, id, capacity, requests, resource_observer))
                      .first->second;
             instance.participants.push_back({ group, static_cast<std::size_t>(rank), control_thread,
                                                participant.resources, participant.graphs, participant.dependencies });
-            if (service_times.modeled()) service_times.bind(group, NativeTemplates::domain(environment), library.definitions);
+            if (service_times.modeled())
+                service_times.bind(group, costs.bind(template_source, NativeTemplates::domain(environment), library.definitions));
             execution.emplace(group, ServingParticipant{ participant.graphs, participant.dependencies });
         }
         if ((tp == 0 || ranks.size() % static_cast<std::size_t>(tp) != 0 || ranks.size() / static_cast<std::size_t>(tp) != static_cast<std::size_t>(pp))

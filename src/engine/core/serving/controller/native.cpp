@@ -86,7 +86,7 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
     std::map<std::string, std::string> ingress_groups;
     while (idle_.size() != groups_.size()) {
         const auto call = receive_call();
-        if (call.at("kind") == "waiting") {
+        if (!call) {
 
             // Pipeline peers can wait for their next metadata round while each ingress is already parked at idle.
             if (initialized && ingress_groups.size() == inputs_.size() && std::ranges::all_of(ingress_groups, [&](const auto & entry) {
@@ -98,7 +98,7 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
             for (const auto & [name, _] : idle_) observed.push_back(name);
             throw std::logic_error("native priming stopped: " + nlohmann::json{ { "observed_idle", observed } }.dump());
         }
-        const auto & message = call.at("message");
+        const auto & message = call->at("message");
         const auto kind = message.at("kind").get<std::string>();
         if (kind == "ready") {
             initialized = true;
@@ -106,7 +106,7 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
         }
 
         const auto & name = message.at("group").get_ref<const std::string &>();
-        const auto identity = call.at("id").get<std::size_t>();
+        const auto identity = call->at("id").get<std::size_t>();
         if (cpu_call(identity, name, message)) continue;
         if (kind == "idle") {
             reach_idle(name, identity, message.at("waiting").get<bool>());
@@ -134,23 +134,39 @@ bool NativeController::cpu_call(std::size_t call, const std::string & group, con
 }
 
 bool NativeController::release_cpu() {
-    const auto replies = cpu_.take_replies();
-    for (const auto & [call, result] : replies) reply(call, result);
+    auto replies = cpu_.take_replies();
+    for (auto & [call, result] : replies) reply(call, std::move(result));
     return !replies.empty();
 }
 
-nlohmann::json NativeController::receive_call() {
-    peer_.send({
-        { "kind", "poll" }
-    });
-    return peer_.receive();
+std::optional<nlohmann::json> NativeController::receive_call() {
+    if (std::exchange(peer_waiting_, false)) return std::nullopt;
+    send_turn(true);
+    auto message = peer_.receive();
+    if (message.at("kind") == "control_failure") throw std::runtime_error(message.at("error").get<std::string>());
+    if (message.at("kind") == "waiting") return std::nullopt;
+
+    peer_waiting_ = message.value("waiting", false);
+    return message;
 }
 
-void NativeController::reply(std::size_t call, const nlohmann::json & result) {
-    peer_.send({
-        {  "reply",   call },
-        { "result", result }
-    });
+void NativeController::send_turn(bool next) {
+    if (!next && !reply_) return;
+    nlohmann::json turn{ { "kind", "turn" }, { "next", next } };
+    if (reply_) {
+        turn["reply"] = reply_->first;
+        turn["result"] = std::move(reply_->second);
+        reply_.reset();
+    }
+    peer_.send(turn);
+}
+
+void NativeController::reply(std::size_t call, nlohmann::json result) {
+
+    // Only the final reply can carry the next turn without overtaking earlier replies.
+    peer_waiting_ = false;
+    send_turn(false);
+    reply_.emplace(call, std::move(result));
 }
 
 void NativeController::reach_idle(const std::string & group, std::size_t call, bool waiting) {
@@ -180,10 +196,10 @@ std::optional<ServingAction> NativeController::plan(std::int64_t now_ns) {
         resolve_notifications();
         flush_inputs(now_ns);
 
-        const auto call = receive_call();
-        if (call.at("kind") == "waiting") {
+        auto call = receive_call();
+        if (!call) {
             if (!try_shutdown()) return std::nullopt;
-        } else if (auto action = handle_message(call, now_ns)) {
+        } else if (auto action = handle_message(std::move(*call), now_ns)) {
             return action;
         }
     }
@@ -262,6 +278,7 @@ bool NativeController::try_shutdown() {
     if (!cpu_.shutdown_ready()) return false;
 
     // All native actors are suspended after serving cleanup, and no execution work can still release a caller.
+    send_turn(false);
     peer_.send({ { "kind", "shutdown" } });
     for (auto & [_, input] : inputs_) input.call.reset();
     idle_.clear();
@@ -276,12 +293,14 @@ void NativeController::receive_input(std::size_t identity, const std::string & n
     input.in_flow = message.at("in_flow").get<bool>();
     const auto & context = message.at("context");
     if (!context.is_object()) throw std::invalid_argument("native input read requires its entering logical context");
-    std::set<std::string> received;
-    for (const auto request : input.delivery.delivered()) received.insert(requests_[request].id);
-
-    // Equal empty queues before and after a workload are different read states; reuse the delivery owner's history.
-    input.identity = { { "instance", instances_.at(name) }, { "context", context }, { "received", received } };
     auto * observed = times_.conditions();
+    if (observed || control_observer_) {
+        std::set<std::string> received;
+        for (const auto request : input.delivery.delivered()) received.insert(requests_[request].id);
+
+        // Only measured input matching needs to distinguish empty queues with different arrival histories.
+        input.identity = { { "instance", instances_.at(name) }, { "context", context }, { "received", received } };
+    }
     const auto condition = observed ? observed->input(name, input.identity, input.in_flow) : std::nullopt;
     if (condition) {
         input.return_ns = std::max(now_ns, condition->begin_ns);
@@ -316,11 +335,11 @@ void NativeController::declare_notification(std::size_t identity, const std::str
     pending_notices_.insert(event);
 }
 
-std::optional<ServingAction> NativeController::handle_message(const nlohmann::json & call, std::int64_t now_ns) {
-    const auto & message = call.at("message");
+std::optional<ServingAction> NativeController::handle_message(nlohmann::json && call, std::int64_t now_ns) {
+    auto & message = call.at("message");
     const auto identity = call.at("id").get<std::size_t>();
-    const auto kind = message.at("kind").get<std::string>();
-    const auto name = message.at("group").get<std::string>();
+    const auto & kind = message.at("kind").get_ref<const std::string &>();
+    const auto & name = message.at("group").get_ref<const std::string &>();
     if (cpu_call(identity, name, message)) return std::nullopt;
     if (kind == "input") {
         receive_input(identity, name, message, now_ns);
@@ -393,7 +412,7 @@ std::optional<ServingAction> NativeController::handle_message(const nlohmann::js
             };
 
         // Describing a result neither submits graph work nor consumes pending resource changes.
-        reply(identity, result);
+        reply(identity, std::move(result));
         return std::nullopt;
     }
     if (kind == "stopped") {
@@ -413,8 +432,8 @@ std::optional<ServingAction> NativeController::handle_message(const nlohmann::js
         ServingAction action{
             { name, next_action_++ },
             message.at("action").get<std::string>(),
-            message.at("condition"), read_parameters(message.at("parameters")),
-            message.at("work"),      message.at("outputs")
+            std::move(message.at("condition")), read_parameters(message.at("parameters")),
+            std::move(message.at("work")),      std::move(message.at("outputs"))
         };
         if (action.name.empty() || !action.condition.is_object() || !action.work.is_object() || !action.outputs.is_array())
             throw std::invalid_argument("native action has an incomplete declaration");
@@ -521,16 +540,15 @@ void NativeController::release_notifications(std::size_t request) {
     });
 }
 
-std::set<std::size_t> NativeController::retained_events() const {
-    auto events = cpu_.retained_events();
+void NativeController::append_retained_events(std::vector<std::size_t> & events) const {
+    cpu_.append_retained_events(events);
     for (const auto & [_, read] : pending_reads_) {
-        events.insert(read.boundary);
-        events.insert(read.caller_returned);
+        events.push_back(read.boundary);
+        events.push_back(read.caller_returned);
     }
 
     // Retain notifications while their request is live, including later registrations by another participant.
-    for (const auto & [event, _] : notices_) events.insert(event);
-    return events;
+    for (const auto & [event, _] : notices_) events.push_back(event);
 }
 
 bool NativeController::notify(std::size_t event) {
@@ -607,7 +625,7 @@ void NativeController::finish(const ServingAction & action, std::size_t returned
         returned["read_boundary"] = returned_event;
     }
     if (control_observer_) returned["observation"] = returned_event;
-    reply(call, returned);
+    reply(call, std::move(returned));
     running_calls_.erase(action.task);
 }
 

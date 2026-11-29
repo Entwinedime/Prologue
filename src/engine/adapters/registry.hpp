@@ -13,6 +13,8 @@ class ControlPeer;
 class ExecutionObserver;
 class ResourceObserver;
 class ControlObserver;
+class ServiceCosts;
+class TemplateSelections;
 
 // Worker-specific state and placement bind a selected local frame to its target.
 class LocalWorkerBindings {
@@ -29,7 +31,7 @@ struct Framework {
     nlohmann::json (*domain)(const nlohmann::json &);
     nlohmann::json (*link)(std::map<std::size_t, TemplateLibrary> &);
     std::unique_ptr<LocalWorkerBindings> (*local_bindings)(const TemplateLibrary &, const nlohmann::json &);
-    nlohmann::json (*serve)(const std::map<std::size_t, TemplateLibrary> &, const nlohmann::json &, const nlohmann::json &, const nlohmann::json &,
+    nlohmann::json (*serve)(TemplateSelections &, const nlohmann::json &, const nlohmann::json &, ServiceCosts &,
                   ControlPeer &, ExecutionObserver *, ResourceObserver *, ControlObserver *);
 };
 

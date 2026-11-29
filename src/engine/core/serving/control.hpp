@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "core/contracts/serving.hpp"
 #include "core/graph/types.hpp"
@@ -26,7 +26,7 @@ public:
 
     // An observed device boundary can wake polling even when no CPU action returns.
     virtual bool notify(std::size_t event) = 0;
-    virtual std::set<std::size_t> retained_events() const = 0;
+    virtual void append_retained_events(std::vector<std::size_t> & events) const = 0;
 
     virtual std::optional<std::int64_t> next_wakeup_ns(std::int64_t now_ns) const = 0;
     virtual bool done() const = 0;

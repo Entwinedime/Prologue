@@ -10,13 +10,13 @@
 
 namespace prologue::sglang {
 
-NativeActionGraphs::NativeActionGraphs(const TemplateLibrary & library, nlohmann::json environment, std::vector<Resource> resources, std::string group,
+NativeActionGraphs::NativeActionGraphs(const TemplateSelection & selection, nlohmann::json environment, std::vector<Resource> resources, std::string group,
                                        std::string instance)
-    : library_(library),
-      selection_(library),
-      environment_(std::move(environment)),
+    : library_(selection.library()),
+      selection_(selection),
+      environment_(std::make_shared<const nlohmann::json>(std::move(environment))),
       resources_(std::move(resources)),
-      worker_(library_, environment_),
+      worker_(library_, *environment_),
       group_(std::move(group)),
       instance_(std::move(instance)) {}
 
@@ -130,8 +130,8 @@ CoarseGraph NativeActionGraphs::build(const ServingAction & action, const nlohma
 
     const auto live = action.work.at("live_batches").get<std::set<std::size_t>>();
     std::erase_if(batches_, [&](const auto & batch) { return !live.contains(batch.first); });
-    GraphInvocation call{ action.name,  entry.condition, action.parameters,
-                          resources_,   std::move(graph_work), group_ + "/action/" + std::to_string(action.task.sequence),
+    GraphInvocation call{ action.parameters, resources_, std::make_shared<const nlohmann::json>(std::move(graph_work)),
+                          group_ + "/action/" + std::to_string(action.task.sequence),
                           environment_, library_.domain, {} };
     if (!state_inputs.empty()) {
         for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, state_inputs.at(name));
@@ -170,14 +170,13 @@ CoarseGraph NativeActionGraphs::build(const ServingAction & action, const nlohma
     return graph;
 }
 
-std::set<std::string> NativeActionGraphs::retained_bindings() const {
-    auto result = signals_;
-    result.insert(values_.begin(), values_.end());
+void NativeActionGraphs::append_retained_bindings(std::vector<std::string_view> & bindings) const {
+    bindings.insert(bindings.end(), signals_.begin(), signals_.end());
+    bindings.insert(bindings.end(), values_.begin(), values_.end());
     for (const auto & [_, fields] : batches_) {
-        for (const auto & [name, value] : fields) result.insert(value.identity);
+        for (const auto & [name, value] : fields) bindings.emplace_back(value.identity);
     }
-    for (const auto & [_, value] : buffers_) result.insert(value.identity);
-    return result;
+    for (const auto & [_, value] : buffers_) bindings.emplace_back(value.identity);
 }
 
 } // namespace prologue::sglang

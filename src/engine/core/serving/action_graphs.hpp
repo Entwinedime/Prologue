@@ -1,7 +1,6 @@
 #pragma once
 
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,7 +21,7 @@ public:
     virtual CoarseGraph build(const ServingAction & action, const nlohmann::json & bindings,
                               std::vector<TemplateInterval> * origins) = 0;
     virtual std::map<std::string, TensorLayout> outputs(std::string_view action, const nlohmann::json & condition, const Parameters & parameters) const = 0;
-    virtual std::set<std::string> retained_bindings() const = 0;
+    virtual void append_retained_bindings(std::vector<std::string_view> & bindings) const = 0;
 };
 
 } // namespace prologue

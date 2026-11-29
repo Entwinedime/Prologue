@@ -8,11 +8,21 @@
 
 namespace prologue {
 
-ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, const nlohmann::json & assets, ExecutionObserver * observer)
-    : given_(given), conditions_(conditions), assets_(assets), observer_(observer) {}
+ServiceCosts::ServiceCosts(const std::filesystem::path & path) {
+    if (path.empty()) return;
+    asset_.emplace(path);
+    if (!asset_->root().is_object()) throw std::invalid_argument("cost asset requires an object");
+}
 
-void ServiceTimes::bind(const std::string & group, nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions) {
-    participants_.try_emplace(group, std::move(domain), definitions, assets_);
+const WorkCosts & ServiceCosts::bind(std::size_t source, const nlohmann::json & domain, std::span<const SharedTemplateDefinition> definitions) {
+    return models_.try_emplace({source, domain}, domain, definitions, asset_->root()).first->second;
+}
+
+ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, bool modeled, ExecutionObserver * observer)
+    : given_(given), conditions_(conditions), modeled_(modeled), observer_(observer) {}
+
+void ServiceTimes::bind(const std::string & group, const WorkCosts & costs) {
+    participants_.try_emplace(group, &costs);
 }
 
 std::optional<InvocationInput> ServiceTimes::action_input(const ServingAction & action) {
@@ -28,7 +38,7 @@ GraphTiming ServiceTimes::action(const ServingAction & action, const CoarseGraph
     const auto began = std::chrono::steady_clock::now();
     GraphTiming result;
     try {
-        result = participants_.at(action.task.group).timing(graph, origins, nullptr, observer_ != nullptr);
+        result = participants_.at(action.task.group)->timing(graph, origins, nullptr, observer_ != nullptr);
     } catch (const CostGap & gap) {
         auto details = gap.details();
 
@@ -48,7 +58,7 @@ ServiceDuration ServiceTimes::external(const std::string & group, const nlohmann
     if (given_) return given_;
 
     const auto began = std::chrono::steady_clock::now();
-    const auto duration = participants_.at(group).external(identity, kind, features);
+    const auto duration = participants_.at(group)->external(identity, kind, features);
     query_time_ += std::chrono::steady_clock::now() - began;
     ++queries_;
     return duration;

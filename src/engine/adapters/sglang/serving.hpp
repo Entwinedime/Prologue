@@ -13,13 +13,15 @@ class ControlPeer;
 class ExecutionObserver;
 class ResourceObserver;
 class ControlObserver;
+class ServiceCosts;
+class TemplateSelections;
 
 } // namespace prologue
 
 namespace prologue::sglang {
 
-nlohmann::json serve(const std::map<std::size_t, TemplateLibrary> & libraries, const nlohmann::json & task,
-                     const nlohmann::json & timing, const nlohmann::json & costs, ControlPeer & peer,
+nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & task,
+                     const nlohmann::json & timing, ServiceCosts & costs, ControlPeer & peer,
                      ExecutionObserver * execution = nullptr,
                      ResourceObserver * resources = nullptr, ControlObserver * control = nullptr);
 

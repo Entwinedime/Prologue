@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,7 +35,7 @@ public:
     void call(std::size_t call, const std::string & group, const nlohmann::json & message);
     void notify(std::size_t event);
     std::vector<std::pair<std::size_t, nlohmann::json>> take_replies();
-    std::set<std::size_t> retained_events() const;
+    void append_retained_events(std::vector<std::size_t> & events) const;
     bool shutdown_ready() const;
     nlohmann::json summary() const;
 

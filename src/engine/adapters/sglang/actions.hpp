@@ -18,11 +18,12 @@ namespace prologue::sglang {
 
 class NativeActionGraphs final : public ActionGraphs {
 public:
-    NativeActionGraphs(const TemplateLibrary & library, nlohmann::json environment, std::vector<Resource> resources, std::string group, std::string instance);
+    NativeActionGraphs(const TemplateSelection & selection, nlohmann::json environment, std::vector<Resource> resources,
+                       std::string group, std::string instance);
     CoarseGraph build(const ServingAction & action, const nlohmann::json & bindings,
                       std::vector<TemplateInterval> * origins) override;
     std::map<std::string, TensorLayout> outputs(std::string_view action, const nlohmann::json & condition, const Parameters & parameters) const override;
-    std::set<std::string> retained_bindings() const override;
+    void append_retained_bindings(std::vector<std::string_view> & bindings) const override;
 
 private:
     TemplateEntry select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
@@ -33,8 +34,8 @@ private:
     void bind_buffers(const TemplateFrame & frame, GraphInvocation & call);
 
     const TemplateLibrary & library_;
-    TemplateSelection selection_;
-    nlohmann::json environment_;
+    const TemplateSelection & selection_;
+    std::shared_ptr<const nlohmann::json> environment_;
     std::vector<Resource> resources_;
     WorkerBindings worker_;
     std::string group_;

@@ -117,16 +117,14 @@ nlohmann::json CommunicationLinks::payload_coverage() const {
              { "shape_fields", shape_fields_ }, { "dtype_only_fields", dtype_fields_ } };
 }
 
-std::set<std::size_t> CommunicationLinks::retained_events() const {
-    std::set<std::size_t> retained;
+void CommunicationLinks::append_retained_events(std::vector<std::size_t> & events) const {
     for (const auto & [_, lane] : channels_) {
-        if (lane.tail) retained.insert(*lane.tail);
+        if (lane.tail) events.push_back(*lane.tail);
     }
     for (const auto & [_, exchange] : pending_) {
         for (const auto & [rank, endpoint] : exchange.endpoints)
-            retained.insert(endpoint.collective ? endpoint.collective->ready : endpoint.ready);
+            events.push_back(endpoint.collective ? endpoint.collective->ready : endpoint.ready);
     }
-    return retained;
 }
 
 } // namespace prologue

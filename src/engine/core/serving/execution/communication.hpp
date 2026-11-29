@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -26,7 +25,7 @@ public:
     void insert(const CoarseGraph & graph, std::span<const std::size_t> events,
                 std::span<const ServiceDuration> durations, Timeline & timeline);
     bool empty() const;
-    std::set<std::size_t> retained_events() const;
+    void append_retained_events(std::vector<std::size_t> & events) const;
     nlohmann::json payload_coverage() const;
 
 private:

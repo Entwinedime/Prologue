@@ -28,7 +28,7 @@ std::pair<std::size_t, std::size_t> interval(const CoarseGraph & graph, std::siz
 } // namespace
 
 GraphDependencies::GraphDependencies(KvPool & pool, ResourceService & resources, std::span<const Request> requests, ResourceObserver * observer)
-    : pool_(pool), resources_(resources), observer_(observer) {
+    : pool_(pool), resources_(resources), observer_(observer), pages_(pool.capacity().pages) {
     for (std::size_t index = 0; index < requests.size(); ++index) requests_.emplace(requests[index].id, index);
 }
 
@@ -58,25 +58,20 @@ void GraphDependencies::Contents::commit(const std::set<Access> & accesses, std:
 
     // Merge this invocation's writes once; active completions still gate readers of pending contents.
     std::ranges::sort(initialized);
-    std::vector<std::pair<std::int64_t, std::int64_t>> merged;
+    std::size_t count = 0;
     for (const auto & range : initialized) {
-        if (merged.empty() || merged.back().second < range.first) merged.push_back(range);
-        else merged.back().second = std::max(merged.back().second, range.second);
+        if (count == 0 || initialized[count - 1].second < range.first) initialized[count++] = range;
+        else initialized[count - 1].second = std::max(initialized[count - 1].second, range.second);
     }
-    initialized = std::move(merged);
+    initialized.resize(count);
 }
 
 void GraphDependencies::invalidate(const ResourceChanges & changes, const Timeline & timeline) {
     for (const auto page : changes.returned_pages) {
-        const auto found = pages_.find(page);
-        if (found == pages_.end()) continue;
-
-        auto & layers = found->second;
-        for (auto layer = layers.begin(); layer != layers.end();) {
-            if (layer->second.release(timeline)) layer = layers.erase(layer);
-            else ++layer;
-        }
-        if (layers.empty()) pages_.erase(found);
+        auto & layers = pages_.at(page);
+        bool idle = true;
+        for (auto & contents : layers) idle &= contents.release(timeline);
+        if (idle) layers.clear();
     }
 
     for (const auto slot : changes.returned_slots) {
@@ -88,6 +83,12 @@ void GraphDependencies::invalidate(const ResourceChanges & changes, const Timeli
 void GraphDependencies::invalidate_slot(std::size_t slot, const std::string & field, const Timeline & timeline) {
     const auto found = slots_.find({ slot, field });
     if (found != slots_.end() && found->second.release(timeline)) slots_.erase(found);
+}
+
+GraphDependencies::Contents & GraphDependencies::page_contents(std::size_t page, std::int64_t layer) {
+    auto & contents = pages_.at(page);
+    if (contents.size() < layers_.size()) contents.resize(layers_.size());
+    return contents[layers_.at(layer)];
 }
 
 std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Timeline & timeline, const GraphTiming & timing,
@@ -102,11 +103,20 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
     std::map<std::size_t, std::vector<std::pair<Contents *, Access>>> uninitialized;
     std::map<std::tuple<std::string, std::string, std::int64_t, std::int64_t>, std::vector<KvPageRange>> page_bindings;
     std::map<std::tuple<std::string, std::string, std::string>, std::size_t> state_bindings;
-    std::set<std::tuple<std::size_t, std::size_t, Relation>> dependencies;
+    dependencies_.clear();
+    inputs_.clear();
+
+    // Freeze this invocation's layer positions before its transient map borrows any page contents.
+    for (const auto & scope : graph.scopes) {
+        for (const auto & access : scope.kv_accesses) {
+            auto & layers = pools.at(access.value.pool)->layers_;
+            layers.try_emplace(access.value.layer, layers.size());
+        }
+    }
 
     // Read observations also protect subsequent work after the nonblocking query has consumed its result.
     const auto entered = graph.scopes.front().port("call.enter", Direction::Input).event;
-    for (const auto event : observations_) dependencies.emplace(event, entered, Relation::Observation);
+    for (const auto event : observations_) dependencies_.emplace_back(event, entered, Relation::Observation);
     for (const auto & port : graph.scopes.front().ports) {
         if (port.use != PortUse::Signal) continue;
         std::optional<std::size_t> producer;
@@ -115,7 +125,7 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
         }
         if (port.direction == Direction::Input) {
             if (!producer) throw std::invalid_argument("completion signal has no live producer: " + port.signal);
-            dependencies.emplace(*producer, port.event, Relation::Signal);
+            dependencies_.emplace_back(*producer, port.event, Relation::Signal);
         }
         else if (producer) throw std::invalid_argument("completion signal generation was already published: " + port.signal);
     }
@@ -139,7 +149,7 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
                     const auto producer = values_.find(tensor.storage);
                     if (producer == values_.end() || producer->second.first != tensor.version)
                         throw std::invalid_argument("no producer for target input " + node.info.site + ":" + port.name);
-                    dependencies.emplace(producer->second.second, port.event, Relation::Data);
+                    dependencies_.emplace_back(producer->second.second, port.event, Relation::Data);
                 }
             }
             if (tensor.writer) {
@@ -173,7 +183,7 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
                 if (added) mapping->second = owner.pool_.ranges(owner.requests_.at(region.request), region.begin, region.end);
 
                 for (const auto & range : mapping->second) {
-                    auto & contents = owner.pages_[range.page][access.value.layer];
+                    auto & contents = owner.page_contents(range.page, access.value.layer);
                     const bool write = access.value.access == StateAccess::Write;
                     for (const auto & [begin, end] : access.value.slice.ranges(range.begin, range.end)) {
                         const Access interval{ begin, end, write, access.start, access.finish };
@@ -206,14 +216,14 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
                 }
             }
             for (const auto & [contents, read] : reads) {
-                auto ranges = contents->initialized;
+                ranges_.assign(contents->initialized.begin(), contents->initialized.end());
 
                 for (const auto & access : accesses.at(contents)) {
-                    if (access.write && preceding[access.finish]) ranges.emplace_back(access.begin, access.end);
+                    if (access.write && preceding[access.finish]) ranges_.emplace_back(access.begin, access.end);
                 }
-                std::ranges::sort(ranges);
+                std::ranges::sort(ranges_);
                 auto covered = read.begin;
-                for (const auto & [begin, end] : ranges) {
+                for (const auto & [begin, end] : ranges_) {
                     if (begin > covered) break;
                     covered = std::max(covered, end);
                 }
@@ -232,14 +242,16 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
                 // Equal publications carry the same value; readers and physical reuse still join every pending write.
                 if (access.write && previous.write && access.publication && access.publication == previous.publication) continue;
                 if ((access.write || previous.write) && access.begin < previous.end && previous.begin < access.end)
-                    dependencies.emplace(previous.finish, access.start, Relation::State);
+                    dependencies_.emplace_back(previous.finish, access.start, Relation::State);
             }
         }
     }
-    std::vector<ExecutionInput> inputs;
-    if (external_order) inputs.push_back(*external_order);
-    for (const auto & [source, target, relation] : dependencies) inputs.push_back({ source, target, relation });
-    const auto events = timeline.insert(graph, timing, inputs);
+    std::ranges::sort(dependencies_);
+    const auto duplicates = std::ranges::unique(dependencies_);
+    dependencies_.erase(duplicates.begin(), duplicates.end());
+    if (external_order) inputs_.push_back(*external_order);
+    for (const auto & [source, target, relation] : dependencies_) inputs_.push_back({ source, target, relation });
+    const auto events = timeline.insert(graph, timing, inputs_);
     observations_.clear();
 
     if (observer_) {
@@ -270,20 +282,26 @@ std::optional<std::size_t> GraphDependencies::signal(const std::string & name) c
 
 void GraphDependencies::observe_completion(std::size_t event) { observations_.insert(event); }
 
-std::set<std::size_t> GraphDependencies::retain(const std::set<std::string> & bindings, const Timeline & timeline) {
-    std::erase_if(values_, [&](const auto & value) { return !bindings.contains(value.first); });
-    std::erase_if(signals_, [&](const auto & signal) { return !bindings.contains(signal.first); });
+void GraphDependencies::retain(std::span<const std::string_view> sorted_bindings, const Timeline & timeline,
+                               std::vector<std::size_t> & events) {
+    const auto unbound = [bindings = sorted_bindings](const auto & entry) mutable {
+        const std::string_view name = entry.first;
+        while (!bindings.empty() && bindings.front() < name) bindings = bindings.subspan(1);
+        return bindings.empty() || bindings.front() != name;
+    };
+    std::erase_if(values_, unbound);
+    std::erase_if(signals_, unbound);
+    auto unused_tensor = unbound;
     for (auto it = tensors_.begin(); it != tensors_.end();) {
         it->second.prune(timeline);
-        if (!bindings.contains(it->first) && it->second.active.empty()) it = tensors_.erase(it);
+        if (unused_tensor(*it) && it->second.active.empty()) it = tensors_.erase(it);
         else ++it;
     }
 
     // Published values and signals can still be consumed after their producing event has completed.
-    std::set<std::size_t> retained = observations_;
-    for (const auto & [_, value] : values_) retained.insert(value.second);
-    for (const auto & [_, event] : signals_) retained.insert(event);
-    return retained;
+    events.insert(events.end(), observations_.begin(), observations_.end());
+    for (const auto & [_, value] : values_) events.push_back(value.second);
+    for (const auto & [_, event] : signals_) events.push_back(event);
 }
 
 } // namespace prologue

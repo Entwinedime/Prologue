@@ -122,7 +122,7 @@ public:
 
     nlohmann::json segment(std::size_t scope, const nlohmann::json & segment) const {
         const auto & info = graph_.scopes[scope].info;
-        const auto & continuation = info.work.at("continuation");
+        const auto & continuation = info.work->at("continuation");
         if (continuation.at("owner") != segment.at("owner"))
             throw std::invalid_argument("segment continuation names a different native owner: " + info.site);
         const auto returned = graph_.scopes[scope].port("call.return", Direction::Output).event;
@@ -150,6 +150,7 @@ public:
     std::set<std::string> bind_state(std::size_t scope, ScopeInfo & info) const {
         std::set<std::string> accesses;
         std::vector<std::size_t> pending{ scope };
+        std::shared_ptr<nlohmann::json> updated;
 
         // An action owns only its subtree; unrelated later actions cannot contribute request-state bindings.
         for (std::size_t position = 0; position < pending.size(); ++position) {
@@ -160,11 +161,17 @@ public:
                 accesses.insert(value.field + "/" + std::string(state_access_name(value.access)));
 
                 // Background work must use the action's member binding, not a captured source request ID.
-                if (info.work.contains(value.members) && info.work.at(value.members) != value.requests)
-                    throw std::invalid_argument("action children disagree on request-state member binding: " + value.members);
-                info.work[value.members] = value.requests;
+                const auto & work = updated ? *updated : *info.work;
+                if (const auto member = work.find(value.members); member != work.end()) {
+                    if (*member != value.requests)
+                        throw std::invalid_argument("action children disagree on request-state member binding: " + value.members);
+                    continue;
+                }
+                if (!updated) updated = std::make_shared<nlohmann::json>(work);
+                (*updated)[value.members] = value.requests;
             }
         }
+        if (updated) info.work = std::move(updated);
         return accesses;
     }
 
@@ -201,7 +208,7 @@ private:
 } // namespace
 
 TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
-    if (graph.environment.at("framework") != "sglang") throw std::invalid_argument("source framework has no SGLang template recipe");
+    if (graph.environment->at("framework") != "sglang") throw std::invalid_argument("source framework has no SGLang template recipe");
     const ActionConditions conditions(graph);
     std::vector<EntrySpecification> entries;
     std::map<std::size_t, std::map<std::string, std::size_t>> transfer_peers;
@@ -248,7 +255,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         if (scope == 0 || !action) continue;
 
         nlohmann::json condition{
-            { "phase", info.work.value("phase", std::string("idle")) }
+            { "phase", info.work->value("phase", std::string("idle")) }
         };
         condition["state_accesses"] = conditions.bind_state(scope, info);
         if (bindings.contains("condition")) condition.update(bindings.at("condition"));
@@ -256,9 +263,9 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         if (info.role == "signal_wait") {
             const bool device = bindings.at("device_wait").get<bool>();
             condition["device_wait"] = device;
-            if (device) condition["stream"] = info.work.at("context").at("wait_stream").get<std::string>();
+            if (device) condition["stream"] = info.work->at("context").at("wait_stream").get<std::string>();
         }
-        if (info.role == "signal_record") condition["stream"] = info.work.at("context").at("record_stream").get<std::string>();
+        if (info.role == "signal_record") condition["stream"] = info.work->at("context").at("record_stream").get<std::string>();
         if (info.role == "stream_wait") condition["streams"] = bindings.at("streams");
         if (info.role == "gather") condition["collective"] = bindings.at("collective");
         if (info.role == "transfer_send" || info.role == "transfer_receive") condition["dtype"] = bindings.at("dtype");
@@ -276,8 +283,11 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         }
 
         // Local expansion receives endpoint identities and order, never target byte geometry or graph bodies.
-        graph.scopes[scope].info.work["bindings"] = {{ "transport_order", order }};
-        graph.scopes[scope].info.work["pools"] = std::move(pools);
+        auto & info = graph.scopes[scope].info;
+        auto work = *info.work;
+        work["bindings"] = {{ "transport_order", order }};
+        work["pools"] = std::move(pools);
+        info.work = std::make_shared<const nlohmann::json>(std::move(work));
     }
     return { std::move(graph), std::move(entries) };
 }
@@ -285,7 +295,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
 ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     std::vector<TemplateInterval> origins;
-    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(graph.environment), &origins);
+    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(*graph.environment), &origins);
 
     // Each cost belongs to the implementation that actually ran at this position in the graph.
     observed.validate_observations();
@@ -294,7 +304,7 @@ ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations &
 
 TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
-    const auto & environment = graph.environment;
+    const auto & environment = *graph.environment;
     auto library = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(environment));
 
     // All candidate libraries belong to one initialized model/layout; PD mode and capacity remain caller-owned.

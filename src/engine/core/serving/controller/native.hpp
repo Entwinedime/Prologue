@@ -57,7 +57,7 @@ public:
     void finish(const ServingAction & action, std::size_t returned_event, std::size_t caller_returned_event, std::int64_t completed_ns,
                 const std::map<std::string, StorageBinding> & values) override;
     bool notify(std::size_t event) override;
-    std::set<std::size_t> retained_events() const override;
+    void append_retained_events(std::vector<std::size_t> & events) const override;
     std::optional<std::int64_t> next_wakeup_ns(std::int64_t now_ns) const override;
     bool done() const override;
     std::size_t free_pages() const override;
@@ -68,11 +68,14 @@ public:
 private:
     void flush_inputs(std::int64_t now_ns);
     bool try_shutdown();
-    std::optional<ServingAction> handle_message(const nlohmann::json & call, std::int64_t now_ns);
+    std::optional<ServingAction> handle_message(nlohmann::json && call, std::int64_t now_ns);
     void receive_input(std::size_t call, const std::string & group, const nlohmann::json & message, std::int64_t now_ns);
     void declare_notification(std::size_t call, const std::string & group, const nlohmann::json & message);
-    nlohmann::json receive_call();
-    void reply(std::size_t call, const nlohmann::json & result);
+    std::optional<nlohmann::json> receive_call();
+    void send_turn(bool next);
+    void reply(std::size_t call, nlohmann::json result);
+    std::optional<std::pair<std::size_t, nlohmann::json>> reply_;
+    bool peer_waiting_ = false;
     void reach_idle(const std::string & group, std::size_t call, bool waiting);
     bool release_idle(const std::string & instance);
     std::optional<std::size_t> completion_event(const std::string & signal) const;
