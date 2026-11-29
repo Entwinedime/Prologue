@@ -14,6 +14,7 @@ from pathlib import Path
 from shutil import copy2
 
 from azure_workload import convert, trace_time
+from benchmark_stage2 import ResidentBenchmark
 from holdout import digest
 from prologue.common.io import content_id, read_json, write_json
 from prologue.host.libraries.release import LibraryRelease
@@ -165,14 +166,27 @@ class Benchmark:
     def azure_job(self, case, name, count):
         path = self.root / "inputs" / f"azure-{name}-{count}.json"
         if not path.is_file():
+            if self.azure is None:
+                raise FileNotFoundError(path)
             workload = convert(self.azure, self.first_row, count)
             write_json(path, read_json(case.input) | {"workload": workload}, indent=2, replace=False)
 
         row = self.prediction(case, f"azure-{name}-{count}", path)
-        row.update(requests=count, first_row=self.first_row, trace=str(self.azure))
+        row.update(requests=count, first_row=self.first_row, trace=str(self.azure or path))
         return row
 
     def azure_subset(self, case, name):
+        if self.azure is None:
+            frozen = read_json(self.root / "stage1.json")["azure_subsets"][name]
+            results = {}
+            for label, record in frozen.items():
+                path = self.root / "inputs" / f"{label}.json"
+                if digest(path) != record["input_sha256"]:
+                    raise ValueError(f"Azure replay input differs from Stage 1: {path}")
+                results[label] = self.prediction(case, label, path) | {"rows": record["rows"],
+                                                                     "requests": record["requests"]}
+            return results
+
         source = read_json(case.input)
         shapes = {(r["prompt_tokens"], r["output_tokens"]) for r in source["workload"]["requests"]}
         rows = []
@@ -265,9 +279,9 @@ class Benchmark:
         return matrix
 
     def sources(self, case):
-        verification = self.repository / "src/python/prologue/verification"
+        python = self.repository / "src/python/prologue"
         driver = Path(__file__).with_name("matrix.py")
-        fingerprint = content_id([digest(path) for path in [driver, *sorted(verification.rglob("*.py"))]])
+        fingerprint = content_id([digest(path) for path in [driver, *sorted(python.rglob("*.py"))]])
         directory = self.output / "source-checks" / fingerprint[:16]
         matrix = self.source_matrix(directory, case)
         arguments = (sys.executable, driver, "--root", directory, "--matrix", matrix, "--phase", "sources")
@@ -318,7 +332,8 @@ class Benchmark:
             image = self.images.get("source", inputs["images"]["source"])
             wall = self.prologue(output, "capture", "project", "--capture", observation["capture"],
                                  "--output", output, "--source-image", image,
-                                 "--budget-seconds", 6600, *case.model_arguments())
+                                 "--budget-seconds", 6600, *case.model_arguments(),
+                                 *(["--keep-intermediates"] if self.stage == "stage2" else []))
 
         state = read_json(output / "production.json")
         assert state["inputs"]["capture_path"] == inputs["capture_path"] and not state["error"]
@@ -362,14 +377,30 @@ class Benchmark:
                 independent = pool.submit(self.autonomous, case, 1, case.target["latency_observations"][0],
                                           independent=True)
 
-        report = {"stage": self.stage, "predictions": {name: job.result() for name, job in frozen.items()},
+            predictions = {name: job.result() for name, job in frozen.items()}
+            resident = self.resident(predictions) if self.stage == "stage2" else {}
+
+        report = {"stage": self.stage, "predictions": predictions,
                 "azure": {name: job.result() for name, job in azure.items()},
                 "azure_subsets": {name: job.result() for name, job in subset.items()},
                 "sources": source.result(), "production": production.result(), "project": project.result(),
                 "autonomous": {name: job.result() for name, job in autonomous.items()}}
         if independent:
             report["independent_autonomous"] = independent.result()
-        return report
+        return report | resident
+
+    def resident(self, cold):
+        measurements = ResidentBenchmark(self)
+        timing = {}
+        for name, case in self.cases.items():
+            timing[name] = measurements.case(case, cold[name])
+
+        tp1 = self.tp1()
+        reference = Path(tp1.blind["report"])
+        original, = read_json(reference)["targets"]
+        recorded = read_json(reference.parent / original["evidence"])
+        interval = (recorded["completed_ns"] // 1_000_000_000 + 1) * 1_000_000_000
+        return {"resident": timing, "request_scaling": measurements.scaling(tp1, interval)}
 
     @staticmethod
     def compare(before, after):
@@ -392,6 +423,9 @@ class Benchmark:
         stage0 = read_json(self.root / "stage0.json")
         baseline = read_json(self.root / "baseline.json")
         timing = {"baseline": baseline, "stage0": stage0, self.stage: report}
+        if self.stage == "stage2":
+            timing["stage1"] = read_json(self.root / "stage1.json")
+        prior_stages = [value for name, value in timing.items() if name != self.stage]
         actual = report["production"]
         prior = stage0["comparison"]["production_template_sha256"]
         actual_template_bytes = {name: digest(Path(actual["output"]).parent / name) for name in prior}
@@ -402,16 +436,21 @@ class Benchmark:
             "production_wall_ns": {stage: row["production"]["wall_ns"] for stage, row in timing.items()},
             "production_speedup": stage0["production"]["wall_ns"] / actual["wall_ns"],
             "production_template_sha256": actual_template_bytes,
-            "production_bytes_equal": actual_template_bytes == prior,
+            "production_bytes_equal": all(actual_template_bytes == row["comparison"]["production_template_sha256"]
+                                          for row in prior_stages if row["stage"] != "baseline"),
             "project_wall_ns": {stage: row["project"]["wall_ns"] for stage, row in timing.items()},
-            "projection_bytes_equal": all(report["project"][key] == stage0["project"][key]
-                                          for key in ("facts_sha256", "graph_sha256")),
+            "projection_bytes_equal": all(report["project"][key] == row["project"][key]
+                                          for key in ("facts_sha256", "graph_sha256") for row in prior_stages),
             "azure_tp1_equivalent": {
                 name: row.get("semantic_sha256") is not None
                 and all(row["semantic_sha256"] == item["azure_subsets"]["tp1"][name]["semantic_sha256"]
-                        for item in (baseline, stage0))
+                        for item in prior_stages)
                 for name, row in report["azure_subsets"]["tp1"].items()
             },
+            "frozen_semantic_equals": {name: all(row.get("semantic_sha256") is not None and
+                                                 row["semantic_sha256"] == item["predictions"][name]["semantic_sha256"]
+                                                 for item in prior_stages)
+                                       for name, row in report["predictions"].items()},
         }
 
 
@@ -420,7 +459,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("baseline", *(f"stage{index}" for index in range(5))), required=True)
     parser.add_argument("--output", type=Path, default=repository / "data/performance-optimization/benchmarks")
-    parser.add_argument("--azure", type=Path, required=True)
+    parser.add_argument("--azure", type=Path, help="CSV input (Stage 2 can replay archived workloads)")
     parser.add_argument("--first-row", type=int, default=1)
     parser.add_argument("--binary", type=Path)
     for role in ("source", "control", "modeling"):
@@ -428,6 +467,8 @@ def main():
     args = parser.parse_args()
     if args.first_row <= 0:
         parser.error("the starting row must be positive")
+    if args.azure is None and args.stage != "stage2":
+        parser.error("--azure is required for fresh trace selection")
 
     images = {role: getattr(args, role + "_image") for role in ("source", "control", "modeling")
               if getattr(args, role + "_image")}
@@ -435,7 +476,8 @@ def main():
         parser.error("optimized stages require the rebuilt binary and source, control and modeling image identities")
 
     binary = args.binary.resolve(strict=True) if args.binary else None
-    benchmark = Benchmark(repository, args.output.resolve(), args.azure.resolve(strict=True),
+    azure = args.azure.resolve(strict=True) if args.azure else None
+    benchmark = Benchmark(repository, args.output.resolve(), azure,
                           args.first_row, args.stage, binary=binary, images=images)
     report = benchmark.run()
     if args.stage != "baseline":
