@@ -9,7 +9,7 @@
 | **Stage 0** | 性能基线套件 + 验证复用/并行缓存 + 包络预检与盘面归档 | M1/M2 复算精确一致 | `0 卡秒` | **Stage 0 完必停** |
 | **Stage 1** | 离线构库多核并行 + `control` 预导入 `fork` + C++ 共享模板与扁平图容器 | **8 域逐纳秒 0 漂移** | `0 卡秒` | **Stage 1 完必停** |
 | **Stage 2** | 常驻/批处理引擎 + 256-req 消 `O(N^2)` + IPC 去乒乓 + C++ `yyjson` | **8 域逐纳秒 0 漂移** | `0 卡秒` | **Stage 2 完必停** |
-| **Stage 3** | **大幅重构**：因果图二次粗化 + 多元物理性能建模重构 + 三路验证口径治理 | **8 域全量 `< 6%` + 结构/排序全过** | `0 卡秒` | **Stage 3 完必停** |
+| **Stage 3** | **大幅重构**：因果图二次粗化 + 多元物理性能建模重构 + 两路验收精简（固定图转诊断工具） | **8 域全量 `< 6%` + 结构/排序全过** | `0 卡秒` | **Stage 3 完必停** |
 | **Stage 4** | `--collect-gaps` 批缺口扫描 + 多档单启局部探针 + 一炉多档锚点构库真机验证 | 批补采降本 `>= 5×` + 精度 `< 6%` | `≤ 15,000 卡秒` | **Stage 4 终审停机** |
 
 ---
@@ -25,7 +25,7 @@
 1. **统一性能与回归基准入口（`example/coarse_graph/benchmark_speedup.py`）**：
    - 基于 M1/M2 全部 8 域已封存冻结库，加本机官方 Azure 2024 CSV 构造的 `32 / 128 / 256` 请求 TP1/TP2 压测流，采集优化前基线写入 `data/performance-optimization/benchmarks/baseline.json`（含墙钟、分阶段拆解、事件数、模型数、输出 SHA-256）。
 2. **`verify autonomous` 复用已封印盲测预测**：
-   - 给 [autonomous.py](../../../src/python/prologue/verification/autonomous/autonomous.py) 增加 `--sealed-prediction <path>`，校验输入/配置/库释放摘要与文件哈希一致后直接对 `K` 份参考计算误差与来源隔离；在 [matrix.py](../../../example/coarse_graph/matrix.py) 盲测留出路径接入该参数（保留无参数时的独立全量预测路径）。
+   - `verify autonomous --sealed-prediction <seal.json>` 读取盲测封存凭证。凭证绑定输入、物理部署、库发布内容及预测结果。矩阵对每份独立轻量参考核对相同凭证并保留训练来源隔离检查。独立预测入口仍接受原有参数。
    - **局部验证**：复跑 M1 四例与 M2-PD 留出，确认误差与原值差 `< 1e-12`，`verify autonomous` 墙钟降至 `< 2s`。
 3. **`source-evidence` 多进程并行 + 父指针 LCA + `orjson` + 摘要缓存**：
    - 改造 [source.py](../../../src/python/prologue/verification/core/source.py)：`ProductionEvidence.inspect()` 改 `ProcessPoolExecutor` 按 rank 并行；`partition_lane()` 改父指针数组直接求 LCA（消灭数十万次 `set.intersection`）；大 JSON 优先用 `orjson` 读取（无安装自动回退标准 `json`）；支持按 `(production_sha256, capture_sha256, release_template_sha256)` 命中只读核验缓存。
@@ -33,8 +33,9 @@
 4. **`matrix.py` CPU 阶段跨 Domain 并行与预约排序**：
    - 对纯 CPU 阶段（`sources`, `targets`, `compare`, `fixed`, `autonomous` 复用模式）支持 `--workers N` 并发执行（NPU 阶段严格由 `.native.lock` 独占保护）；原生阶段支持 `larger_reservations_first` 调度排序避免假性余额阻塞。
 5. **冻结前静态包络预检与盘面安全归档**：
-   - 新增离线包络预检入口（支持批量扫申报边界负载、0 卡秒提前暴露全部模板/成本缺口）；
-   - 对 `dev/m1`、`dev/m2` 历史中间 `*-facts.json`/`*-graph.json` 与非留出原始 trace 做 `zstd` 安全归档或清理（**严禁改动 `holdout/m1/`、`holdout/m2/`、`holdout/m2-pd/` 与全部冻结库**），核验盘面活跃空间降至 `< 12 GiB`。
+   - `verify envelope` 批量读取申报流。每条流提供正式预测输入和已知工作坐标，工作坐标可来自粗图及工作身份文件，或来自既有预测缺口。核对 worker 模板绑定并用共同成本求值器枚举申报坐标的缺口。
+   - 对 `dev/m1`、`dev/m2` 可重建的中间产物和无训练引用的录制做 `zstd` 归档。逐文件核对解压后的 SHA-256，再释放原位置的副本。保护官方留出、冻结库、账本和 Stage 3 的训练录制。
+   - Stage 0 按用户裁决以实测压降交接。八域必需的开发原始训练录制约占 60 GiB，原路径保留并逐一复验。分别报告开发目录、压缩档和受保护数据的占用。
 
 ### 交接
 - **输入**：基线 `7d6539d` 与 M1/M2 已封存资产；
@@ -53,6 +54,7 @@
 ### 改动与局部验证
 1. **`CaptureProduction` 多 Rank 并发**：
    - 将 [production.py](../../../src/python/prologue/host/acquisition/production.py) 中 rank 级投影与编译改为 `ThreadPoolExecutor(max_workers=min(len(pending), 8))`，加锁维护共享预算与异常快退，全部 rank 完成后再统一链接模板与发布。
+   - 分别记录离线 SDK 导出、原始解释、C++ 投影、模板发布及各 rank 峰值内存。Stage 0 的 MoE 整体基线为 1,470 秒，独立测得 rank 0 的 C++ 投影约 21 秒。只做四路并行的理想时间仍约 6 分钟，构库目标还需要缩短 rank 内最慢的工作。
 2. **`control` 预导入 + `fork`（带线程安全守卫）**：
    - 在 [workers.py](../../../src/python/prologue/integrations/frameworks/sglang/control/workers.py) 与 [entry.py](../../../src/python/prologue/integrations/frameworks/sglang/control/entry.py) 中限定 `OMP/MKL/OPENBLAS` 与 `torch` 线程数为 1，父进程一次性预导入只读模块（`NativeScheduler` 等，严禁触发 `HookTable.apply()` 或分布式通信初始化），强断言 `threading.active_count() == 1` 后采用 `start_method="fork"`（异常检测到多线程时安全降级 `spawn` 并打日志）。
 3. **C++ 跨 Rank 共享只读 `TemplateDefinition`**：
@@ -91,6 +93,7 @@
    - 引入 MIT 单文件 C 库 `yyjson`（零外部依赖）重构 [json_io.cpp](../../../src/engine/core/contracts/json_io.cpp) 及 `observation.cpp`/`graph.cpp`/`library.cpp`/`work_costs.cpp` 的大文件读写，绕开 `nlohmann::json` 百万级红黑树 DOM 构造。
 5. **重建与验证**：
    - 重建 C++ Release 与双镜像，验证 8 域在单次与 `serve-batch` 连续多负载模式下输出 **逐纳秒 0 漂移**；
+   - 以 Stage 0 的 Azure 真到达子流分别检查请求数和空闲跨度的开销。32 请求可运行子流的到达跨度为 13.53 小时。冻结库对 32、128、256 请求原流均会报告缺口，缺口前用时单列。完整 256 请求墙钟采用成本覆盖完整的输入计量。
    - 产出 `stage2.json`（含 Azure `32 / 128 / 256`-req 扩展曲线）：验证 8-req 摊销 `< 4s`（TP2/PD/PP3）/`< 8s`（TP8/MoE）、256-req `< 90s`（相对真机 `>= 10×`）、MoE 构库 `< 2.5 min`。
 
 ### 交接
@@ -100,13 +103,13 @@
 
 ---
 
-## Stage 3：大幅重构 — 因果图二次粗化、物理多元性能建模与三路验证口径治理（`0 卡秒`｜8 域 `< 6%` 精度守门）
+## Stage 3：大幅重构 — 因果图二次粗化、物理多元性能建模与两路验收精简（`0 卡秒`｜8 域 `< 6%` 精度守门）
 
 ### 为什么做（四大已实证结构性顽疾）
 1. **图切太碎**：当前每发 1 次异步 kernel 提交（`Relation::Submission`）就在 CPU 与 NPU 两头各落切点，导致单个 `DeepEPDispatcher` 被剁成 **78 个** `host` 模型、`alloc_for_decode` 被剁成 **52–57 个**、`model_body` 被剁成 **58 个**；冻结库 `costs.json` 中 **`76.6%–84.8%`（`4,078–7,882` 个）全是十几微秒的 `host` 碎片**，造成配对极易炸缺口、微秒测时信噪比低、图与库膨胀 5×；
 2. **建模太笨**：[cost_families.json](../../../src/shared/cost_families.json) 仅注册 3 个单轴线性模型，全部通信（AllReduce/AllGather/ReduceScatter/P2P/DeepEP）、KV 搬运与 `host` 全部被迫退化为 `BoundedCurve`；已手写的 Gram-Schmidt 多元求解器（[backends.py](../../../src/python/prologue/host/performance/backends.py#L134-L161)）完全闲置；
 3. **泛化自残**：[backends.py](../../../src/python/prologue/host/performance/backends.py#L64) 与 [models.py](../../../src/python/prologue/host/performance/models.py#L67) 导致 **2 个端点锚点直接退化为 0D 常数**；[models.py](../../../src/python/prologue/host/performance/models.py#L38-L43) 把所有 3–14 维上下文特征一股脑写进 `bounds`，导致 64%–86% 原本是 0D 常数的模型也因无关维度越界而集体拒答；硬件通用的 `local_copy` 曲线未按物理域共享；
-4. **三路验证口径错位**：第二路固定图对照把无插桩干净宿主成本代入带重度 Ascend profiler 插桩的 `detailed` 图中比 `fixed_mape`，8 域 `host` 误差 99.9% 全为负值（`-7.1s` 到 `-66.8s`），造成 PD 自主 `5.62%` 却出现 `fixed_mape 28.02%` 的误导剪刀差，且 `detailed` 4× 插桩拖慢在 128–256 请求长流下会引发假性队列雪崩。
+4. **第二路固定图验证定位错位**：原第二路固定图强行拿无插桩干净宿主成本去对比带重度 Ascend profiler 插桩的 `detailed` 真值（8 域 `host` 99.9% 偏快 `-7.1s` 至 `-66.8s`，PD 自主 `5.62%` 却在固定图冒出 `28.02%` 假误差），既无助于判断模型真伪、又在每次正式留出里白烧大量 CPU 时间，且 `detailed` 4× 插桩拖慢在 128–256 请求长流下会引发假性队列雪崩。固定图本质上应是**按需排障归因工具**，而不应作为日常正式留出必跑关卡。
 
 ### 改动与局部验证
 
@@ -133,19 +136,25 @@
 4. **硬件通用微模型跨配置共享域**：
    - 将纯硬件字节模型（如 `local_copy`）从含完整 `model+parallel` 的大 `domain` 中解耦出按 `(device, direction, implementation, resource)` 索引的共享硬件子域，换模型或换并行度直接复用拷贝带宽曲线。
 
-#### 3C. 三路验证口径治理（[fixed_graph.py](../../../src/python/prologue/verification/fixed/fixed_graph.py)、[acceptance.py](../../../example/coarse_graph/acceptance.py)、[matrix.py](../../../example/coarse_graph/matrix.py)）
-1. **固定图（第二路）三项门禁扶正 + 插桩差降格拆账**：
-   - 将第二路正式门禁明确拆为三项独立科学事实：① 实测边界重放 100% 匹配（`measured_boundaries_matched`，0 ns 漂移）；② 成本覆盖率 100%（0 `cost_gap`）；③ 将 [fixed_graph.py](../../../src/python/prologue/verification/fixed/fixed_graph.py#L241-L245) 既有的 `scenarios["restore_host"]`（保留 `detailed` 插桩宿主、全量替换为预测的 `device + collective + transfer` 成本）正式扶正为 **`fixed_hardware_mape`** 核心指标（门槛 `< 2% MAPE`，基线 8 域实测已为 `0.01%–0.55%`）；
-   - 将原混淆口径的 `scenarios["modeled"]` 从误导性的 `fixed_mape` 改名为诊断字段 **`host_instrumentation_delta`**（明确标注为干净宿主与带 profiler 插桩 `detailed` 宿主的口径差），不再充当精度指标；同时让 `fixed_graph.py` 复用 Stage 0 的并行/缓存 `ProductionEvidence` 消除重复 23 分钟重算。
-2. **高并发长流事前声明“两档验证级别”**：
-   - 在 `matrix.py` / `acceptance.py` 支持冻结前显式声明验证级别：`full_three_path`（用于基础异构拓扑及 M3 32 请求代表高并发，完整执行 `detailed` 结构 + 固定图三项核验 + `K` 轻量自主精度）与 `autonomous_scale`（用于 M3 128–256 请求长流压测，免去重度 `detailed` 4× 插桩雪崩与多 GB trace 灾难，专注盲测封存 + `K` 轻量无插桩中位精度、吞吐误差、P95 延迟与实测仿真相对真机加速比）。
+#### 3C. 正式验收精简为“两路” + 固定图降级为按需诊断工具（[acceptance.py](../../../example/coarse_graph/acceptance.py)、[matrix.py](../../../example/coarse_graph/matrix.py)、[fixed_graph.py](../../../src/python/prologue/verification/fixed/fixed_graph.py)、[fitting.py](../../../src/python/prologue/host/performance/fitting.py)）
+1. **正式留出验收精简为两路硬门禁**：
+   - **第一路：结构保真度（`structure`）**——在基础异构拓扑及 M3 32 请求代表高并发档位验证模板与粗化图与真机执行结构 100% 匹配（`full_structure_matched`）；
+   - **第二路：端到端盲测自主预测（`autonomous`）**——唯一核心精度黄金标准，盲测封存并复用 `--sealed-prediction` 对照预登记 `K` 份无插桩 `latency-only` 真机参考，严格验收 TTFT / TPOT `< 6% MAPE`、吞吐相对误差、跨配置排序 100% 一致与来源 100% `separate`。
+2. **原固定图（`fixed`）降级为按需排障诊断工具**：
+   - 在 [acceptance.py](../../../example/coarse_graph/acceptance.py) 与 [matrix.py](../../../example/coarse_graph/matrix.py) 中，默认正式留出不再强制执行 `fixed` 阶段（通过配置按需启用诊断，彻底省掉留出期冗余 CPU 耗时与 `28.02%` 假误差）；
+   - 保留 `verify fixed` 作为端到端误差超标时的根因归因诊断入口，并将其诊断摘要拆清为 `baseline`（图因果重放）、`restore_host`（非宿主硬件纯误差）与 `host_instrumentation_delta`（标注为 profiler 插桩差），同时复用 Stage 0 的并行/缓存 `ProductionEvidence`。
+3. **性能模型单点拟合精度改在建库时用干净样本交叉验证**：
+   - 在 [fitting.py](../../../src/python/prologue/host/performance/fitting.py) / [models.py](../../../src/python/prologue/host/performance/models.py) 建库拟合阶段，直接基于无插桩干净样本的留一/跨录制交叉验证输出各物理模型族（Compute / Collective / Transfer / Coarsened Host）的拟合相对误差摘要，不再依赖带插桩的 `detailed` 整图重放。
+4. **高并发长流事前声明“两档验证级别”**：
+   - 在 `matrix.py` / `acceptance.py` 支持冻结前显式声明：`two_path_standard`（基础拓扑及 M3 32 请求代表高并发：执行 `structure` + `autonomous`）与 `autonomous_scale`（M3 128–256 请求长流压测：免去重度 `detailed` 4× 插桩雪崩与多 GB trace 灾难，专注盲测封存 + `K` 轻量无插桩中位精度、吞吐误差、P95 延迟与实测仿真相对真机加速比）。
 
 #### Stage 3 全量离线验证（`0 卡秒`）
-- 使用已封存的 M1（4 域）与 M2（4 域）原始训练录制，在独立目录 `data/performance-optimization/stage3-revalidation/` 下 **0 卡秒重新投影、重新建库、重新复跑全部 8 域三路对照**（对比原封存无插桩 `latency-only` 参考）：
-  1. 核验 `costs.json` 模型数较基线下降 **`>= 5×`**、MoE `work` 区间数下降 **`>= 3×`**；
-  2. 核验 **8/8 域** 新口径 `full_structure_matched`、固定图 100% 边界复现与成本覆盖、**自主 TTFT / TPOT 全部 `< 6% MAPE`** 且 8 域均值不劣化；
-  3. 核验 **Qwen TP2/4/8 与 Mistral PP3/TP2×PP3 跨配置排序 100% 一致**、三路来源隔离 100% `separate`；
+- 使用已封存的 M1（4 域）与 M2（4 域）原始训练录制，在独立目录 `data/performance-optimization/stage3-revalidation/` 下 **0 卡秒重新投影、重新建库、重新复跑全部 8 域验证**（对比原封存无插桩 `latency-only` 参考）：
+  1. 核验 `costs.json` 模型数较基线下降 **`>= 5×`**、MoE `work` 区间数下降 **`>= 3×`**，并输出建库干净样本交叉验证拟合误差表；
+  2. 核验 **8/8 域** 新口径 `full_structure_matched`、**自主 TTFT / TPOT 全部 `< 6% MAPE`** 且 8 域均值不劣化；
+  3. 核验 **Qwen TP2/4/8 与 Mistral PP3/TP2×PP3 跨配置排序 100% 一致**、训练来源隔离 100% `separate`；
   4. 离线验证 M1 Mistral / M2 MoE 在新建模下的冷启动缺口数骤降幅度，并跑 `benchmark_speedup.py` 产出 `stage3.json`。
+- 从 Stage 0 保留清单按录制身份定位八域原始详细、宿主和局部训练录制。冷档派生文件按清单需用时恢复。
 
 ### 交接
 - **输入**：Stage 2 已审代码与 M1/M2 原始训练/参考资产；
@@ -181,4 +190,9 @@
 
 ## 阶段演进与 Bigger-Picture Overview 记录
 
-（由 Codex 在每个阶段 Stage 0 / 1 / 2 / 3 / 4 完成停机前追加全局复盘与动态修订记录。）
+### 2026-11-29 — Stage 0 全局复盘
+
+- 封存凭证由例程的盲测产出，宿主自主核验接收同一份凭证和每次独立录制。输入、部署、库和结果四项摘要分别做拒绝检查。十份误差和来源隔离与归档逐项一致，矩阵端用两份真实轻量录制确认同一封存结果被复用。
+- 来源核验保留 rank 取证和联合依赖两类检查。首轮并行仍用 404.41 秒，主要开销来自大型证据索引以及跨进程交还图对象。最终由协调进程同时重建联合依赖，rank 核验只交还所需结论和时间信息。四域冷跑从 1,598.73 秒降到 172.24 秒，五份报告与归档相同，单份缓存复算 0.76–0.95 秒。
+- 八域事件、动作和 token 纳秒时间一致。MoE 四 rank 离线构库实测 1,470.03 秒和 1,475.25 秒，四份模板逐字节一致。C++ 投影的 21.17 秒和 22.96 秒也产出同一图。Stage 1 优先对构库各步骤分别计时。Stage 2 用真实到达子流拆查空闲跨度和请求规模。Stage 3 使用清单中的 198 份原始录制。
+- 源码、文档、数据、Release 构建和双镜像安装文件已复核。开发数据按用户裁决以实际压降交接，同时保留原始录制和正式留出。Stage 0 交付后停在阶段边界，等待 AGY 和用户审查。
