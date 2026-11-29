@@ -527,7 +527,9 @@ class FixedReference:
                     and not IngressEvidence.idle(attempt["context"])
                     and submission <= attempt["begin_raw_ns"]
                 ):
-                    cut = host["fixed_host_context"].input_read_progress(attempt["begin_raw_ns"], received)
+                    cut = host["fixed_host_context"].input_read_progress(
+                        attempt["begin_raw_ns"], received, host["fixed_host_waits"]
+                    )
                     if cut is not None:
                         self.active_input_reads[cut] = read["requests"]
                         continue

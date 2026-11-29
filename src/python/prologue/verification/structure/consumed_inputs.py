@@ -20,6 +20,7 @@ class ConsumedInputs:
         self.origin_ns = ingress.origin_ns
         self.ports, self.cpu_calls = {}, {}
         self.cpu_messages = {}
+        self.cpu_readiness = {}
         self.bindings = {}
         self.boundaries = defaultdict(dict)
         self.realization = realization
@@ -91,6 +92,13 @@ class ConsumedInputs:
 
             self.expected[group] = [record for _, record in records]
 
+        posts = {call.key for call in self.cpu_calls.values() if call.phase == "post"}
+        for key in posts:
+            timing = self.case.cpu.native_readiness(self.case.cpu.messages["native"][key])
+            if timing is None or any(window is None for window in timing[1].values()):
+                raise ValueError("a serving CPU post lacks measured readiness from both peers")
+            self.cpu_readiness.update(((key, rank), window) for rank, window in timing[1].items())
+
     def observe(self, row):
         kind = row["kind"]
         self.observe_measured_boundary(row)
@@ -129,11 +137,9 @@ class ConsumedInputs:
             record = row["record"]
             predicted = tuple(record["key"])
             if record["event"] is not None and predicted in self.cpu_messages:
-                native = self.cpu_messages[predicted]
-                _, windows = self.case.cpu.native_readiness(self.case.cpu.messages["native"][native])
-                begin, end = windows[self.ranks[row["group"]]]
-
-                if not begin <= row["time_ns"] + self.origin_ns <= end:
+                key = self.cpu_messages[predicted], self.ranks[row["group"]]
+                window = self.cpu_readiness.pop(key, None)
+                if window is None or not window[0] <= row["time_ns"] + self.origin_ns <= window[1]:
                     raise ValueError("CPU readiness differs from the original transport callback")
                 self.counts["cpu_readiness_endpoints"] += 1
 
@@ -244,19 +250,34 @@ class ConsumedInputs:
             self.measured_graph = (self.ranks[group], scope, contents, row["event_ids"], {}, row["work_ns"])
             return scope
 
-        call = self.cpu_calls[group, tuple(record["source"]["post"]), record["source"]["phase"]]
-        stamps = self.case.cpu.native_times
-        self.boundaries[ports["call.enter", "input"]][None, stamps[call.entered]] = None
-        self.boundaries[ports["call.return", "output"]][None, stamps[call.returned]] = None
+        self.check_cpu_graph(group, row, root, record, ports)
+        return None
 
+    def check_cpu_graph(self, group, row, root, record, ports):
+        call = self.cpu_calls[group, tuple(record["source"]["post"]), record["source"]["phase"]]
+        points = {("call.enter", "input"): call.entered, ("call.return", "output"): call.returned}
         if call.posted is not None:
+            points["transport.post", "output"] = call.posted
             predicted = tuple(root["bindings"]["cpu_protocol"]["key"])
             if self.cpu_messages.setdefault(predicted, call.key) != call.key:
                 raise ValueError("CPU message pairs posts that belong to different native transfers")
 
-            self.boundaries[ports["transport.post", "output"]][None, stamps[call.posted]] = None
+        if points.keys() != ports.keys():
+            raise ValueError("CPU service ports differ from the original call boundaries")
 
-        return None
+        events = {ports[port]: point[1] for port, point in points.items()}
+        event_ids = row["event_ids"]
+        measured = Counter((begin, end) for begin, end, _ in call.services())
+        actual = Counter(
+            (events[event_ids[work["start"]]], events[event_ids[work["finish"]]]) for work in row["graph"]["work"]
+        )
+        if actual != measured:
+            raise ValueError("CPU work endpoints differ from the original service intervals")
+
+        stamps = self.case.cpu.native_times
+        for port, point in points.items():
+            self.boundaries[ports[port]][None, stamps[point]] = None
+        self.counts.update(cpu_graphs=1, cpu_work=sum(actual.values()))
 
     def check_host_tails(self, rank, root, target, event_ids, matches):
         source, _, _ = self.case.sources[rank]
@@ -332,11 +353,11 @@ class ConsumedInputs:
                     "scope": "No consumed-condition witness; ordinary logical pairing only."}
 
         remaining = sum(len(records) - self.positions[group] for group, records in self.expected.items())
-        complete = not remaining and not self.pending and not self.reads and not self.boundaries
+        complete = not (remaining or self.pending or self.reads or self.boundaries or self.cpu_readiness)
         full = (
             complete
             and not self.peer_handoffs
-            and not self.counts["cpu"]
+            and self.counts["cpu_graphs"] == self.counts["cpu"]
             and 0 < self.counts["full_graphs"] == self.counts["action"]
         )
 
@@ -352,6 +373,7 @@ class ConsumedInputs:
             "unbound_graphs": len(self.pending),
             "unreturned_reads": len(self.reads),
             "unfinished_boundaries": len(self.boundaries),
+            "unchecked_cpu_readiness": len(self.cpu_readiness),
             "clock_realization": clock.report(),
             "scope": (
                 "Consumed native identities follow measured CPU order. Timed conditions use original "

@@ -389,7 +389,7 @@ class FixedHostContext:
             return self.progress(thread, step, stamp)
         return None
 
-    def input_read_progress(self, begin, end):
+    def input_read_progress(self, begin, end, waits):
         thread = self.control_thread
         step = self.step_at(thread, begin)
         if step is None or step.modeled or end > step.end_ns:
@@ -403,9 +403,14 @@ class FixedHostContext:
         if not segments or segments[0][0] != begin or segments[-1][1] != end:
             return None
 
-        # Runnable preemptions stay in the fixed host step. A blocked pull needs its own readiness evidence.
-        pauses = self.active.within(self.active.runnable[thread], begin, end)
-        if pauses != [(left[1], right[0]) for left, right in pairwise(segments)]:
+        # A sleeping pull uses the same independently witnessed wake as the fixed host path.
+        pauses = set(self.active.within(self.active.runnable[thread], begin, end))
+        for blocked, resumed in self.active.within(self.active.sleep[thread], begin, end):
+            stopped = self.progress(thread, step, blocked)
+            if any(wait.stopped == stopped and wait.source is not None for wait in waits):
+                pauses.add((blocked, resumed))
+
+        if pauses != {(left[1], right[0]) for left, right in pairwise(segments)}:
             return None
         return self.progress(thread, step, end)
 
