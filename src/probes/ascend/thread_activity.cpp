@@ -123,10 +123,10 @@ bool lost_record(const perf_event_header & header) {
 
 class PerfBuffer {
 public:
-    PerfBuffer(perf_event_attr options, pid_t thread, int cpu, std::size_t data_pages) {
+    PerfBuffer(perf_event_attr options, pid_t thread, int cpu, std::size_t data_pages, std::size_t notification_pages) {
         const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
         options.watermark = 1;
-        options.wakeup_watermark = static_cast<std::uint32_t>(page * (data_pages / 4));
+        options.wakeup_watermark = static_cast<std::uint32_t>(page * notification_pages);
         fd_ = open_event(options, thread, cpu);
         mapping_size_ = page * (data_pages + 1);
         const auto mapping = mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
@@ -212,7 +212,7 @@ private:
 
 class ThreadActivity {
 public:
-    explicit ThreadActivity(WorkerThread thread) : thread_(thread), buffer_(switch_options(), thread.local, -1, 64) {}
+    explicit ThreadActivity(WorkerThread thread) : thread_(thread), buffer_(switch_options(), thread.local, -1, 64, 16) {}
 
     ~ThreadActivity() {
         for (const auto descriptor : traces_) close(descriptor);
@@ -240,6 +240,13 @@ public:
         begin_ = raw_ns();
     }
 
+    void disable() {
+        for (const auto descriptor : traces_) {
+            if (ioctl(descriptor, PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop worker scheduler tracepoint observation");
+        }
+        buffer_.disable();
+    }
+
     int descriptor() const { return buffer_.descriptor(); }
     std::uint32_t kernel_thread() const { return thread_.kernel; }
 
@@ -254,11 +261,7 @@ public:
         });
     }
 
-    void stop(std::ofstream & output, std::uint64_t end, const WakeRecords & wakes) {
-        for (const auto descriptor : traces_) {
-            if (ioctl(descriptor, PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop worker scheduler tracepoint observation");
-        }
-        buffer_.disable();
+    void publish(std::ofstream & output, std::uint64_t end, const WakeRecords & wakes) {
         drain();
         output << "{\"thread\":" << thread_.local << ",\"window_ns\":[" << begin_ << ',' << end
                << "],\"lost\":" << (lost_ ? "true" : "false") << ",\"switches\":[";
@@ -326,13 +329,16 @@ private:
 
 class WakeActivity {
 public:
+
+    // Allow bursts on a producer CPU without delaying the reader's existing wake threshold.
     WakeActivity(WakeLayout layout, int cpu, const std::string & filter)
-        : layout_(layout), buffer_(trace_options(layout.id), -1, cpu, 16) {
+        : layout_(layout), buffer_(trace_options(layout.id), -1, cpu, 64, 4) {
         if (ioctl(buffer_.descriptor(), PERF_EVENT_IOC_SET_FILTER, filter.c_str()) != 0) fail("filter observed wake recipients");
     }
 
     int descriptor() const { return buffer_.descriptor(); }
     void start() { buffer_.enable(); }
+    void disable() { buffer_.disable(); }
 
     void drain(WakeRecords & records) {
         buffer_.drain([this, &records](auto position, const auto & header) {
@@ -343,11 +349,6 @@ public:
             records.at(recipient).push_back({sample.time(), sample.field<std::uint32_t>(layout_.producer),
                                             sample.field<std::uint8_t>(layout_.flags)});
         });
-    }
-
-    void stop(WakeRecords & records) {
-        buffer_.disable();
-        drain(records);
     }
 
 private:
@@ -369,22 +370,27 @@ public:
             }
         }
         if (wake != nullptr) attach_wakes(*wake, cpus, cpu_count);
+        reader_ = std::jthread([this](std::stop_token stop) { read(stop); });
         for (const auto & buffer : wakes_) buffer->start();
         for (const auto & thread : threads_) thread->start();
-        reader_ = std::jthread([this](std::stop_token stop) { read(stop); });
     }
 
     void stop(const char * path) {
         const auto end = raw_ns();
+
+        // Keep draining ready rings until every producer is disabled.
+        for (const auto & wake : wakes_) wake->disable();
+        for (const auto & thread : threads_) thread->disable();
         reader_.request_stop();
         reader_.join();
         if (failure_) std::rethrow_exception(failure_);
-        for (const auto & wake : wakes_) wake->stop(records_);
+
+        for (const auto & wake : wakes_) wake->drain(records_);
         for (auto & [thread, records] : records_) std::ranges::sort(records, {}, &TargetWake::time);
 
         std::ofstream output(path);
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        for (const auto & thread : threads_) thread->stop(output, end, records_);
+        for (const auto & thread : threads_) thread->publish(output, end, records_);
         output.close();
     }
 

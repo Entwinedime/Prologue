@@ -28,14 +28,25 @@ class NotifyProgress:
 
     @staticmethod
     def pairs(peers):
-        ranks = tuple(peers)
-        for local, sender in enumerate(ranks):
-            for (side, origin, remote, handle), records in peers[sender].notifications.items():
-                if side != "record" or origin != local or remote == local or not 0 <= remote < len(ranks):
+        # Native notification ranks identify the communicator even when the serving route reverses its order.
+        actors = {}
+        for actor, post in peers.items():
+            local_ranks = {local for _, local, _, _ in post.notifications}
+            if not local_ranks:
+                continue
+            if len(local_ranks) != 1:
+                return
+            local, = local_ranks
+            if local in actors:
+                return
+            actors[local] = actor
+
+        for local, sender in actors.items():
+            for (side, _, remote, handle), records in peers[sender].notifications.items():
+                if side != "record" or remote == local or remote not in actors:
                     continue
 
-                # SDK endpoints use communicator rank order. Both physical actors must own the paired handle.
-                receiver = ranks[remote]
+                receiver = actors[remote]
                 waits = peers[receiver].notifications.get(("wait", remote, local, handle), ())
                 if len(records) == len(waits):
                     for record, wait in zip(records, waits, strict=True):

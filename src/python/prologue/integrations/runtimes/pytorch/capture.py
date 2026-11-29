@@ -414,7 +414,7 @@ class CpuProtocol:
                 if consumed is not None:
                     recorded["consumed"] = consumed
 
-    def invoke(self, name, transfer, group, original, *args, **kwargs):
+    def invoke(self, name, transfer, group, original, /, *args, **kwargs):
         if distributed.get_backend(group) != "gloo":
             return original(*args, **kwargs)
 

@@ -17,7 +17,21 @@ class HostCuts:
         self.copies = {}
         self.direct_reads = set()
         self.misses = Counter()
-        self.scopes = set()
+        self.scopes = {}
+
+    def own(self, scope, intervals):
+        windows = self.scopes.setdefault(scope, {})
+        for item in intervals:
+            begin, end = windows.get(item.thread, (item.begin, item.end))
+            windows[item.thread] = min(begin, item.begin), max(end, item.end)
+
+    def owns(self, scope, thread, begin, end):
+        window = self.scopes.get(scope, {}).get(thread)
+        if window is not None and window[0] <= begin <= end <= window[1]:
+            return True
+
+        self.misses["unowned_host_interval"] += 1
+        return False
 
     def point(self, thread, position, target_thread, target_position):
         key, mapped = (thread, position), (target_thread, target_position)
@@ -36,18 +50,24 @@ class HostCuts:
             if self.copies.setdefault(key, target) != target:
                 self.copies[key] = None
 
-    def duration(self, thread, begin, end, submission):
+    def duration(self, scope, thread, begin, end, submission):
         begin = self.points.get((thread, begin))
         end = self.points.get((thread, end))
         if begin is None or end is None or begin[0] != end[0]:
             return None
-        return self.service.duration(begin[0], begin[1], end[1], submission)
 
-    def synchronous_copy(self, thread, begin, end):
+        # Raw endpoints shared by nested calls must stay inside the paired owner's window.
+        thread, first = begin
+        last = end[1]
+        return self.service.duration(thread, first, last, submission) if self.owns(scope, thread, first, last) else None
+
+    def synchronous_copy(self, scope, thread, begin, end):
         measured = self.copies.get((thread, begin, end))
         if measured is None or self.service.within(
             self.service.unavailable.get(measured.thread, ()), measured.begin, measured.end
         ):
+            return None
+        if not self.owns(scope, measured.thread, measured.begin, measured.end):
             return None
 
         native = measured.record
@@ -196,7 +216,7 @@ class AscendHostAlignment:
             if None in runtime:
                 continue
 
-            result.scopes.add(scope)
+            result.own(scope, (measured, *(consumed for _, _, consumed in new)))
             result.anchors(old_scope, measured)
             if scope in self.posts:
                 self.submission_cuts(result, self.posts[scope], measured)
@@ -213,6 +233,7 @@ class AscendHostAlignment:
                 previous = self.trace.scopes[scope]
                 measured = self.observed[pairs[scope]]
                 begin, end = query["begin_counter"], query["end_counter"]
+                result.own(scope, (measured,))
                 result.anchors(Interval(begin, end, previous.thread, {}), measured)
                 if measured.record.get("direct_native_call"):
                     result.direct_reads.add((previous.thread, begin, end))

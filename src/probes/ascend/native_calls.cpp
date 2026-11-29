@@ -363,15 +363,14 @@ extern "C" int prologue_sample_device(std::uint32_t device, std::uint64_t * valu
     static const auto query = driver_original<decltype(&halGetDeviceInfo)>("halGetDeviceInfo");
     auto narrowest = std::numeric_limits<std::int64_t>::max();
     for (int attempt = 0; attempt < 5; ++attempt) {
-        std::int64_t native_raw, counter;
-        const auto begin = monotonic_raw_ns();
+        std::int64_t counter;
 
-        // Keep the SDK's paired queries inside one native bracket, without Python or GIL handoffs between them.
-        auto status = query(device, MODULE_TYPE_SYSTEM, INFO_TYPE_MONOTONIC_RAW, &native_raw);
-        if (status != 0) return static_cast<int>(status);
-        status = query(device, MODULE_TYPE_SYSTEM, INFO_TYPE_SYS_COUNT, &counter);
-        if (status != 0) return static_cast<int>(status);
+        // Only the counter read constrains the offset to the host clock.
+        const auto begin = monotonic_raw_ns();
+        const auto status = query(device, MODULE_TYPE_SYSTEM, INFO_TYPE_SYS_COUNT, &counter);
         const auto end = monotonic_raw_ns();
+        if (status != 0) return static_cast<int>(status);
+
         if (end - begin < narrowest) {
             narrowest = end - begin;
             values[0] = static_cast<std::uint64_t>(counter);
