@@ -5,14 +5,15 @@ from pathlib import Path
 from prologue.host.acquisition.options import QualificationOptions
 from prologue.host.acquisition.recording import SessionCapture
 from prologue.host.cli.arguments import command, control, modeling, paths, timeout
-from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.docker import ModelingProcess
 from prologue.verification.autonomous.autonomous import AutonomousVerification
 from prologue.verification.autonomous.latency_metrics import compare_publications
 from prologue.verification.autonomous.schedule import compare_schedule
 from prologue.verification.core import RawCaseSource
+from prologue.verification.core.envelope import EnvelopeVerification
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.core.source import LocalTemplateEvidence, ProductionEvidence
+from prologue.verification.core.source_cache import SourceEvidenceCache
 from prologue.verification.fixed.fixed_graph import FixedPerformance
 from prologue.verification.structure.compare_actions import ActionComparison
 from prologue.verification.structure.execution_inputs import NativeInputs
@@ -23,6 +24,10 @@ from prologue.verification.structure.structure import StructureVerification
 def register(group):
     native = command(group, "source", "check native evidence and its published templates", configure=source_mode)
     native.add_argument("--from-session", type=Path, help="check fragments from a qualified local cut")
+    envelope = command(group, "envelope", "check declared template and cost coverage on CPU", check_envelope)
+    paths(envelope, "input", "libraries", "output")
+    modeling(envelope)
+    timeout(envelope)
     timing = command(group, "inputs", "extract measured conditions for structure verification", inputs)
     paths(timing, "capture", "graphs", "output")
     timing.add_argument("--layouts", type=Path, help="require the measured endpoints for each action")
@@ -44,6 +49,7 @@ def register(group):
     mode = autonomous.add_mutually_exclusive_group()
     mode.add_argument("--metrics-only", action="store_true", help="score existing token publications")
     mode.add_argument("--schedule-diff", action="store_true", help="locate the first batch schedule difference")
+    mode.add_argument("--sealed-prediction", type=Path, help="score a completed prediction from its seal receipt")
 
 
 def details(parser):
@@ -60,6 +66,7 @@ def source_mode(parser, args):
 
     paths(parser, "production", "capture")
     parser.add_argument("--libraries", type=Path, help="check the published templates against the recording")
+    parser.add_argument("--cache", type=Path, help="reuse source reports for the same immutable evidence")
     details(parser)
     return source
 
@@ -92,20 +99,22 @@ def autonomous_mode(parser, args):
         return schedule
     else:
         paths(parser, "capture", "libraries", "input")
-        modeling(parser)
-        control(parser)
-        timeout(parser)
-        details(parser)
+        if args.sealed_prediction is None:
+            modeling(parser)
+            control(parser)
+            timeout(parser)
+            details(parser)
 
         return verify_autonomous
 
 
 def source(args):
     check = ProductionEvidence(args.production, RawCaseSource.read(args.capture), args.output, args.details)
-    _, document = check.inspect()
-    if args.libraries is not None:
-        document["published_templates"] = check.published_templates(LibraryRelease(args.libraries))
-    return check.publish(document)
+    return check.publish(SourceEvidenceCache(args.cache, check, args.release).inspect())
+
+
+def check_envelope(args):
+    return EnvelopeVerification(args).run()
 
 
 def local_source(args):

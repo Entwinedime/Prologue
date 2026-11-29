@@ -1,6 +1,7 @@
 """Own the independently reconstructed native case shared by the verification routes."""
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from prologue.common.io import read_json
@@ -17,6 +18,18 @@ from prologue.verification.core.resource_effects import ResourceEffectComparison
 from prologue.verification.core.source_clock import ClockConstraints
 from prologue.verification.core.state import BindingComparison
 from prologue.verification.engine import CausalIndex, FindingLedger, TraceReader
+
+
+@dataclass(slots=True)
+class NativeRankEvidence:
+    contents: GraphContents
+    raw: dict
+    identities: dict
+    dependencies: CausalIndex
+    controls: dict
+    findings: FindingLedger
+    clock: ClockConstraints | None = None
+    logical: set = field(default_factory=set)
 
 
 class NativeCase:
@@ -72,7 +85,7 @@ class NativeCase:
                 return "model"
         return ReferenceRecording.session_difference(source, self.manifest["instances"], self.sessions)
 
-    def observe(self, rank, graph, raw, logical_coordinates=None):
+    def rank_structure(self, rank, graph, raw):
         if rank not in self.observed_roles or rank in self.sources:
             raise ValueError("native worker observation is unexpected or repeated")
         if raw["environment"]["implementation"]["framework_revision"] != self.manifest["framework_revision"]:
@@ -80,7 +93,28 @@ class NativeCase:
 
         source = GraphContents(graph)
         source.validate_source(raw, rank)
-        self.logical[rank] = set()
+        identities = {}
+        controls = defaultdict(set)
+        findings = FindingLedger()
+        for index, scope in enumerate(graph["scopes"]):
+            if not ActionIdentity.selected(index, scope):
+                continue
+
+            try:
+                identity = source.record(index, self.groups[rank])
+            except ValueError as error:
+                identity = {"group": self.groups[rank], "scope": index, "action": scope["role"]}
+                findings.add("missing_native_identity", identity, {"reason": str(error)})
+            else:
+                controls[source.control_key(index, identity)].add(source.declared_control(index))
+
+            identities[index] = identity
+
+        return NativeRankEvidence(source, raw, identities, CausalIndex.observed(graph), controls, findings)
+
+    def rank_evidence(self, rank, graph, raw, logical_coordinates=None):
+        source = self.rank_structure(rank, graph, raw)
+        elided = set()
         if any(point["time_ns"] is None for point in graph["evidence"]["events"]):
             if logical_coordinates is None:
                 logical_coordinates = device_coordinates(self.capture, self.graphs, rank, raw, graph)
@@ -91,7 +125,7 @@ class NativeCase:
                 if point["time_ns"] is None and coordinate in logical_coordinates:
                     logical[event] = logical_coordinates[coordinate]
 
-            self.logical[rank] = set(logical)
+            elided = set(logical)
 
             # A proven wait return can hand off a value produced by earlier work. The work itself still needs both
             # times.
@@ -108,15 +142,14 @@ class NativeCase:
                 for access in scope["kv_accesses"] + scope["slot_accesses"]:
                     measured.update((access["start"], access["finish"]))
 
-            if invalid := measured & self.logical[rank]:
+            if invalid := measured & elided:
                 raise ValueError(f"elided waits at rank {rank} own measured boundaries: {sorted(invalid)}")
 
-        dependencies = CausalIndex.observed(graph)
         clock = ClockConstraints(graph, raw["device_clock"])
         measured_events = {event for event, point in enumerate(clock.points) if point is not None}
 
         # Clock inequalities are transitive, so this check needs no second graph.
-        for source_event, target_event in dependencies.measured_dependencies(measured_events):
+        for source_event, target_event in source.dependencies.measured_dependencies(measured_events):
             clock.constrain(source_event, target_event)
         clock.finish()
         if clock.conflict:
@@ -124,30 +157,28 @@ class NativeCase:
                 f"native rank {rank} measurements have no common causal calibration: {clock.explain(graph)}"
             )
 
-        self.clocks[rank] = clock
-        identities = {}
-        for index, scope in enumerate(graph["scopes"]):
-            if not ActionIdentity.selected(index, scope):
-                continue
-            self.observed_actions += 1
-
-            try:
-                identity = source.record(index, self.groups[rank])
-            except ValueError as error:
-                identity = {"group": self.groups[rank], "scope": index, "action": scope["role"]}
-                self.findings.add("missing_native_identity", identity, {"reason": str(error)})
-            else:
-                self.control_declarations[source.control_key(index, identity)].add(source.declared_control(index))
-
-            identities[index] = identity
-
-        if self.joint_execution:
-            self.cpu.native_graph(rank, graph)
-        self.protocol.observe(raw, self.groups[rank])
-        self.dependencies[rank] = dependencies
-        self.sources[rank] = source, raw, identities
-
+        source.clock = clock
+        source.logical = elided
         return source
+
+    def record_rank(self, rank, evidence):
+        source, raw = evidence.contents, evidence.raw
+        if self.joint_execution:
+            self.cpu.native_graph(rank, source.graph)
+        self.protocol.observe(raw, self.groups[rank])
+
+        self.logical[rank] = evidence.logical
+        self.clocks[rank] = evidence.clock
+        self.dependencies[rank] = evidence.dependencies
+        self.sources[rank] = source, raw, evidence.identities
+        self.observed_actions += len(evidence.identities)
+        self.findings.collect(evidence.findings)
+        for key, values in evidence.controls.items():
+            self.control_declarations[key].update(values)
+        return source
+
+    def observe(self, rank, graph, raw, logical_coordinates=None):
+        return self.record_rank(rank, self.rank_evidence(rank, graph, raw, logical_coordinates))
 
     def completion_boundaries(self, rank, scope, *, peer_handoffs=False):
         source, _, _ = self.sources[rank]

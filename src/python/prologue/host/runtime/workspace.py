@@ -20,13 +20,21 @@ def file_lock(path: Path, *, blocking: bool = False):
         yield
 
 
+def file_digest(path: Path) -> str:
+    checksum = sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1 << 20):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
 class BinarySnapshot:
     def __init__(self, source: Path):
         self.source = source.resolve(strict=True)
-        self.digest = sha256(self.source.read_bytes()).hexdigest()
+        self.digest = file_digest(self.source)
 
     def check(self, snapshot: Path):
-        if sha256(snapshot.read_bytes()).hexdigest() != self.digest:
+        if file_digest(snapshot) != self.digest:
             raise ValueError(f"task executable differs from the requested binary: {snapshot}")
 
     def copy_to(self, snapshot: Path):

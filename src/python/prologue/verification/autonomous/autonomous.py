@@ -2,14 +2,13 @@
 
 from subprocess import TimeoutExpired
 
-from prologue.common.io import read_json
 from prologue.common.observation import CapturedWorkers
-from prologue.host.libraries.release import LibraryRelease
 from prologue.host.workflow.options import PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
 from prologue.verification.runner import VerificationRun
 
 from .latency_metrics import LatencyComparison, NativeLatencyMetrics
+from .seal import PredictionSeal
 
 
 class AutonomousVerification(VerificationRun):
@@ -79,30 +78,47 @@ class AutonomousVerification(VerificationRun):
 
     def verify(self):
         args = self.arguments
-        source = read_json(args.input)
-        release = LibraryRelease(args.libraries)
-        options = PredictionOptions(output=self.output / "prediction", timeout=args.timeout, binary=args.binary,
-                                  modeling_image=args.modeling_image, control_image=args.control_image,
-                                  execution_inputs=None, execution_trace=args.details)
-        process = PredictionProcess(options, release, source, self.adapter)
+        source, release = args.source, args.release
+        if args.sealed_prediction is None:
+            options = PredictionOptions(output=self.output / "prediction", timeout=args.timeout, binary=args.binary,
+                                      modeling_image=args.modeling_image, control_image=args.control_image,
+                                      execution_inputs=None, execution_trace=args.details)
+            process = PredictionProcess(options, release, source, self.adapter)
+            task = process.task
+        else:
+            process = None
+            task = self.adapter(source, release.templates)
 
-        if process.task.binding is None:
-            self.report["gap"] = process.task.missing_workers()
+        if task.binding is None:
+            self.report["gap"] = task.missing_workers()
             return self.finish("template_gap")
         recording = self.recording
 
-        if status := self.training_gap(templates=process.task.binding, costs=release.costs):
+        if status := self.training_gap(templates=task.binding, costs=release.costs):
             return self.finish(status)
 
         # Only the scoring step consumes native timing. A cold reference still leaves a real prediction outcome.
-        prediction = self.report["prediction_status"] = self.predict(process)
+        document = None
+        if process is not None:
+            prediction = self.predict(process)
+            path = self.output / "prediction/result.json"
+        else:
+            try:
+                path, document = PredictionSeal.read(
+                    args.sealed_prediction, args.input, recording.inputs["deployment"], release
+                )
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                return self.finish("sealed_prediction_mismatch", error=str(error))
+
+            self.report.update(prediction_result=str(path), prediction_seal=str(args.sealed_prediction.resolve()))
+            prediction = "completed"
+
+        self.report["prediction_status"] = prediction
         reference = self.report["reference_status"] = self.qualify_reference(recording, source)
         if prediction != "completed":
             return self.finish(prediction)
         if reference != "qualified":
             return self.finish(reference)
 
-        self.report["prediction"] = LatencyComparison(
-            self.report["native"], self.output / "prediction/result.json"
-        ).report()
+        self.report["prediction"] = LatencyComparison(self.report["native"], path, document).report()
         return self.finish("compared")

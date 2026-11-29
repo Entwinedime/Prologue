@@ -3,7 +3,10 @@
 import json
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from gc import disable
 from heapq import heappop, heappush
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,11 +14,25 @@ from prologue.common.io import content_id, read_json
 from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.libraries.release import asset_path
 from prologue.host.libraries.templates import TemplatePublication
+from prologue.integrations.bindings import route, use_route
 from prologue.verification.core import RawCaseSource
 from prologue.verification.core.actions import ActionScopes
 from prologue.verification.core.adapters import device_effects, stream_declarations
 from prologue.verification.core.native_case import NativeCase
-from prologue.verification.engine import FindingLedger, ReportBuilder, TraceReader
+from prologue.verification.engine import FindingLedger, ReportBuilder
+
+try:
+    from orjson import loads as load_graph_json
+except ImportError:
+    load_graph_json = json.loads
+
+
+def read_graph(path):
+    data = path.read_bytes()
+    try:
+        return load_graph_json(data)
+    except json.JSONDecodeError:
+        return json.loads(data)
 
 
 class SourceEvidence:
@@ -41,7 +58,8 @@ class SourceEvidence:
 
     def coordinate(self, anchor):
         span = self.facts["spans"][anchor["span"]]
-        self.require(span["begin"] <= anchor["order"] <= span["end"], f"anchor outside span: {anchor}")
+        if not span["begin"] <= anchor["order"] <= span["end"]:
+            raise ValueError(f"anchor outside span: {anchor}")
         resource = span["resource"]
 
         # Serial boundaries can be shared by adjacent spans; concurrent services retain their own span identity.
@@ -67,10 +85,13 @@ class SourceEvidence:
 
         for index, (event, anchor) in enumerate(zip(graph["events"], evidence["events"], strict=True)):
             key = self.coordinate(anchor)
-            self.require(key not in coordinates, f"duplicate projected coordinate: {key}")
+            if key in coordinates:
+                raise ValueError(f"duplicate projected coordinate: {key}")
             coordinates[key] = index
-            self.require(event["resource"] == key[0], f"event {index} changes source resource")
-            self.require(anchor["time_ns"] == times[key[:2]], f"event {index} changes source measurement")
+            if event["resource"] != key[0]:
+                raise ValueError(f"event {index} changes source resource")
+            if anchor["time_ns"] != times[key[:2]]:
+                raise ValueError(f"event {index} changes source measurement")
 
         required = set()
 
@@ -134,12 +155,12 @@ class SourceEvidence:
         return declaration
 
     def validate_coverage(self, coordinates, required):
-        ancestors = []
+        parents = []
         for index, scope in enumerate(self.facts["scopes"]):
             parent = scope["parent"]
             self.require((parent is None and index == 0) or (parent is not None and 0 <= parent < index),
                          f"scope {index} has an invalid source parent")
-            ancestors.append({index} | (ancestors[parent] if parent is not None else set()))
+            parents.append(parent)
 
         spans, boundaries, touching = defaultdict(list), defaultdict(list), defaultdict(set)
         for index, span in enumerate(self.facts["spans"]):
@@ -158,7 +179,7 @@ class SourceEvidence:
 
         expected, orders = Counter(), set()
         for key, points in boundaries.items():
-            self.partition_lane(key, points, spans[key], touching, ancestors, expected, orders)
+            self.partition_lane(key, points, spans[key], touching, parents, expected, orders)
 
         # Compare the whole partition, not just the pieces that survived projection.
         actual = Counter((span, work["scope"], work["resource"], work["kind"], work["start"], work["finish"],
@@ -174,7 +195,20 @@ class SourceEvidence:
 
         return orders
 
-    def partition_lane(self, key, points, spans, touching, ancestors, expected, orders):
+    @staticmethod
+    def scope_owner(parents, owners):
+        pending = iter(owners)
+        owner = next(pending)
+        for other in pending:
+            # Parents always precede their children, so the larger index can advance safely to its parent.
+            while owner != other:
+                if owner > other:
+                    owner = parents[owner]
+                else:
+                    other = parents[other]
+        return owner
+
+    def partition_lane(self, key, points, spans, touching, parents, expected, orders):
         """Rebuild the native partition and check every shared boundary's semantic owner."""
 
         resource = self.facts["resources"][key[0]]
@@ -206,9 +240,11 @@ class SourceEvidence:
             if span is not None:
                 owners.add(span["scope"])
 
-            common = set.intersection(*(ancestors[owner] for owner in owners))
+            if not owners:
+                raise ValueError(f"event {start} has no source semantic owner")
             self.require(
-                self.graph["events"][start]["scope"] == max(common), f"event {start} changes source semantic owner"
+                self.graph["events"][start]["scope"] == self.scope_owner(parents, owners),
+                f"event {start} changes source semantic owner",
             )
             preceding = span["scope"] if span is not None else None
 
@@ -391,14 +427,14 @@ class ProductionEvidence:
     def observe_rank(self, native_case, rank, facts, retain_measurements):
 
         # SDK/facts belong to this rank; verification can retain the independently checked service evidence.
-        graph, native = TraceReader.worker(self.capture, native_case.graphs, rank)
+        graph, native = self.read_worker(native_case, rank)
         SourceEvidence.require(native["environment"] == facts["environment"], "clock source environment differs")
         native_evidence, effects = device_effects(graph,
             self.capture, rank, native, facts, self.production / f"work/{rank}-sdk/trace.json",
         )
         host_fences = native_evidence.inspect_host_fences(graph)
         effects["host_fences"] = len(host_fences)
-        contents = native_case.observe(rank, graph, native, logical_coordinates=native_evidence.logical_coordinates)
+        rank_evidence = native_case.rank_evidence(rank, graph, native, native_evidence.logical_coordinates)
         protocol_posts, external = native_evidence.supplied_protocols(graph)
         measurements = native_evidence.inspect_measurements(external)
 
@@ -415,66 +451,129 @@ class ProductionEvidence:
             graph, private_streams, device_intervals, links, launches, payload_times
         )
         generations = native_evidence.event_generations
-        signals = native_evidence.inspect_signals(contents, native_case.dependencies[rank], generations)
+        signals = native_evidence.inspect_signals(rank_evidence.contents, rank_evidence.dependencies, generations)
         stream_roles = native_evidence.inspect_stream_roles(*stream_declarations(native), generations[1])
         report = SourceEvidence(
-            facts, graph, native_case.clocks[rank], native_case.logical[rank], self.details,
+            facts, graph, rank_evidence.clock, rank_evidence.logical, self.details,
         ).inspect()
         report.update(native_effects=effects, native_stream_roles=stream_roles, native_payload=payload,
                       native_measurements=measurements, native_boundaries=boundaries, native_services=services,
                       native_submissions=submissions, native_signals=signals)
 
         if retain_measurements:
+            native_case.record_rank(rank, rank_evidence)
             retain_measurements(native_case, rank, facts, graph, native_evidence, host_fences, launches,
                 payload_times, report, self.details)
-        return report
+        return report, rank_evidence
 
-    def inspect(self, *, retain_measurements=None):
-        publication = read_json(self.production / "result.json")
-        native_case = NativeCase(self.source, self.production / "work")
-        ranks = native_case.workers.observed
-        reports = []
-        document = {
-            "production": str(self.production.resolve()),
-            "capture": str(self.capture.resolve()),
-            "ranks": reports,
-        }
-        origin = read_json(self.production / "production.json")["inputs"]["capture_path"]
+    @staticmethod
+    def unverified_rank(error):
+        return {"mapping": "unverified", "timing": {"status": "unverified"}, "error": str(error)}
 
-        if Path(origin).resolve() != self.capture.resolve() or publication["observed_roles"] != ranks:
-            return native_case, {**document, "native_case": {"status": "unverified",
-                                 "error": "graph production and native capture differ in origin or observed workers"}}
+    def read_worker(self, native_case, rank):
+        return read_graph(native_case.graphs / f"{rank}-graph.json"), read_json(self.capture / f"rank-{rank}.json")
 
+    def inspect_rank(self, native_case, rank, retain_measurements=None):
+        try:
+            facts = read_graph(native_case.graphs / f"{rank}-facts.json")
+            return self.observe_rank(native_case, rank, facts, retain_measurements)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            return self.unverified_rank(error), None
+
+    def inspect_worker(self, rank, selection, keep_clocks):
+        with use_route(selection):
+            case = NativeCase(self.source, self.production / "work")
+            report, observed = self.inspect_rank(case, rank)
+
+        if observed is None:
+            return report, None, set()
+        return report, observed.clock if keep_clocks else None, observed.logical
+
+    def assemble(self, native_case, ranks):
+        errors = {}
         for rank in ranks:
             try:
-                facts = read_json(native_case.graphs / f"{rank}-facts.json")
-                report = self.observe_rank(
-                    native_case, rank, facts, retain_measurements if native_case.joint_execution else None
-                )
+                observed = native_case.rank_structure(rank, *self.read_worker(native_case, rank))
+                native_case.record_rank(rank, observed)
             except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                errors[rank] = self.unverified_rank(error)
+        return errors
 
-                # A malformed or absent source is a finding; continue the remaining independent ranks.
-                report = {"mapping": "unverified", "timing": {"status": "unverified"}, "error": str(error)}
+    def parallel_review(self, native_case, ranks, keep_clocks):
+        # These short-lived workers allocate acyclic trace indexes, then exit with their own memory.
+        with ProcessPoolExecutor(max_workers=min(len(ranks), 8), mp_context=get_context("spawn"),
+                                 initializer=disable) as workers:
+            selection = route()
+            futures = [workers.submit(self.inspect_worker, rank, selection, keep_clocks) for rank in ranks]
+
+            # The coordinator checks joint dependencies while each worker checks its original SDK evidence.
+            errors = self.assemble(native_case, ranks)
+            case_report = self.case_report(native_case, not errors)
+            reports = []
+            for rank, future in zip(ranks, futures, strict=True):
+                report, clock, logical = future.result()
+                if report["mapping"] == "consistent":
+                    report = errors.get(rank, report)
+                native_case.clocks[rank], native_case.logical[rank] = clock, logical
+                reports.append({"rank": rank, **report})
+
+        if native_case.joint_execution and not self.consistent(reports):
+            case_report = self.case_report(native_case, False)
+        if "logical_wait_boundaries" in case_report:
+            case_report["logical_wait_boundaries"] = sum(map(len, native_case.logical.values()))
+        return reports, case_report
+
+    def serial_review(self, native_case, ranks, retain_measurements):
+        reports = []
+        for rank in ranks:
+            report, observed = self.inspect_rank(native_case, rank, retain_measurements)
+            if observed is not None and retain_measurements is None:
+                try:
+                    native_case.record_rank(rank, observed)
+                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                    report = self.unverified_rank(error)
 
             reports.append({"rank": rank, **report})
+        return reports, self.case_report(native_case, self.consistent(reports))
 
-        case_report = {"status": "unverified", "error": "one or more worker mappings are unverified"}
+    @staticmethod
+    def consistent(reports):
+        return all(report["mapping"] == "consistent" for report in reports)
+
+    def case_report(self, native_case, consistent):
         if not native_case.joint_execution:
-            case_report = {
+            return {
                 "status": "local_worker_observations",
                 "windows": {
                     owner: [list(window.observed) for window in windows]
                     for owner, windows in native_case.workers.windows.items()
                 },
             }
-        elif all(report["mapping"] == "consistent" for report in reports):
-            try:
-                native_case.finish()
-                case_report = native_case.report(self.details)
-            except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-                case_report = {"status": "unverified", "error": str(error)}
+        if not consistent:
+            return {"status": "unverified", "error": "one or more worker mappings are unverified"}
+        try:
+            native_case.finish()
+            return native_case.report(self.details)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            return {"status": "unverified", "error": str(error)}
 
-        return native_case, {**document, "native_case": case_report}
+    def inspect(self, *, retain_measurements=None, keep_clocks=True):
+        publication = read_json(self.production / "result.json")
+        native_case = NativeCase(self.source, self.production / "work")
+        ranks = native_case.workers.observed
+        document = {"production": str(self.production.resolve()), "capture": str(self.capture.resolve()), "ranks": []}
+        origin = read_json(self.production / "production.json")["inputs"]["capture_path"]
+
+        if Path(origin).resolve() != self.capture.resolve() or publication["observed_roles"] != ranks:
+            return native_case, {**document, "native_case": {"status": "unverified",
+                                 "error": "graph production and native capture differ in origin or observed workers"}}
+
+        retain = retain_measurements if native_case.joint_execution else None
+        if len(ranks) > 1 and not retain:
+            reports, case_report = self.parallel_review(native_case, ranks, keep_clocks)
+        else:
+            reports, case_report = self.serial_review(native_case, ranks, retain)
+        return native_case, {**document, "ranks": reports, "native_case": case_report}
 
     @staticmethod
     def qualification(document):

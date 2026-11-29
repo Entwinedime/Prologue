@@ -154,10 +154,10 @@ class NativeLatencyMetrics:
 
 
 class LatencyComparison:
-    def __init__(self, native, prediction):
+    def __init__(self, native, prediction, document=None):
         self.native = native
         self.path = prediction
-        self.result = read_json(prediction)
+        self.result = read_json(prediction) if document is None else document
 
     def report(self):
         result = self.result
