@@ -4,6 +4,8 @@ from collections import defaultdict
 
 from prologue.common.cost import cost_identity
 
+from .contracts import batch_cost_axes
+
 
 class NativeHostCalls:
     batch_roles = {"run_batch", "launch", "output_prepare", "output_skip"}
@@ -15,6 +17,7 @@ class NativeHostCalls:
         self.children = defaultdict(list)
         self.batch_of = {0: None}
         self.batches = defaultdict(list)
+        self.batch_geometry = {}
         self.dimensions = {0: {}}
 
         for scope in scopes[1:]:
@@ -31,11 +34,12 @@ class NativeHostCalls:
             if scope["role"] == "run_batch":
                 self.batch_of[identity] = identity
                 self.batches[self.batch_key(scope)].append(identity)
+                self.batch_geometry[identity] = batch_cost_axes(scope["work"]["members"])
 
     @staticmethod
     def batch_key(scope):
         work = scope["work"]
-        members = tuple((row["id"], row["new_tokens"], row["phase"]) for row in work["members"])
+        members = tuple((row["new_tokens"], row["phase"]) for row in work["members"])
         return work["phase"], members
 
     @classmethod
@@ -84,8 +88,15 @@ class NativeHostCalls:
 
         return indexed
 
-    def child_keys(self, identity):
-        return tuple(self.calls[child] for child in self.children[identity])
+    def local_call(self, identity):
+        call = self.calls[identity]
+        if call[0] in self.batch_roles:
+            return *call[:3], self.batch_key(self.scopes[identity])
+        return call
+
+    def child_keys(self, identity, *, local=False):
+        key = self.local_call if local else self.calls.__getitem__
+        return tuple(key(child) for child in self.children[identity])
 
     def exact_pairs(self, observed):
         paths = {}
@@ -107,14 +118,62 @@ class NativeHostCalls:
             right = (scope for scope in targets if scope not in used_target)
             for original, timed in zip(left, right, strict=False):
                 self.pair_subtree(observed, original, timed, pairs)
+
+        # Match local leaf work independently of the scheduling identities around it.
+        source = self.leaf_operands(exact.keys() | pairs.keys())
+        targets = observed.leaf_operands(set(exact.values()) | set(pairs.values()))
+        for key, scopes in source.items():
+            pairs.update(zip(scopes, targets.get(key, ()), strict=False))
         return pairs
+
+    def leaf_operands(self, used):
+        indexed = defaultdict(list)
+        for identity, call in self.calls.items():
+            if identity in used or call is None or self.children[identity]:
+                continue
+
+            scope = self.scopes[identity]
+            parent = self.calls[scope["parent"]]
+            if call[0] == "batch_transform":
+                operands = scope["work"]["context"]["operation"], cost_identity(scope["parameters"])
+            elif call[0] == "host_read":
+                condition = scope["bindings"].get("condition")
+                if condition is None:
+                    continue
+                operands = self.detached_batch(scope), cost_identity(condition), cost_identity(scope["parameters"])
+            elif call[0] == "segment":
+                geometry = self.detached_batch(scope)
+                parameters = scope.get("parameters")
+                if geometry is None and not parameters:
+                    continue
+
+                boundary = scope["work"]["continuation"]
+                physical = geometry if geometry is not None else cost_identity(parameters)
+                operands = (boundary["owner"], boundary["entry"], boundary["exit"],
+                            cost_identity(scope["bindings"]["condition"]), physical)
+            else:
+                continue
+
+            indexed[call[:3], parent[:3] if parent else None, operands].append(identity)
+        return indexed
+
+    def detached_batch(self, scope):
+        if scope["role"] == "host_read":
+            return self.batch_key(scope)
+
+        parent = self.scopes[scope["parent"]]
+        work = parent["work"]
+        members = work.get("members")
+        if (self.batch_of[scope["id"]] is None and parent["role"] == "invocation" and "phase" in work and members
+                and all({"new_tokens", "phase"} <= member.keys() for member in members)):
+            return self.batch_key(parent)
+        return None
 
     def pair_subtree(self, observed, original, timed, pairs):
         work = [(original, timed)]
         for source, target in work:
-            source_call, target_call = self.calls[source], observed.calls[target]
-            if (source_call[:3] != target_call[:3] or (source != original and source_call != target_call)
-                    or self.child_keys(source) != observed.child_keys(target)):
+            if (self.local_call(source) != observed.local_call(target)
+                    or self.child_keys(source, local=True) != observed.child_keys(target, local=True)):
                 continue
 
             measured = observed.scopes[target]
@@ -123,21 +182,61 @@ class NativeHostCalls:
             pairs[source] = target
             work.extend(zip(self.children[source], observed.children[target], strict=True))
 
-    def supports_local_work(self, scope, features, observed, aligned_scopes):
+    def local_features(self, scope, features, observed, aligned_scopes):
         sources = scope["bindings"]["source_scopes"]
-        if len(sources) != 1 or scope["kv_accesses"] or scope["slot_accesses"] or sources[0] not in aligned_scopes:
-            return False
+        if len(sources) != 1 or sources[0] not in aligned_scopes:
+            return None
 
         source, = sources
-        batch = self.scopes[self.batch_of[source]]
-        axes = features["axes"]
-        if features["phase"] != batch["work"]["phase"] or not self.local_batch_axes <= axes.keys():
-            return False
+        timed = aligned_scopes[source]
+        measured_scope = observed.scopes[timed]
+        slots = {access["members"]: access["requests"] for access in scope["slot_accesses"]
+                 if (access["space"], access["pool"]) == ("slot", "local")}
 
-        # Native dimensions supplement the query geometry without importing parameters from the detailed run.
-        measured = observed.dimensions[aligned_scopes[source]]
-        return all(k.startswith("parameter.") and measured.get(k.removeprefix("parameter.")) == axes[k]
-                   for k in axes.keys() - self.local_batch_axes)
+        # Runtime pairing proves timing ownership. Mutable operands also need a native witness on both sides.
+        if len(slots) != len(scope["slot_accesses"]) or slots != measured_scope.get("slot_operands", {}):
+            return None
+
+        axes = features["axes"]
+        stateful = bool(scope["kv_accesses"])
+
+        # The timing trace records both enclosing tensor sizes and explicit local operands.
+        parameters = observed.dimensions[timed] | measured_scope.get("parameters", {})
+        param_axes = {"parameter." + name: value for name, value in parameters.items()}
+        if axes and not stateful and axes.items() <= param_axes.items():
+            return features
+
+        source_batch = self.batch_of[source]
+        target_batch = observed.batch_of[timed]
+        if source_batch is None:
+            geometry = (observed.detached_batch(measured_scope)
+                        if measured_scope["role"] in {"segment", "host_read"} else None)
+            if stateful or geometry is None:
+                return None
+
+            phase, members = geometry
+            tokens = sum(count for count, _ in members)
+            measured = {"batch.members": len(members), "batch.query_tokens": tokens,
+                        "parameter.members": len(members), "parameter.input_tokens": tokens}
+            return features if axes and phase == features["phase"] and axes.items() <= measured.items() else None
+
+        if target_batch is None or not self.local_batch_axes <= axes.keys():
+            return None
+
+        original = self.scopes[source_batch]["work"]
+        measured = observed.scopes[target_batch]["work"]
+        if features["phase"] != original["phase"] or original["phase"] != measured["phase"]:
+            return None
+
+        geometry = self.batch_geometry[source_batch]
+        if stateful and not geometry.keys() <= axes.keys():
+            return None
+        if not axes.items() <= (param_axes | geometry).items():
+            return None
+
+        # Runtime-aligned calls publish their own batch coordinates, including the measured KV context.
+        timed_axes = param_axes | observed.batch_geometry[target_batch]
+        return features | {"axes": {name: timed_axes[name] for name in axes}}
 
 
 class PdNotificationSamples:

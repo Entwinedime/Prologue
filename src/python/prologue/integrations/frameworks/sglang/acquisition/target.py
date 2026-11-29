@@ -67,30 +67,32 @@ class SGLangTask:
                 "instances": instances}
 
     def participants(self, description: InstanceConfiguration):
-        representatives = {}
+        observations = {}
         for index, header in enumerate(self.workers):
             domain = header["domain"]
             if domain["implementation"]["disaggregation_mode"] != description.mode:
                 continue
 
             rank = header["resources"][0]["rank"]
-            if rank in representatives:
-                raise ValueError(f"more than one library claims representative worker {rank}")
-            representatives[rank] = index, domain
+            if rank in observations:
+                raise ValueError(f"more than one library claims observed worker {rank}")
+            observations[rank] = index, domain
 
-        domain = next(iter(representatives.values()))[1]
+        domain = next(iter(observations.values()))[1]
         common = WorkerDomain.role_plan(domain)
-        if any(WorkerDomain.role_plan(source) != common for _, source in representatives.values()):
+        if any(WorkerDomain.role_plan(source) != common for _, source in observations.values()):
             raise ValueError("candidate libraries describe different native role plans or implementation environments")
 
         roles = domain["worker_roles"].values()
         participants = []
         for role in sorted(roles, key=lambda r: (r["parallel"]["pp_rank"], r["parallel"]["tp_rank"])):
             rank, representative = role["parallel"]["rank"], role["representative"]
-            if representative not in representatives:
+            if representative not in observations:
                 raise ValueError(f"worker {rank} requires missing representative library {representative}")
 
-            index, source = representatives[representative]
+            # Explicit observations can cover native branches absent from the representative's workload.
+            observed_rank = rank if rank in observations else representative
+            index, source = observations[observed_rank]
             participants.append({"id": f"{description.identity}/{rank}", "rank": rank, "template": index,
                                  "environment": WorkerDomain.bind_worker(source, role)})
 

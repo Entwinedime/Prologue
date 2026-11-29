@@ -1,17 +1,24 @@
 """Acquire receiver table and vocabulary cuts through their native worker entry points."""
 
 from collections import defaultdict
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from prologue.common.cost import ServiceSamples, cost_features, cost_identity
 from prologue.common.io import read_json
 from prologue.host.acquisition.rules import EvidenceGap
 from prologue.host.libraries.release import asset_path
+from prologue.host.performance.requirements import MeasuredWork
 from prologue.integrations.bindings import RuleName, device_runtime, platform_backend
 from prologue.integrations.frameworks.sglang.abi.registry import symbols
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
 
 from ..contracts import CopyOperand, LocalCut, LocalRule, WorkerDomain, embedding_rule
 from ..endpoints import copy_sizes
+from ..evidence import CostSamples
+from ..host_samples import HostCostSamples
+from ..readback import WorkerCapture
 
 
 class LocalPrebuilt(LocalRule):
@@ -68,8 +75,12 @@ class LocalPrebuilt(LocalRule):
                         impl["model"]["_name_or_path"])
 
     def qualify(self, queries, recording, timeout=None):
+        facts, measurements = (self.recording_part(recording, part) for part in ("facts", "boundary"))
+        answers = self.qualify_rows(queries, facts, measurements["rows"])
+        return self.asset("structure/receiver.json", facts, answers)
+
+    def qualify_rows(self, queries, facts, measurements):
         answers = []
-        facts, measurements = (self.recording_part(recording, part) for part in ("facts", "measurements"))
         environment, rank, _ = WorkerDomain.local_environment(facts["environment"])
         calls = [scope for scope in facts["scopes"] if scope["role"] == "segment"
                  and scope["bindings"]["segment"]["owner"] == self.condition["owner"]]
@@ -106,8 +117,80 @@ class LocalPrebuilt(LocalRule):
         # One observation contains all calls. A failed readback would make a shared source unsafe to import.
         if any(answer["status"] != "qualified" for answer in answers):
             incomplete = {"status": "untriggered", "missing": "verified_session"}
-            return {}, [answer if answer["status"] != "qualified" else incomplete for answer in answers]
-        return {"structure/receiver.json": facts}, answers
+            return [answer if answer["status"] != "qualified" else incomplete for answer in answers]
+        return answers
+
+
+class LocalPrebuiltHost(LocalPrebuilt):
+    name = "sglang.pd_receiver_host_service"
+    priority = 20
+    compiler_gap = "missing_work_compiler"
+
+    def matches(self, query):
+        if query.get("work") not in {"host", "device", "transfer"}:
+            return False
+
+        work = query["definition"]["work"][query["interval"]]
+        invocation = query.get("invocation", {})
+        domain = query["domain"]
+        return ("copy" not in work and invocation.get("condition") == self.condition
+                and WorkerDomain.native_domain(domain) and domain["implementation"]["disaggregation_mode"] == "decode")
+
+    @staticmethod
+    def invocation(query):
+        return query["invocation"] | {"domain": query["domain"]}
+
+    @classmethod
+    def invocations(cls, queries):
+        batches = {}
+        for query in queries:
+            invocation = cls.invocation(query)
+            batches.setdefault(cost_identity(invocation), invocation)
+
+        return batches
+
+    @classmethod
+    def session_key(cls, query, deployment):
+        return super().session_key(cls.invocation(query), deployment)
+
+    def cut(self, queries, session, deployment, arguments):
+        cut = super().cut(list(self.invocations(queries).values()), session, deployment, arguments)
+        return replace(cut, worker="--local-prebuilt-pair", host_timing=True)
+
+    def qualify(self, queries, recording, timeout=None):
+        rank = WorkerDomain.rank(queries[0]["domain"])
+        structure, timing = (WorkerCapture(recording, rank, part) for part in ("structure", "timing"))
+        trace = structure.source / "sdk/trace.json"
+        facts = structure.observed_facts(structure.source, rank, trace)
+        batches = self.invocations(queries)
+        results = self.qualify_rows(list(batches.values()), facts, structure.boundary()["rows"])
+        if any(result["status"] != "qualified" for result in results):
+            by_batch = dict(zip(batches, results, strict=True))
+            answers = [by_batch[cost_identity(self.invocation(query))] for query in queries]
+            return {}, answers
+
+        model = self.compiler(timeout)
+        with TemporaryDirectory(dir=recording.directory.parent) as scratch:
+            catalog = structure.project_work(facts, model, Path(scratch))
+            host = HostCostSamples.local(structure, timing, catalog)
+
+            # The structural run also measures device work and transfers owned by this receiver cut.
+            products = CostSamples.device_support(facts, catalog)
+            if host["samples"]:
+                products["samples/receiver-host.json"] = host
+
+        uncovered = {asset: MeasuredWork(table).uncovered(queries, None, None) for asset, table in products.items()}
+        answers = []
+        for index in range(len(queries)):
+            asset = next((name for name, missing in uncovered.items() if index not in missing), None)
+            if asset is None:
+                answers.append({"status": "untriggered", "detail": "requested_work_interval_was_not_measured"})
+                continue
+
+            answers.append({"status": "qualified", "asset": asset,
+                            "support": [name for name in products if name != asset]})
+
+        return (products if any(answer["status"] == "qualified" for answer in answers) else {}), answers
 
 
 class LocalEmbedding(LocalRule):
@@ -302,4 +385,4 @@ class LocalCopies(CopyOperand, LocalRule):
         return products, answers
 
 
-rules = (LocalPrebuilt, LocalEmbedding, LocalCopies)
+rules = (LocalPrebuilt, LocalPrebuiltHost, LocalEmbedding, LocalCopies)

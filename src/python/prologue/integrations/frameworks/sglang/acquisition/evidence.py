@@ -72,10 +72,11 @@ class CostSamples:
 
     @classmethod
     def structural_rank(cls, recording):
+        batch = recording.inputs["job"].get("batch")
 
         # A paired CPU probe also contains one independently observed device cut at this shape.
-        if "probes" in recording.manifest or recording.inputs["rule"] == cls.batch_rule:
-            return recording.inputs["job"]["batch"].get("rank", 0)
+        if batch is not None and ("probes" in recording.manifest or recording.inputs["rule"] == cls.batch_rule):
+            return batch.get("rank", 0)
         return None
 
     @classmethod

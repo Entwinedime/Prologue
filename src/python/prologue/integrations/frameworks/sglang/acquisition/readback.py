@@ -31,8 +31,8 @@ class WorkerCapture:
             self.descend("workers", str(rank))
             if (self.manifest["rank"], self.manifest["framework_revision"]) != (rank, revision):
                 raise ValueError("local capture manifest belongs to a different worker")
-        elif rank != 0:
-            raise ValueError("a single-worker recording contains only rank zero")
+        elif self.manifest.get("rank", 0) != rank:
+            raise ValueError("standalone capture manifest belongs to a different worker")
 
     def descend(self, group, key):
         self.source = asset_path(self.source, self.manifest[group][key])

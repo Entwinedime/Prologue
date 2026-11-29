@@ -8,7 +8,7 @@ from prologue.host.acquisition.rules import EvidenceGap
 from prologue.integrations.bindings import RuleName, platform_backend
 from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
 
-from ..contracts import CopyOperand, LocalCut, LocalRule, WorkerDomain
+from ..contracts import CopyOperand, LocalCut, LocalRule, WorkerDomain, batch_cost_axes
 from ..endpoints import outside_edges
 
 
@@ -173,10 +173,8 @@ class LocalAttention(LocalRule):
 
     @staticmethod
     def axes(lengths):
-        count, total = len(lengths), sum(lengths)
-        return {"batch.members": count, "batch.query_tokens": count, "batch.max_query_tokens": 1,
-                "batch.context_tokens": total, "batch.max_context_tokens": max(lengths),
-                "batch.attention_pairs": total + count, "parameter.model_tokens": count}
+        members = [{"new_tokens": 1, "context_tokens": length} for length in lengths]
+        return batch_cost_axes(members) | {"parameter.model_tokens": len(members)}
 
     @staticmethod
     def contexts(axes):

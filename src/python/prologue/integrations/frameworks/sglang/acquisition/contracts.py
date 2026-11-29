@@ -16,6 +16,19 @@ from prologue.integrations.frameworks.sglang.shared.configuration import (
 )
 
 
+def batch_cost_axes(members):
+    query = [member["new_tokens"] for member in members]
+    context = [member["context_tokens"] for member in members]
+    return {
+        "batch.members": len(members),
+        "batch.query_tokens": sum(query),
+        "batch.context_tokens": sum(context),
+        "batch.max_context_tokens": max(context, default=0),
+        "batch.max_query_tokens": max(query, default=0),
+        "batch.attention_pairs": sum(q * (2 * c + q + 1) // 2 for q, c in zip(query, context, strict=True)),
+    }
+
+
 class WorkerDomain(WorkerRoles):
     """Identify the serving structure and verify the worker environment used by native control."""
 

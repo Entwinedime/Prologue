@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 
-from prologue.common.cost import ServiceSamples, WorkCatalog
+from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
 from prologue.common.io import read_json, read_jsonl, write_json
 from prologue.common.observation import CapturedWorkers, ThreadService
 from prologue.host.acquisition.recording import PublishedCapture
@@ -123,6 +123,48 @@ class HostCostSamples:
                 # The waiting thread can sleep while the transport progresses. Count its actual CPU service only.
                 samples.add_external(identity, "host", features, duration)
 
+    @staticmethod
+    def transfer_timings(original, source, host, records, rank):
+        timing = records[rank].get("state_transfer")
+        if not timing or not timing["calls"]:
+            return {}
+
+        peers = {}
+        for instance in host.manifest["instances"]:
+            for actor in instance["native_participants"]:
+                record = records.get(actor)
+                if record is None:
+                    record = read_json(host.source / instance["host_samples"][str(actor)])
+                session = record["state_transfer"]["session"]
+                if record["rank"] != actor or record["clock"] != "monotonic_raw_ns" or session in peers:
+                    raise ValueError("state transfer timing requires distinct native workers on the RAW clock")
+                peers[session] = actor
+
+        pools = source.source / original.get("kv_pool_directory", "kv-pools")
+        registered = [read_json(pools / f"{actor}.json") for actor in peers.values()]
+        reference = {row["registration"]["session"]: row["parallel"]["rank"] for row in registered}
+        if set(reference.values()) != set(peers.values()):
+            raise ValueError("state transfer measurements use different physical participants")
+
+        measured, observed = defaultdict(list), defaultdict(list)
+
+        # Session identifiers change between runs. Normalize each session through its observed worker.
+        for row in timing["calls"]:
+            if row["session"] in peers:
+                key = peers[row["session"]], cost_identity(row["key"])
+                begin, end = row["interval_ns"]
+                if not 0 <= begin < end:
+                    raise ValueError("state transfer timing has an invalid native call interval")
+                measured[key].append(end - begin)
+
+        for scope in original["scopes"]:
+            transfer = scope.get("native_transfer", {})
+            if "timing_key" in transfer and transfer["session"] in reference:
+                observed[reference[transfer["session"]], cost_identity(transfer["timing_key"])].append(scope["id"])
+
+        return {scopes[0]: measured[key][0] for key, scopes in observed.items()
+                if len(scopes) == len(measured.get(key, ())) == 1}
+
     @classmethod
     def export(cls, arguments):
         detailed, lightweight = arguments.detailed, arguments.host
@@ -157,12 +199,15 @@ class HostCostSamples:
         if not host["host_timing"] or "profile_windows" in instance or not all_timed:
             raise ValueError("host timing requires all CPU participants from one run on the common RAW clock")
 
-        report = cls().measure(catalog, records, rank, original, source_root, arguments.trace, path.parent)
+        transfers = None
+        if source["deployment"].get("acquisition_mode", "full") == "full":
+            transfers = cls.transfer_timings(original, source_recording, host_recording, records, rank)
+        report = cls().measure(catalog, records, rank, original, source_root, arguments.trace, path.parent, transfers)
         report["observation"] = {"detailed": str(detailed.resolve()), "host": str(lightweight.resolve()), "rank": rank}
         report["native_recordings"] = [source_recording.attempt_id, host_recording.attempt_id]
         write_json(arguments.output, report, replace=False)
 
-    def measure(self, catalog, records, rank, original, source_root, trace_path, directory):
+    def measure(self, catalog, records, rank, original, source_root, trace_path, directory, transfers=None):
         probe = records[rank]
         graph = catalog.graph
         cold = {actor: self.cold_scopes(record) for actor, record in records.items()}
@@ -199,15 +244,30 @@ class HostCostSamples:
         copies = Counter()
         for piece, definition, interval, features in catalog:
             resource = graph["resources"][piece["resource"]]
+            if transfers and resource["kind"] == "service" and ServiceSamples.state_transfer(
+                catalog.definitions[definition], interval
+            ):
+                scope = graph["scopes"][piece["scope"]]
+                origin, = scope["bindings"]["source_scopes"]
+                if (duration := transfers.get(origin)) is not None:
+                    size = sum(length for _, _, length in original["scopes"][origin]["native_transfer"]["blocks"])
+                    if size != scope["parameters"]["transfer_bytes"]:
+                        raise ValueError("state transfer timing disagrees with the projected payload")
+
+                    samples.add(definition, interval, features, duration, copy=(size, "peer_device"),
+                                direct_native_call=True)
+                    self.qualification["paired_state_transfers"] += 1
+                continue
+
             thread_copy = piece["kind"] == "transfer" and resource["kind"] == "thread" and "copy" not in piece
             if not thread_copy and not self.supports(piece, resource):
                 continue
 
             scope = graph["scopes"][piece["scope"]]
+            source, = scope["bindings"]["source_scopes"]
             key = f"{resource['role']}/{scope['role']}"
             direct = False
             if piece["kind"] == "collective":
-                source, = scope["bindings"]["source_scopes"]
                 duration = collectives.get(pairs.get(source))
             else:
                 begin, end = (evidence[piece[side]]["order"] for side in ("start", "finish"))
@@ -216,7 +276,7 @@ class HostCostSamples:
                 if thread_copy:
 
                     # Copies with declared tensor operands use the ready-operand probe.
-                    copy = exact.synchronous_copy(thread, begin, end)
+                    copy = exact.synchronous_copy(source, thread, begin, end)
                     if copy is None:
                         copies["missing"] += 1
                     else:
@@ -226,16 +286,17 @@ class HostCostSamples:
                     continue
 
                 submission = resource["role"] == "submission"
-                duration = exact.duration(thread, begin, end, submission)
+                duration = exact.duration(source, thread, begin, end, submission)
                 direct = (thread, begin, end) in exact.direct_reads
 
-                if duration is None and local_pairs and source_calls.supports_local_work(
-                    scope, features, observed_calls, local_pairs
-                ):
-                    duration = local.duration(thread, begin, end, submission)
-                    if duration is not None:
-                        self.qualification["locally_matched_work"] += 1
-                        direct = (thread, begin, end) in local.direct_reads
+                if duration is None and local_pairs and source in local_pairs:
+                    if (sample_features := source_calls.local_features(scope, features, observed_calls, local_pairs)):
+                        duration = local.duration(source, thread, begin, end, submission)
+                        if duration is not None:
+                            self.qualification["locally_matched_work"] += 1
+                            self.qualification["measured_batch_coordinates"] += sample_features != features
+                            features = sample_features
+                            direct = (thread, begin, end) in local.direct_reads
 
             if duration is None:
                 missing[key] += 1
