@@ -326,7 +326,7 @@ private:
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
             const auto & info = source_.scopes[child].info;
-            const auto & child_definition = library_.definitions[result.frame.definition];
+            const auto & child_definition = *library_.definitions[result.frame.definition];
             TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
             auto bound = call.bind(observed.info.parameters, admitted_members(observed.info.work));
             if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
@@ -340,7 +340,7 @@ private:
         const auto key = definition.document();
         const auto [found, inserted] = shared_.try_emplace(key, library_.definitions.size());
         frame.definition = found->second;
-        if (inserted) library_.definitions.push_back(std::move(definition));
+        if (inserted) library_.definitions.push_back(TemplateDefinition::freeze(std::move(definition)));
     }
 
     const CoarseGraph & source_;

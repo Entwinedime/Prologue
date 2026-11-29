@@ -35,7 +35,7 @@ void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindi
 void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std::map<std::string, std::string> & buffers,
            std::vector<std::size_t> & path, std::vector<const TemplateFrame *> & owners) {
     owners.push_back(&bindings);
-    const auto & definition = library.definitions.at(bindings.definition);
+    const auto & definition = *library.definitions.at(bindings.definition);
     variables(bindings.guard, definition.parameters);
     if (!bindings.bindings.is_object() || bindings.resources.size() != definition.resources.size() || bindings.tensors.size() != definition.ports.size()
         || bindings.children.size() != definition.children.size() || bindings.constants.size() != definition.fixed.size()
@@ -115,7 +115,7 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
 }
 
 void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const nlohmann::json> members) {
-    const auto & definition = library.definitions[bindings.definition];
+    const auto & definition = *library.definitions[bindings.definition];
     parameters = bindings.bind(definition, std::move(parameters));
     if (bindings.guard.evaluate(parameters) == 0) throw std::invalid_argument("local template guard contradicts its source at " + bindings.site);
     for (std::size_t child = 0; child < definition.children.size(); ++child) {
@@ -126,6 +126,112 @@ void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindi
 
 } // namespace
 
+SharedTemplateDefinition TemplateDefinition::freeze(TemplateDefinition definition) {
+    definition.validate();
+    return std::make_shared<const TemplateDefinition>(std::move(definition));
+}
+
+void TemplateDefinition::validate() const {
+    const auto & definition = *this;
+    if (definition.role.empty() || !std::ranges::includes(definition.parameters, definition.fixed))
+        throw std::invalid_argument("invalid template role or fixed parameters");
+    for (const auto & resource : definition.resources) {
+        if (resource.role.empty() || (resource.kind != ResourceKind::Service && !resource.serial))
+            throw std::invalid_argument("invalid template resource slot");
+    }
+    for (const auto resource : definition.events) definition.resources.at(resource);
+    for (const auto resource : definition.imports) definition.resources.at(resource);
+
+    // Shared callers constrain interfaces; the finite frame tree owns concrete implementation choices.
+    for (const auto & child : definition.children) {
+        const auto & callee = child.contract;
+        if (callee.role.empty() || !std::ranges::includes(callee.parameters, callee.fixed))
+            throw std::invalid_argument("invalid child interface role or fixed parameters");
+        for (const auto slot : callee.boundaries) callee.resources.at(slot);
+        for (const auto endpoint : callee.imports) callee.boundaries.at(endpoint);
+        for (const auto endpoint : callee.exports) callee.boundaries.at(endpoint);
+        for (const auto & [source, target] : callee.causality) {
+            callee.boundaries.at(source);
+            callee.boundaries.at(target);
+            if (source == target) throw std::invalid_argument("child interface has cyclic boundary causality");
+        }
+        if (child.imports.size() != callee.imports.size() || child.arguments.size() != callee.parameters.size() - callee.fixed.size())
+            throw std::invalid_argument("template call arguments or imports are incomplete");
+        for (const auto & [name, expression] : child.arguments) {
+            if (!callee.parameters.contains(name) || callee.fixed.contains(name))
+                throw std::invalid_argument("template call overrides a fixed or unknown parameter");
+            if (child.row) variables(expression, {"context_tokens", "new_tokens"});
+            else variables(expression, definition.parameters);
+        }
+    }
+
+    for (const auto & piece : definition.work) {
+        definition.resources.at(piece.resource);
+        if (piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary) throw std::invalid_argument("template charges a wait or pure boundary");
+        if (piece.copy) {
+            for (const auto & extent : piece.copy->tensor.shape) variables(extent, definition.parameters);
+        }
+        reference(definition, piece.start);
+        reference(definition, piece.finish);
+    }
+    for (const auto & endpoint : definition.exports) {
+
+        // Export resolution descends only; an imported alias could create a caller/callee reference cycle.
+        if (endpoint.imported) throw std::invalid_argument("template cannot re-export an imported endpoint");
+        reference(definition, endpoint);
+    }
+    for (const auto & edge : definition.edges) {
+        reference(definition, edge.source);
+        reference(definition, edge.target);
+    }
+    for (const auto & access : definition.slot_accesses) {
+        if (access.field.empty() || access.members.empty())
+            throw std::invalid_argument("template slot access has an incomplete binding");
+        if (!access.publication.empty() && access.access != StateAccess::Write)
+            throw std::invalid_argument("only template slot writes can declare a replicated publication");
+        reference(definition, access.start);
+        reference(definition, access.finish);
+    }
+    for (const auto & access : definition.kv_accesses) {
+        reference(definition, access.start);
+        reference(definition, access.finish);
+    }
+
+    std::set<std::pair<Direction, std::string>> port_names;
+    for (const auto & port : definition.ports) {
+        if (port.name.empty() || !port_names.emplace(port.direction, port.name).second)
+            throw std::invalid_argument("template port has an empty or duplicate name");
+        reference(definition, port.event);
+        if (port.rendezvous) {
+            reference(definition, *port.rendezvous);
+            if (port.direction != Direction::Output || port.use != PortUse::Control || port.relation != Relation::Communication || port.tensor || port.wait)
+                throw std::invalid_argument("invalid template communication completion port");
+        }
+        if (port.wait) {
+            if (port.direction != Direction::Input || port.use != PortUse::Control || port.relation != Relation::Signal || port.tensor
+                || definition.resources.at(port.wait->resource).kind != ResourceKind::Stream)
+                throw std::invalid_argument("invalid template stream wait port");
+
+            reference(definition, port.wait->begin);
+        }
+        if (port.use == PortUse::Data && !port.tensor) throw std::invalid_argument("template data ports require a tensor");
+        if (port.use == PortUse::Signal && (port.relation != Relation::Signal || port.tensor || port.wait || port.rendezvous))
+            throw std::invalid_argument("template completion signal must be a pure signal boundary");
+        if (port.tensor) {
+            if (port.tensor->dtype.empty()) throw std::invalid_argument("template tensor has no dtype");
+            for (const auto & dimension : port.tensor->shape) variables(dimension, definition.parameters);
+            if (const auto & packing = port.tensor->packing) {
+                variables(packing->member_count, definition.parameters);
+                variables(packing->row_extent, definition.parameters);
+            }
+        }
+    }
+
+    for (const auto & child : definition.children) {
+        for (const auto & imported : child.imports) reference(definition, imported);
+    }
+}
+
 void TemplateLibrary::validate_observations() const {
     if (!domain.is_object() || domain.empty() || entries.empty())
         throw std::invalid_argument("template library requires an implementation domain and action entries");
@@ -133,115 +239,15 @@ void TemplateLibrary::validate_observations() const {
     if (!implementations.empty() && (!local_domain.is_object() || local_domain.empty()))
         throw std::invalid_argument("local implementations require an adapter-declared environment domain");
     for (const auto & local : implementations) {
-        const auto & definition = definitions.at(local.definition);
+        const auto & definition = *definitions.at(local.definition);
         if (!local.contract.is_object() || !definition.children.empty() || !definition.kv_accesses.empty() || !definition.slot_accesses.empty())
             throw std::invalid_argument("local implementation must be a closed leaf without request state");
         variables(local.guard, definition.parameters);
     }
 
-    for (std::size_t identity = 0; identity < definitions.size(); ++identity) {
-        const auto & definition = definitions[identity];
-        if (definition.role.empty() || !std::ranges::includes(definition.parameters, definition.fixed))
-            throw std::invalid_argument("invalid template role or fixed parameters");
-        for (const auto & resource : definition.resources) {
-            if (resource.role.empty() || (resource.kind != ResourceKind::Service && !resource.serial))
-                throw std::invalid_argument("invalid template resource slot");
-        }
-        for (const auto resource : definition.events) definition.resources.at(resource);
-        for (const auto resource : definition.imports) definition.resources.at(resource);
-
-        // Shared callers constrain interfaces; the finite frame tree owns concrete implementation choices.
-        for (const auto & child : definition.children) {
-            const auto & callee = child.contract;
-            if (callee.role.empty() || !std::ranges::includes(callee.parameters, callee.fixed))
-                throw std::invalid_argument("invalid child interface role or fixed parameters");
-            for (const auto slot : callee.boundaries) callee.resources.at(slot);
-            for (const auto endpoint : callee.imports) callee.boundaries.at(endpoint);
-            for (const auto endpoint : callee.exports) callee.boundaries.at(endpoint);
-            for (const auto & [source, target] : callee.causality) {
-                callee.boundaries.at(source);
-                callee.boundaries.at(target);
-                if (source == target) throw std::invalid_argument("child interface has cyclic boundary causality");
-            }
-            if (child.imports.size() != callee.imports.size() || child.arguments.size() != callee.parameters.size() - callee.fixed.size())
-                throw std::invalid_argument("template call arguments or imports are incomplete");
-            for (const auto & [name, expression] : child.arguments) {
-                if (!callee.parameters.contains(name) || callee.fixed.contains(name))
-                    throw std::invalid_argument("template call overrides a fixed or unknown parameter");
-                if (child.row) variables(expression, {"context_tokens", "new_tokens"});
-                else variables(expression, definition.parameters);
-            }
-        }
-
-        for (const auto & piece : definition.work) {
-            definition.resources.at(piece.resource);
-            if (piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary) throw std::invalid_argument("template charges a wait or pure boundary");
-            if (piece.copy) {
-                for (const auto & extent : piece.copy->tensor.shape) variables(extent, definition.parameters);
-            }
-            reference(definition, piece.start);
-            reference(definition, piece.finish);
-        }
-        for (const auto & endpoint : definition.exports) {
-
-            // Export resolution descends only; an imported alias could create a caller/callee reference cycle.
-            if (endpoint.imported) throw std::invalid_argument("template cannot re-export an imported endpoint");
-            reference(definition, endpoint);
-        }
-        for (const auto & edge : definition.edges) {
-            reference(definition, edge.source);
-            reference(definition, edge.target);
-        }
-        for (const auto & access : definition.slot_accesses) {
-            if (access.field.empty() || access.members.empty())
-                throw std::invalid_argument("template slot access has an incomplete binding");
-            if (!access.publication.empty() && access.access != StateAccess::Write)
-                throw std::invalid_argument("only template slot writes can declare a replicated publication");
-            reference(definition, access.start);
-            reference(definition, access.finish);
-        }
-        for (const auto & access : definition.kv_accesses) {
-            reference(definition, access.start);
-            reference(definition, access.finish);
-        }
-
-        std::set<std::pair<Direction, std::string>> ports;
-        for (const auto & port : definition.ports) {
-            if (port.name.empty() || !ports.emplace(port.direction, port.name).second)
-                throw std::invalid_argument("template port has an empty or duplicate name");
-            reference(definition, port.event);
-            if (port.rendezvous) {
-                reference(definition, *port.rendezvous);
-                if (port.direction != Direction::Output || port.use != PortUse::Control || port.relation != Relation::Communication || port.tensor || port.wait)
-                    throw std::invalid_argument("invalid template communication completion port");
-            }
-            if (port.wait) {
-                if (port.direction != Direction::Input || port.use != PortUse::Control || port.relation != Relation::Signal || port.tensor
-                    || definition.resources.at(port.wait->resource).kind != ResourceKind::Stream)
-                    throw std::invalid_argument("invalid template stream wait port");
-
-                reference(definition, port.wait->begin);
-            }
-            if (port.use == PortUse::Data && !port.tensor) throw std::invalid_argument("template data ports require a tensor");
-            if (port.use == PortUse::Signal && (port.relation != Relation::Signal || port.tensor || port.wait || port.rendezvous))
-                throw std::invalid_argument("template completion signal must be a pure signal boundary");
-            if (port.tensor) {
-                if (port.tensor->dtype.empty()) throw std::invalid_argument("template tensor has no dtype");
-                for (const auto & dimension : port.tensor->shape) variables(dimension, definition.parameters);
-                if (const auto & packing = port.tensor->packing) {
-                    variables(packing->member_count, definition.parameters);
-                    variables(packing->row_extent, definition.parameters);
-                }
-            }
-        }
-
-        for (const auto & child : definition.children) {
-            for (const auto & imported : child.imports) reference(definition, imported);
-        }
-    }
     for (const auto & entry : entries) {
         if (entry.action.empty() || !entry.condition.is_object() || entry.frame.definition >= definitions.size()
-            || !definitions[entry.frame.definition].imports.empty())
+            || !definitions[entry.frame.definition]->imports.empty())
             throw std::invalid_argument("template action requires a name, condition and closed definition");
         std::map<std::string, std::string> buffers;
         std::vector<std::size_t> path;

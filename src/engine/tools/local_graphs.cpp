@@ -39,7 +39,7 @@ public:
         if (!states.empty()) {
             for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, states.at(name));
         }
-        for (const auto & port : library_.definitions[entry.frame.definition].ports) {
+        for (const auto & port : library_.definitions[entry.frame.definition]->ports) {
             if (port.use == prologue::PortUse::Signal) call.signals.emplace(port.name, call.identity + "/signal/" + port.name);
         }
         bind(entry.frame, call);

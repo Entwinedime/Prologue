@@ -141,7 +141,7 @@ public:
                         const TemplateCall * caller = nullptr) {
         FrameChoice result;
         const auto & first = *candidates.front().bindings;
-        const auto & declaration = index_.library_.definitions[first.definition];
+        const auto & declaration = *index_.library_.definitions[first.definition];
         auto input = declaration.bind(arguments, first.constants);
         if (!input) {
             result.rejection = RejectedCall{path_, &first, &declaration, caller, Rejection::Parameters, arguments, std::move(input.error())};
@@ -158,7 +158,7 @@ public:
             }
             const auto & bindings = *candidate.bindings;
             if (!bindings.accepts_state(state_inputs_)) {
-                result.rejection = RejectedCall{path_, &bindings, &index_.library_.definitions[candidate.definition], caller,
+                result.rejection = RejectedCall{path_, &bindings, index_.library_.definitions[candidate.definition].get(), caller,
                                                 Rejection::State, parameters, {{"state_input", *bindings.state_input}}};
                 continue;
             }
@@ -168,13 +168,13 @@ public:
         }
 
         if (implementations.empty() && !result.rejection && rejected) {
-            result.rejection = RejectedCall{path_, rejected->bindings, &index_.library_.definitions[rejected->definition], caller,
+            result.rejection = RejectedCall{path_, rejected->bindings, index_.library_.definitions[rejected->definition].get(), caller,
                                             Rejection::Guard, parameters, {{"guard", rejected->guard->document()}}};
         }
         for (const auto & [choice, candidate] : implementations) {
             const auto & [identity, child_families] = choice;
             const auto & source = *candidate->bindings;
-            const auto & body = index_.library_.definitions[identity];
+            const auto & body = *index_.library_.definitions[identity];
 
             // Keep this observed caller body; only compatible child implementations are independently selected.
             FrameChoice chosen{
@@ -297,7 +297,7 @@ nlohmann::json TemplateSelection::query(const nlohmann::json & demand) const {
     }
     try {
         const auto selected = select(action, condition, parameters, states, demand);
-        const auto bound = selected.frame.bind(library_.definitions.at(selected.frame.definition), parameters);
+        const auto bound = selected.frame.bind(*library_.definitions.at(selected.frame.definition), parameters);
         const auto members = admitted_members(demand);
         for (std::size_t id = 0; id < library_.entries.size(); ++id) {
             const auto & entry = library_.entries[id];

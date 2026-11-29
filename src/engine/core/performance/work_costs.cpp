@@ -135,9 +135,9 @@ WorkCosts::WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const 
     }
 }
 
-WorkCosts::WorkCosts(nlohmann::json domain, std::span<const TemplateDefinition> definitions, const nlohmann::json & asset)
+WorkCosts::WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, const nlohmann::json & asset)
     : WorkCosts(std::move(domain), asset, definitions | std::views::transform([](const auto & definition) {
-        return definition.document();
+        return definition->document();
     })) {
     definitions_ = definitions;
 }
@@ -227,7 +227,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
                 { "action_site", graph.scopes.front().info.site },
                 { "site", scope.info.site }, { "implementation", scope.info.implementation },
                 { "scope", scope.info.role }, { "work", work_name(work.kind) }, { "resource", graph.resources[work.resource].role },
-                { "definition", definitions_[origin.definition].document() }, { "interval", origin.interval },
+                { "definition", definitions_[origin.definition]->document() }, { "interval", origin.interval },
             });
             if (!first_gap) throw missing;
             *first_gap = missing.details();

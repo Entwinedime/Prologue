@@ -11,7 +11,7 @@ namespace {
 class InterfaceConstruction {
 public:
     InterfaceConstruction(const TemplateLibrary & library, const TemplateFrame & frame) : library_(library) {
-        const auto & definition = library.definitions.at(frame.definition);
+        const auto & definition = *library.definitions.at(frame.definition);
         result_ = { definition.role, definition.implementation, definition.parameters, definition.fixed, {}, {}, {}, {}, nlohmann::json::array(), {} };
         for (std::size_t imported = 0; imported < definition.imports.size(); ++imported) result_.imports.push_back(boundary(frame, { imported, {}, true }));
         for (const auto & exported : definition.exports) result_.exports.push_back(boundary(frame, exported));
@@ -65,10 +65,10 @@ public:
 
 private:
     std::size_t boundary(const TemplateFrame & frame, const TemplateReference & reference) {
-        const auto & definition = library_.definitions.at(frame.definition);
+        const auto & definition = *library_.definitions.at(frame.definition);
         if (reference.child) {
             const auto & child = frame.children.at(*reference.child);
-            return boundary(child, library_.definitions.at(child.definition).exports.at(reference.event));
+            return boundary(child, library_.definitions.at(child.definition)->exports.at(reference.event));
         }
 
         // Boundary aliases and named port meanings survive internal event renumbering or different child bodies.
@@ -83,7 +83,7 @@ private:
     std::size_t event(const TemplateFrame & frame, const TemplateReference & reference) {
         if (reference.child) {
             const auto & child = frame.children.at(*reference.child);
-            return event(child, library_.definitions.at(child.definition).exports.at(reference.event));
+            return event(child, library_.definitions.at(child.definition)->exports.at(reference.event));
         }
         const auto [found, inserted] = endpoints_.try_emplace(std::tuple{ &frame, reference.imported, reference.event }, endpoints_.size());
         if (inserted) successors_.emplace_back();

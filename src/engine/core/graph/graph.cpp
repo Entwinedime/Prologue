@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -15,6 +17,33 @@
 
 namespace prologue {
 namespace {
+
+class Successors {
+public:
+    using Edge = std::pair<std::size_t, std::size_t>;
+
+    Successors(std::size_t events, std::vector<Edge> edges) : offsets_(events + 1) {
+        std::ranges::sort(edges);
+        const auto duplicates = std::ranges::unique(edges);
+        edges.erase(duplicates.begin(), duplicates.end());
+        targets_.reserve(edges.size());
+        for (const auto & [source, target] : edges) {
+            ++offsets_[source + 1];
+            targets_.push_back(target);
+        }
+        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+    }
+
+    std::size_t size() const { return offsets_.size() - 1; }
+
+    std::span<const std::size_t> operator[](std::size_t event) const {
+        return std::span(targets_).subspan(offsets_[event], offsets_[event + 1] - offsets_[event]);
+    }
+
+private:
+    std::vector<std::size_t> offsets_;
+    std::vector<std::size_t> targets_;
+};
 
 std::size_t identity(const nlohmann::json & value) {
     if (!value.is_number_integer() || value.get<std::int64_t>() < 0) throw std::invalid_argument("graph identity must be a nonnegative integer");
@@ -432,7 +461,8 @@ void CoarseGraph::validate_state_access(OrderedIntervals & ordered_intervals) co
 
 void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) const {
     // A work interval contributes start -> finish; waiting itself contributes no additional cost.
-    std::vector<std::set<std::size_t>> successors(events.size());
+    std::vector<Successors::Edge> dependencies;
+    dependencies.reserve(edges.size() + work.size());
     std::vector<std::optional<std::size_t>> work_finish(events.size());
     std::set<std::size_t> collective_scopes;
     for (const auto & piece : work) {
@@ -455,15 +485,16 @@ void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) con
         if (work_finish[piece.start]) throw std::invalid_argument("coarse work is charged twice at one entry boundary");
 
         work_finish[piece.start] = piece.finish;
-        successors[piece.start].insert(piece.finish);
+        dependencies.emplace_back(piece.start, piece.finish);
     }
     if (scopes.front().communication && scopes.front().communication->ordered_service && !collective_scopes.contains(0))
         throw std::invalid_argument("ordered peer service requires a collective interval");
     for (const auto & edge : edges) {
         if (edge.source >= events.size() || edge.target >= events.size() || edge.source == edge.target)
             throw std::invalid_argument("invalid coarse dependency endpoint");
-        successors[edge.source].insert(edge.target);
+        dependencies.emplace_back(edge.source, edge.target);
     }
+    const Successors successors(events.size(), std::move(dependencies));
     const auto order = dependency_order(successors);
     std::vector<std::optional<std::size_t>> frontiers(resources.size());
     std::vector<std::size_t> positions(events.size());
@@ -474,7 +505,7 @@ void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) con
         // Serial resources must carry an explicit chain, not rely on a topological tie-break.
         const auto resource = events[event].resource;
         if (resources[resource].serial) {
-            if (frontiers[resource] && !successors[*frontiers[resource]].contains(event))
+            if (frontiers[resource] && !std::ranges::binary_search(successors[*frontiers[resource]], event))
                 throw std::invalid_argument("serial resource has incomparable or discontinuous event boundaries");
             if (frontiers[resource] && work_finish[*frontiers[resource]] && *work_finish[*frontiers[resource]] != event)
                 throw std::invalid_argument("coarse work crosses an unsplit serial resource boundary");

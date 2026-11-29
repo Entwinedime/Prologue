@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <compare>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -11,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -131,9 +133,15 @@ struct TemplateDefinition {
     std::vector<TemplateSlotAccess> slot_accesses;
 
     static TemplateDefinition read(const nlohmann::json & source);
+    static std::shared_ptr<const TemplateDefinition> freeze(TemplateDefinition definition);
     nlohmann::json document() const;
     std::expected<Parameters, nlohmann::json> bind(Parameters arguments, const Parameters & constants) const;
+
+private:
+    void validate() const;
 };
+
+using SharedTemplateDefinition = std::shared_ptr<const TemplateDefinition>;
 
 // Concrete sites, model constants and aliases are bindings, never part of shared identity.
 struct TensorBinding {
@@ -255,7 +263,10 @@ struct LocalImplementation {
 
 class TemplateLibrary {
 public:
-    static TemplateLibrary read(const nlohmann::json & body, const nlohmann::json * published_header = nullptr);
+    using DefinitionLoader = std::function<SharedTemplateDefinition(const nlohmann::json &)>;
+
+    static TemplateLibrary read(const nlohmann::json & body, const nlohmann::json * published_header = nullptr,
+                                const DefinitionLoader & load_definition = {});
     nlohmann::json document() const;
     nlohmann::json evidence(const nlohmann::json & measured, const TemplateLibrary & recipient) const;
     TemplateLibrary supplement(const nlohmann::json & demand, const nlohmann::json & evidence) const;
@@ -267,22 +278,34 @@ public:
     void collect_local_implementations();
     static void link_local_implementations(std::span<TemplateLibrary *> libraries);
 
-    // Resource slots are explicitly bound by the adapter's operation declarations, then validated and normalized here.
-    std::optional<std::size_t> import_leaf(const TemplateDefinition & definition, const TemplateEntry & source,
-                                         std::span<const std::size_t> resource_bindings);
     CoarseGraph instantiate(const TemplateEntry & entry, const GraphInvocation & invocation,
                             std::vector<TemplateInterval> * origins = nullptr) const;
 
     nlohmann::json domain;
     nlohmann::json local_domain;
     std::vector<Resource> resources;
-    std::vector<TemplateDefinition> definitions;
+    std::vector<SharedTemplateDefinition> definitions;
     std::vector<TemplateEntry> entries;
     std::vector<LocalImplementation> implementations;
 
 private:
-    static TemplateLibrary decode(const nlohmann::json & body, const nlohmann::json * header = nullptr);
+    static TemplateLibrary decode(const nlohmann::json & body, const nlohmann::json * header = nullptr,
+                                  const DefinitionLoader & load_definition = {});
     void validate_selection() const;
+};
+
+class TemplateLeafImports {
+public:
+    explicit TemplateLeafImports(TemplateLibrary & target);
+
+    // The adapter binds operation resources; the core preserves resource types and aliasing.
+    std::optional<std::size_t> add(SharedTemplateDefinition body, const TemplateEntry & source,
+                                   std::span<const std::size_t> resource_bindings);
+
+private:
+    TemplateLibrary & target_;
+    std::map<nlohmann::json, std::size_t> definitions_;
+    std::set<std::tuple<std::string, nlohmann::json, nlohmann::json>> calls_;
 };
 
 } // namespace prologue

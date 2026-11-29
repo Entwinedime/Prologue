@@ -349,13 +349,15 @@ nlohmann::json TemplateFrame::document() const {
     return result;
 }
 
-TemplateLibrary TemplateLibrary::read(const nlohmann::json & source, const nlohmann::json * published_header) {
-    auto result = decode(source, published_header);
+TemplateLibrary TemplateLibrary::read(const nlohmann::json & source, const nlohmann::json * published_header,
+                                      const DefinitionLoader & load_definition) {
+    auto result = decode(source, published_header, load_definition);
     result.validate();
     return result;
 }
 
-TemplateLibrary TemplateLibrary::decode(const nlohmann::json & source, const nlohmann::json * published_header) {
+TemplateLibrary TemplateLibrary::decode(const nlohmann::json & source, const nlohmann::json * published_header,
+                                        const DefinitionLoader & load_definition) {
     TemplateLibrary result;
     const auto & header = published_header ? *published_header : source;
     result.domain = header.at("domain");
@@ -367,7 +369,7 @@ TemplateLibrary TemplateLibrary::decode(const nlohmann::json & source, const nlo
         const auto position = result.definitions.size();
         const auto id = published_header ? index(definition.at("id")) : position;
         if (!definitions.emplace(id, position).second) throw std::invalid_argument("duplicate published template definition id");
-        result.definitions.push_back(TemplateDefinition::read(definition));
+        result.definitions.push_back(load_definition ? load_definition(definition) : TemplateDefinition::freeze(TemplateDefinition::read(definition)));
     }
 
     for (const auto & entry : source.at("entries").get_ref<const nlohmann::json::array_t &>()) {
@@ -398,7 +400,7 @@ nlohmann::json TemplateLibrary::document() const {
         {     "entries", nlohmann::json::array() }
     };
     for (const auto & resource : resources) result["resources"].push_back(resource.document());
-    for (const auto & definition : definitions) result["definitions"].push_back(definition.document());
+    for (const auto & definition : definitions) result["definitions"].push_back(definition->document());
     for (const auto & local : implementations)
         result["implementations"].push_back({ { "contract", local.contract }, { "definition", local.definition }, { "guard", local.guard.document() } });
     for (const auto & entry : entries) {

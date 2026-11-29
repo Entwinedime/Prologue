@@ -1,9 +1,7 @@
 #include "core/graph/projection.hpp"
 
 #include <algorithm>
-#include <map>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -25,6 +23,23 @@ struct Boundary {
     std::vector<std::size_t> touching;
 };
 
+struct SerialEvents {
+    std::size_t first;
+    std::vector<NativeOrder> positions;
+};
+
+void sort_positions(std::vector<NativeOrder> & positions) {
+    std::ranges::sort(positions);
+    const auto duplicates = std::ranges::unique(positions);
+    positions.erase(duplicates.begin(), duplicates.end());
+}
+
+std::size_t position_index(const std::vector<NativeOrder> & positions, NativeOrder order) {
+    const auto found = std::ranges::lower_bound(positions, order);
+    if (found == positions.end() || *found != order) throw std::out_of_range("native anchor was not projected");
+    return static_cast<std::size_t>(found - positions.begin());
+}
+
 class ResourceProjection {
 public:
     ResourceProjection(const NativeObservation & observation, CoarseGraph & graph, ProjectionEvidence * evidence)
@@ -35,6 +50,8 @@ public:
     void project() {
         std::vector<std::vector<std::size_t>> members(observation_.resources.size());
         cuts_.resize(observation_.spans.size());
+        service_first_.resize(observation_.spans.size());
+        serial_events_.resize(observation_.resources.size());
         for (std::size_t span = 0; span < observation_.spans.size(); ++span) {
             const auto & region = observation_.spans[span];
             members[region.resource].push_back(span);
@@ -60,6 +77,7 @@ public:
             add(edge.source);
             add(edge.target);
         }
+        for (auto & cuts : cuts_) sort_positions(cuts);
 
         for (std::size_t resource = 0; resource < members.size(); ++resource) {
             const auto & native = observation_.resources[resource];
@@ -74,12 +92,15 @@ public:
 
     std::size_t event(NativeAnchor at) const {
         const auto resource = observation_.spans[at.span].resource;
-        if (observation_.resources[resource].descriptor.serial) return serial_events_.at({ resource, at.order });
-        return service_events_.at(at);
+        if (observation_.resources[resource].descriptor.serial) {
+            const auto & serial = serial_events_[resource];
+            return serial.first + position_index(serial.positions, at.order);
+        }
+        return service_first_[at.span] + position_index(cuts_[at.span], at.order);
     }
 
 private:
-    void add(NativeAnchor at) { cuts_[at.span].insert(at.order); }
+    void add(NativeAnchor at) { cuts_[at.span].push_back(at.order); }
 
     void interval(std::size_t resource, std::optional<std::size_t> span, NativeOrder begin, NativeOrder end, std::size_t start, std::size_t finish) {
         if (span) {
@@ -99,19 +120,27 @@ private:
     }
 
     void serial(std::size_t resource, const std::vector<std::size_t> & spans) {
-        std::map<NativeOrder, Boundary> boundaries;
+        auto & [first_event, positions] = serial_events_[resource];
+        first_event = graph_.events.size();
+        for (const auto span : spans) positions.insert(positions.end(), cuts_[span].begin(), cuts_[span].end());
+        sort_positions(positions);
+
+        std::vector<Boundary> boundaries(positions.size());
         for (const auto span : spans) {
             const auto & region = observation_.spans[span];
-            for (const auto position : cuts_[span]) boundaries[position];
-            if (region.begin != region.end) boundaries[region.begin].entering.push_back(span);
-            boundaries[region.begin].touching.push_back(span);
-            boundaries[region.end].touching.push_back(span);
+            auto & begin = boundaries[position_index(positions, region.begin)];
+            auto & end = boundaries[position_index(positions, region.end)];
+            if (region.begin != region.end) begin.entering.push_back(span);
+            begin.touching.push_back(span);
+            end.touching.push_back(span);
         }
 
         std::vector<std::size_t> active;
         std::optional<std::size_t> previous;
         NativeOrder previous_order = 0;
-        for (auto & [position, boundary] : boundaries) {
+        for (std::size_t index = 0; index < positions.size(); ++index) {
+            const auto position = positions[index];
+            auto & boundary = boundaries[index];
 
             // A touching boundary belongs to both sides; moving it into only the entering child would lose an import.
             const auto preceding = active.empty() ? std::nullopt : std::optional(active.back());
@@ -147,7 +176,6 @@ private:
             const auto current = graph_.events.size();
             graph_.events.push_back({ *owner, resource });
             if (evidence_) evidence_->events.push_back({ boundary.touching.empty() ? active.back() : boundary.touching.front(), position });
-            serial_events_.emplace(std::pair{ resource, position }, current);
             if (previous) interval(resource, preceding, previous_order, position, *previous, current);
             previous = current;
             previous_order = position;
@@ -159,11 +187,11 @@ private:
         const auto & region = observation_.spans[span];
         std::optional<std::size_t> previous;
         NativeOrder previous_order = 0;
+        service_first_[span] = graph_.events.size();
         for (const auto position : cuts_[span]) {
             const auto current = graph_.events.size();
             graph_.events.push_back({ region.scope, region.resource });
             if (evidence_) evidence_->events.push_back({ span, position });
-            service_events_.emplace(NativeAnchor{ span, position }, current);
             if (previous) interval(region.resource, span, previous_order, position, *previous, current);
             previous = current;
             previous_order = position;
@@ -173,9 +201,9 @@ private:
     const NativeObservation & observation_;
     CoarseGraph & graph_;
     ProjectionEvidence * evidence_;
-    std::vector<std::set<NativeOrder>> cuts_;
-    std::map<std::pair<std::size_t, NativeOrder>, std::size_t> serial_events_;
-    std::map<NativeAnchor, std::size_t> service_events_;
+    std::vector<std::vector<NativeOrder>> cuts_;
+    std::vector<SerialEvents> serial_events_;
+    std::vector<std::size_t> service_first_;
 };
 
 nlohmann::json ProjectionEvidence::document(const NativeObservation & observation) const {
@@ -189,7 +217,7 @@ nlohmann::json ProjectionEvidence::document(const NativeObservation & observatio
     };
     for (const auto & event : events) {
         const auto resource = observation.spans[event.span].resource;
-        const auto time = measurements.coordinates.at({ resource, event.order });
+        const auto time = measurements.time(resource, event.order);
         result["events"].push_back({
             {    "span",                                             event.span },
             {   "order",                                            event.order },

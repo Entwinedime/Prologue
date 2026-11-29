@@ -22,7 +22,7 @@ NativeActionGraphs::NativeActionGraphs(const TemplateLibrary & library, nlohmann
 
 void NativeActionGraphs::bind_inputs(const TemplateFrame & frame, const std::map<std::string, StorageBinding> & fields,
                                      const std::set<std::string> & explicit_inputs, GraphInvocation & call) const {
-    const auto & body = library_.definitions[frame.definition];
+    const auto & body = *library_.definitions[frame.definition];
     for (std::size_t port = 0; port < frame.tensors.size(); ++port) {
         const auto & tensor = frame.tensors[port];
         if (body.ports[port].use != PortUse::Data || !tensor || !tensor->external || tensor->writer) continue;
@@ -44,7 +44,7 @@ void NativeActionGraphs::bind_inputs(const TemplateFrame & frame, const std::map
 
 std::set<std::string> NativeActionGraphs::bind_values(const TemplateEntry & entry, const nlohmann::json & values, Direction direction,
                                                       GraphInvocation & call) const {
-    const auto & ports = library_.definitions[entry.frame.definition].ports;
+    const auto & ports = library_.definitions[entry.frame.definition]->ports;
     std::set<std::string> bound;
     for (const auto & [name, value] : values.get_ref<const nlohmann::json::object_t &>()) {
         const auto port = std::ranges::find_if(ports, [&](const auto & item) { return item.name == name && item.direction == direction; });
@@ -74,7 +74,7 @@ void NativeActionGraphs::bind_buffers(const TemplateFrame & frame, GraphInvocati
     std::vector<const TemplateFrame *> frames{ &frame };
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto & current = *frames[index];
-        const auto & body = library_.definitions[current.definition];
+        const auto & body = *library_.definitions[current.definition];
         for (const auto & child : current.children) frames.push_back(&child);
         for (std::size_t port = 0; port < current.tensors.size(); ++port) {
             const auto & tensor = current.tensors[port];
@@ -101,7 +101,7 @@ void NativeActionGraphs::bind_buffers(const TemplateFrame & frame, GraphInvocati
 TemplateEntry NativeActionGraphs::select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
                                         const std::map<std::string, StateBindings> & state_inputs, const nlohmann::json & work) const {
     auto entry = selection_.select(action, NativeTemplates::condition(action, condition), parameters, state_inputs, work);
-    const auto & expected = library_.definitions[entry.frame.definition].parameters;
+    const auto & expected = library_.definitions[entry.frame.definition]->parameters;
 
     // Native descriptions include fixed parameters too; the shared selector already checks names and values.
     if (parameters.size() != expected.size()) throw std::invalid_argument("native action parameters differ from its template declaration");
@@ -112,7 +112,7 @@ std::map<std::string, TensorLayout> NativeActionGraphs::outputs(std::string_view
                                                                 const Parameters & parameters) const {
     const auto & entry = select(action, condition, parameters);
     std::map<std::string, TensorLayout> result;
-    for (const auto & port : library_.definitions[entry.frame.definition].ports) {
+    for (const auto & port : library_.definitions[entry.frame.definition]->ports) {
         if (port.use == PortUse::Data && port.direction == Direction::Output) result.emplace(port.name, port.tensor->evaluate(parameters));
     }
     return result;

@@ -29,6 +29,13 @@ NativeAnchor anchor(const nlohmann::json & source, const std::vector<NativeSpan>
 
 } // namespace
 
+std::optional<std::int64_t> NativeMeasurements::time(std::size_t resource, NativeOrder order) const {
+    const auto & points = coordinates.at(resource);
+    const auto point = std::ranges::lower_bound(points, order, {}, &Coordinate::order);
+    if (point == points.end() || point->order != order) throw std::out_of_range("native coordinate is missing a time observation");
+    return point->time;
+}
+
 bool NativeResource::has_payload(NativeOrder begin, NativeOrder end) const {
     const auto found = std::ranges::upper_bound(payload, begin, {}, &NativeRange::end);
     return found != payload.end() && found->begin < end;
@@ -114,10 +121,16 @@ NativeObservation NativeObservation::read(const nlohmann::json & source) {
         if (!window.is_array() || window.size() != 2) throw std::invalid_argument("native measurement window requires two nanosecond boundaries");
         NativeMeasurements clocks{ measured.at("clock").get<std::string>(), order(window[0]), order(window[1]), {} };
         if (clocks.clock.empty() || clocks.window_begin_ns > clocks.window_end_ns) throw std::invalid_argument("invalid native measurement clock or window");
+        clocks.coordinates.resize(result.resources.size());
         for (const auto & point : measured.at("coordinates")) {
-            const auto key = std::pair{ index(point.at("resource"), result.resources.size(), "measurement resource"), order(point.at("order")) };
+            const auto resource = index(point.at("resource"), result.resources.size(), "measurement resource");
             const auto time = point.at("time_ns").is_null() ? std::nullopt : std::optional(order(point.at("time_ns")));
-            if (!clocks.coordinates.emplace(key, time).second) throw std::invalid_argument("native coordinate has competing time measurements");
+            clocks.coordinates[resource].push_back({ order(point.at("order")), time });
+        }
+        for (auto & points : clocks.coordinates) {
+            std::ranges::sort(points, {}, &NativeMeasurements::Coordinate::order);
+            if (std::ranges::adjacent_find(points, {}, &NativeMeasurements::Coordinate::order) != points.end())
+                throw std::invalid_argument("native coordinate has competing time measurements");
         }
         result.measurements = std::move(clocks);
     }

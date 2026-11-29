@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,6 +16,7 @@
 
 #include "core/performance/service_model.hpp"
 #include "core/serving/execution/timing.hpp"
+#include "core/templates/library.hpp"
 
 namespace prologue {
 
@@ -24,8 +24,6 @@ class CoarseGraph;
 class FeatureValues;
 class WorkFeatures;
 enum class WorkKind;
-struct TemplateDefinition;
-struct TemplateInterval;
 
 class CostGap final : public std::runtime_error {
 public:
@@ -38,7 +36,7 @@ private:
 
 class WorkCosts {
 public:
-    WorkCosts(nlohmann::json domain, std::span<const TemplateDefinition> definitions, const nlohmann::json & asset);
+    WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, const nlohmann::json & asset);
     GraphTiming timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, nlohmann::json * first_gap = nullptr,
                        bool record_bindings = false) const;
     std::int64_t external(const nlohmann::json & identity, WorkKind kind, const WorkFeatures & features) const;
@@ -73,7 +71,7 @@ private:
     CostGap gap(const Estimate & estimate, const WorkFeatures & features, nlohmann::json details) const;
 
     nlohmann::json domain_;
-    std::span<const TemplateDefinition> definitions_;
+    std::span<const SharedTemplateDefinition> definitions_;
     std::vector<std::optional<std::size_t>> model_indices_;
     std::map<nlohmann::json, std::pair<std::size_t, WorkKind>> external_;
     std::vector<std::vector<IntervalModels>> models_;

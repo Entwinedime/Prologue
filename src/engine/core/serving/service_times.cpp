@@ -11,7 +11,7 @@ namespace prologue {
 ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, const nlohmann::json & assets, ExecutionObserver * observer)
     : given_(given), conditions_(conditions), assets_(assets), observer_(observer) {}
 
-void ServiceTimes::bind(const std::string & group, nlohmann::json domain, std::span<const TemplateDefinition> definitions) {
+void ServiceTimes::bind(const std::string & group, nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions) {
     participants_.try_emplace(group, std::move(domain), definitions, assets_);
 }
 

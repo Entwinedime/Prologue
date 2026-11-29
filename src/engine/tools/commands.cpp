@@ -69,27 +69,33 @@ public:
     explicit PublishedTemplates(std::filesystem::path directory) : directory_(std::move(directory)) {}
 
     prologue::TemplateLibrary read(std::size_t index, const nlohmann::json & header) {
-        auto body = read_json(directory_ / (std::to_string(index) + ".json"));
-        for (auto & declaration : body.at("definitions")) {
-            const auto reference = declaration.find("object");
-            if (reference == declaration.end()) continue;
-            const auto & key = reference->get_ref<const std::string &>();
-            if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
-                throw std::invalid_argument("invalid published template definition key");
-
-            // A worker keeps its own frame positions even when another worker uses the same body.
-            auto [found, inserted] = definitions_.try_emplace(key);
-            if (inserted) found->second = read_json(directory_ / "definitions" / (key + ".json"));
-            auto id = declaration.at("id");
-            declaration = found->second;
-            declaration["id"] = std::move(id);
-        }
-        return prologue::TemplateLibrary::read(body, &header);
+        const auto body = read_json(directory_ / (std::to_string(index) + ".json"));
+        return prologue::TemplateLibrary::read(body, &header, [this](const auto & declaration) {
+            return definition(declaration);
+        });
     }
 
 private:
     std::filesystem::path directory_;
-    std::map<std::string, nlohmann::json> definitions_;
+    std::map<std::string, prologue::SharedTemplateDefinition> definitions_;
+
+    prologue::SharedTemplateDefinition definition(const nlohmann::json & declaration) {
+        using prologue::TemplateDefinition;
+        const auto reference = declaration.find("object");
+        if (reference == declaration.end()) return TemplateDefinition::freeze(TemplateDefinition::read(declaration));
+        const auto & key = reference->get_ref<const std::string &>();
+        if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw std::invalid_argument("invalid published template definition key");
+        if (const auto found = definitions_.find(key); found != definitions_.end()) return found->second;
+
+        // Published addresses identify the canonical JSON body, independently of each worker's definition id.
+        const auto body = read_json(directory_ / "definitions" / (key + ".json"));
+        const auto digest = prologue::sha256(body.dump(-1, ' ', true));
+        if (digest != key) throw std::invalid_argument("published template definition differs from its content address: " + key);
+        auto parsed = TemplateDefinition::freeze(TemplateDefinition::read(body));
+        definitions_.emplace(digest, parsed);
+        return parsed;
+    }
 };
 
 using namespace prologue;
@@ -119,7 +125,7 @@ nlohmann::json work_identities(const ObservedSource & source, const nlohmann::js
     }
 
     auto definitions = nlohmann::json::array();
-    for (const auto & definition : observed.definitions) definitions.push_back(definition.document());
+    for (const auto & definition : observed.definitions) definitions.push_back(definition->document());
     return {{"domain", observed.domain}, {"window_ns", observation_window},
             {"definitions", std::move(definitions)}, {"features", std::move(features)}, {"intervals", std::move(intervals)}};
 }

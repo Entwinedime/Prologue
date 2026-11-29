@@ -1,7 +1,6 @@
 #include "core/templates/selection.hpp"
 
 #include <algorithm>
-#include <array>
 #include <map>
 #include <set>
 #include <span>
@@ -10,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include <openssl/sha.h>
+#include "core/contracts/json_io.hpp"
 
 namespace prologue {
 namespace {
@@ -44,19 +43,7 @@ void relocate(TemplateFrame & frame, const std::vector<std::size_t> & definition
 }
 
 std::string body_key(const Json & body) {
-    const auto bytes = body.dump();
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
-    if (!SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), digest.data()))
-        throw std::runtime_error("cannot identify normalized template definition");
-
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string key;
-    key.reserve(2 * digest.size());
-    for (const auto byte : digest) {
-        key += hex[byte >> 4];
-        key += hex[byte & 15];
-    }
-    return key;
+    return sha256(body.dump());
 }
 
 struct SourceCall {
@@ -65,9 +52,9 @@ struct SourceCall {
     std::span<const Json> members;
 
     SourceCall child(const TemplateLibrary & library, std::size_t position) const {
-        auto bound = library.definitions.at(frame->definition).children.at(position).bind(parameters, members);
+        auto bound = library.definitions.at(frame->definition)->children.at(position).bind(parameters, members);
         const auto & callee = frame->children.at(position);
-        return {&callee, callee.bind(library.definitions.at(callee.definition), std::move(bound.parameters)), bound.members};
+        return {&callee, callee.bind(*library.definitions.at(callee.definition), std::move(bound.parameters)), bound.members};
     }
 };
 
@@ -81,7 +68,7 @@ public:
     MeasuredCalls(const TemplateLibrary & source, const TemplateLibrary & target) : source_(source) {
         if (source.domain != target.domain || source.local_domain != target.local_domain)
             throw std::invalid_argument("measured call belongs to another template domain");
-        for (const auto & body : target.definitions) known_.insert(body_key(body.document()));
+        for (const auto & body : target.definitions) known_.insert(body_key(body->document()));
         result_ = {{"domain", source.domain}, {"local_domain", source.local_domain}, {"resources", Json::array()},
                    {"definitions", Json::object()}, {"calls", Json::array()}};
         for (const auto & resource : source.resources) result_["resources"].push_back(resource.document());
@@ -121,7 +108,7 @@ private:
     Json binding(const TemplateFrame & frame, bool & uses_members) {
         auto local = frame.local_document();
         const auto [it, added] = keys_.try_emplace(frame.definition);
-        const auto & body = source_.definitions.at(frame.definition);
+        const auto & body = *source_.definitions.at(frame.definition);
         if (added) {
             auto document = body.document();
             it->second = body_key(document);
@@ -186,12 +173,12 @@ public:
         const auto & callers = cut.at("callers");
         for (std::size_t depth = 0; depth + 1 < path.size(); ++depth) {
             const auto & parent = callers.at(depth);
-            const auto & call = target_.definitions.at(parent.at("definition").get<std::size_t>()).children.at(path[depth]);
+            const auto & call = target_.definitions.at(parent.at("definition").get<std::size_t>())->children.at(path[depth]);
             members = call.bind(read_parameters(parent.at("parameters")), members).members;
         }
         const auto & parent = callers.at(path.size() - 1);
         const auto parameters = read_parameters(parent.at("parameters"));
-        const auto & body = target_.definitions.at(parent.at("definition").get<std::size_t>());
+        const auto & body = *target_.definitions.at(parent.at("definition").get<std::size_t>());
         const auto & site = path.size() == original.size() ? cut : callers.at(path.size());
         const Json::json_pointer address(site.at("binding").get<std::string>());
         if (address.back() != std::to_string(path.back()) || address.parent_pointer().back() != "children")
@@ -208,7 +195,7 @@ public:
             const auto id = slot.at("definition").get<std::size_t>();
             if (i && id != original_body) continue;
             auto bound = body.children.at(pos).bind(parameters, members);
-            const auto arguments = target_.definitions.at(id).bind(std::move(bound.parameters), read_parameters(slot.at("constants")));
+            const auto arguments = target_.definitions.at(id)->bind(std::move(bound.parameters), read_parameters(slot.at("constants")));
 
             if (i && (!arguments || TemplateGuard::read(slot.at("guard")).evaluate(*arguments))) continue;
             if (!arguments || sample.at("frame").at("site") != slot.at("site")
@@ -284,9 +271,9 @@ void TemplateLibrary::join_observation(const TemplateLibrary & observed) {
         if (!found) resources.push_back(lane);
     }
     std::map<std::string, std::size_t> known;
-    for (std::size_t i = 0; i < definitions.size(); ++i) known.emplace(body_key(definitions[i].document()), i);
+    for (std::size_t i = 0; i < definitions.size(); ++i) known.emplace(body_key(definitions[i]->document()), i);
     for (const auto & definition : observed.definitions) {
-        auto [body, inserted] = known.try_emplace(body_key(definition.document()), definitions.size());
+        auto [body, inserted] = known.try_emplace(body_key(definition->document()), definitions.size());
         bodies.push_back(body->second);
         if (inserted) definitions.push_back(definition);
     }

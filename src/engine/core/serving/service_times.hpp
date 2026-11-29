@@ -19,7 +19,7 @@ class ServiceTimes {
 public:
     ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, const nlohmann::json & assets, ExecutionObserver * observer);
 
-    void bind(const std::string & group, nlohmann::json domain, std::span<const TemplateDefinition> definitions);
+    void bind(const std::string & group, nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions);
     bool modeled() const { return !assets_.is_null(); }
     ExecutionInputs * conditions() const { return conditions_; }
     std::optional<InvocationInput> action_input(const ServingAction & action);

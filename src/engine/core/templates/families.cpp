@@ -45,12 +45,12 @@ private:
         local["interface"] = library_.call_interface(frame).document();
         std::set<nlohmann::json> shared;
         std::map<std::string, Expression> arguments;
-        for (const auto & parameter : library_.definitions[frame.definition].parameters) arguments.emplace(parameter, Expression::read(parameter));
+        for (const auto & parameter : library_.definitions[frame.definition]->parameters) arguments.emplace(parameter, Expression::read(parameter));
         for (const auto & [name, value] : frame.constants) arguments.insert_or_assign(name, Expression::read(value));
         foreign_bindings(frame, space, space, arguments, {}, shared);
         local["shared_bindings"] = std::move(shared);
         if (caller) {
-            const auto & call = library_.definitions[*caller].children[position.back()];
+            const auto & call = library_.definitions[*caller]->children[position.back()];
             for (const auto & [name, expression] : call.arguments) local["arguments"][name] = expression.document();
             if (call.row) local["row_call"] = call.row->document();
         }
@@ -86,7 +86,7 @@ private:
     const nlohmann::json & child_contracts(std::size_t definition) {
         auto [found, inserted] = binding_contracts_.try_emplace(definition);
         if (inserted) {
-            auto body = library_.definitions[definition].document();
+            auto body = library_.definitions[definition]->document();
 
             // Child imports bind to the selected body's own events. Child arguments, interfaces and state effects must agree.
             for (auto & call : body["children"]) call.erase("imports");
@@ -136,7 +136,7 @@ private:
     void foreign_bindings(const TemplateFrame & frame, std::string_view owner, const std::string & position,
                           const std::map<std::string, Expression> & arguments, const std::vector<nlohmann::json> & rows,
                           std::set<nlohmann::json> & shared) const {
-        const auto & definition = library_.definitions[frame.definition];
+        const auto & definition = *library_.definitions[frame.definition];
         for (const auto & storage : frame.allocations) {
             if (!storage.starts_with(owner)) shared.insert({{"position", position}, {"allocates", storage}});
         }

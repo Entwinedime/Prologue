@@ -21,7 +21,7 @@ struct TemplateDeclarations {
 
 struct ObservedTemplateWork {
     nlohmann::json domain;
-    std::vector<TemplateDefinition> definitions;
+    std::vector<SharedTemplateDefinition> definitions;
     std::vector<TemplateInterval> origins;
 };
 

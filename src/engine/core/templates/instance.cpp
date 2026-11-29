@@ -32,7 +32,7 @@ public:
         if (external_.size() != invocation.storage.size()) throw std::invalid_argument("invocation has unknown external storage bindings");
         if (state_inputs_.size() != invocation.state_inputs.size()) throw std::invalid_argument("invocation has unknown state inputs");
         std::set<std::string> signals;
-        for (const auto & port : library.definitions[entry.frame.definition].ports) {
+        for (const auto & port : library.definitions[entry.frame.definition]->ports) {
             if (port.use != PortUse::Signal) continue;
             if (invocation.signals.at(port.name).empty()) throw std::invalid_argument("target completion signal has an empty identity");
             signals.insert(port.name);
@@ -50,7 +50,7 @@ public:
         for (std::size_t scope = 0; scope < scopes_.size(); ++scope) {
             const auto definition_id = scopes_[scope].frame->definition;
             const auto * bindings = scopes_[scope].frame;
-            const auto & definition = library_.definitions[definition_id];
+            const auto & definition = *library_.definitions[definition_id];
             for (std::size_t child = 0; child < definition.children.size(); ++child) {
                 const auto & call = definition.children[child];
                 const auto & parent = graph_.scopes[scope].info;
@@ -91,7 +91,7 @@ private:
 
     void append(const TemplateFrame & frame, std::optional<std::size_t> parent, std::size_t call, const Parameters & arguments,
                 const std::map<std::string, Expression> & relations, nlohmann::json work, std::shared_ptr<const RowCall> row = {}) {
-        const auto & definition = library_.definitions[frame.definition];
+        const auto & definition = *library_.definitions[frame.definition];
         auto parameters = frame.bind(definition, arguments);
         if (!frame.guard.evaluate(parameters)) throw std::invalid_argument("target parameters do not satisfy the local template guard at " + frame.site);
 
@@ -133,12 +133,12 @@ private:
         if (reference.imported) {
             const auto & node = scopes_[scope];
             const auto parent = *node.parent;
-            const auto & caller = library_.definitions[scopes_[parent].frame->definition];
+            const auto & caller = *library_.definitions[scopes_[parent].frame->definition];
             return event(parent, caller.children[node.call].imports[reference.event]);
         }
         if (reference.child) {
             const auto child = scopes_[scope].children[*reference.child];
-            return event(child, library_.definitions[scopes_[child].frame->definition].exports[reference.event]);
+            return event(child, library_.definitions[scopes_[child].frame->definition]->exports[reference.event]);
         }
         return scopes_[scope].events[reference.event];
     }
@@ -146,7 +146,7 @@ private:
     void body(std::size_t scope) {
         const auto & node = scopes_[scope];
         const auto & frame = *node.frame;
-        const auto & definition = library_.definitions[frame.definition];
+        const auto & definition = *library_.definitions[frame.definition];
         const auto & state = frame.state_input ? invocation_.state_inputs.at(*frame.state_input) : frame.state;
         for (std::size_t index = 0; index < definition.slot_accesses.size(); ++index) {
             const auto & access = definition.slot_accesses[index];

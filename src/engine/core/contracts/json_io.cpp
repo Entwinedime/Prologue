@@ -1,5 +1,6 @@
 #include "core/contracts/json_io.hpp"
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <stdexcept>
@@ -7,6 +8,7 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#include <openssl/sha.h>
 #include <unistd.h>
 
 namespace prologue {
@@ -16,6 +18,21 @@ nlohmann::json read_json(const std::filesystem::path & path) {
     if (!input) throw std::runtime_error("cannot read input: " + path.string());
     input.exceptions(std::ios::badbit);
     return nlohmann::json::parse(input);
+}
+
+std::string sha256(std::string_view bytes) {
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+    if (!SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), digest.data()))
+        throw std::runtime_error("cannot compute SHA-256");
+
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string key;
+    key.reserve(2 * digest.size());
+    for (const auto byte : digest) {
+        key += hex[byte >> 4];
+        key += hex[byte & 15];
+    }
+    return key;
 }
 
 Publication::Publication(std::filesystem::path destination) : destination_(std::move(destination)) {

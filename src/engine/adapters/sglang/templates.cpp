@@ -41,7 +41,7 @@ void declare_payload_agreements(GraphScope & scope) {
 using NativeOperation = std::pair<std::string, std::string>;
 
 NativeOperation native_operation(const TemplateLibrary & library, const TemplateEntry & entry) {
-    return { entry.action, library.definitions.at(entry.frame.definition).implementation };
+    return { entry.action, library.definitions.at(entry.frame.definition)->implementation };
 }
 
 bool batch_array(const TemplateEntry & entry) {
@@ -391,6 +391,7 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
         const auto found = candidates.find(domains.at(index));
         if (found == candidates.end()) continue;
         const auto & declared = declarations.at(index);
+        TemplateLeafImports leaves(library);
         for (const auto & candidate : found->second) {
             if (candidate.source == index) continue;
             const auto & source = libraries.at(candidate.source);
@@ -400,14 +401,14 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
 
             // Device-side layout stays worker-specific; declared member arrays and closed native CPU residuals can cross it.
             if (source.domain != library.domain && !batch_array(call)
-                && (lane == nullptr || !std::ranges::all_of(body.work, [](const auto & work) { return work.kind == WorkKind::Host; })))
+                && (lane == nullptr || !std::ranges::all_of(body->work, [](const auto & work) { return work.kind == WorkKind::Host; })))
                 continue;
 
             // A control-only observation of filter does not declare its tensor branch; member arrays use the foreground ABI.
             const auto & resources = !batch_array(call) && lane ? *lane : declared.foreground();
             const auto bindings = declared.bind(declarations.at(candidate.source), call, resources);
             if (!bindings) continue;
-            if (const auto entry = library.import_leaf(body, call, *bindings))
+            if (const auto entry = leaves.add(body, call, *bindings))
                 imports.push_back({ { "recipient", index }, { "entry", *entry }, { "source", candidate.source }, { "source_entry", candidate.entry } });
         }
     }

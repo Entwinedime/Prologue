@@ -3,7 +3,6 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -89,10 +88,17 @@ struct NativeDependency {
 };
 
 struct NativeMeasurements {
+    struct Coordinate {
+        NativeOrder order;
+        std::optional<std::int64_t> time;
+    };
+
     std::string clock;
     std::int64_t window_begin_ns;
     std::int64_t window_end_ns;
-    std::map<std::pair<std::size_t, NativeOrder>, std::optional<std::int64_t>> coordinates;
+    std::vector<std::vector<Coordinate>> coordinates;
+
+    std::optional<std::int64_t> time(std::size_t resource, NativeOrder order) const;
 };
 
 // The adapter summarizes native payload presence; no kernel graph or operator ownership table is required.

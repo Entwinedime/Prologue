@@ -47,7 +47,7 @@ WorkerBindings::WorkerBindings(const TemplateLibrary & library, const nlohmann::
         const auto & frame = *frames[index];
         for (const auto & child : frame.children) frames.push_back(&child);
         if (!frame.state_input) continue;
-        const auto & body = library.definitions[frame.definition];
+        const auto & body = *library.definitions[frame.definition];
         std::set<std::string> peers;
         for (std::size_t access = 0; access < body.kv_accesses.size(); ++access) {
             if (body.kv_accesses[access].access == StateAccess::Write) peers.insert(frame.state.kv[access].pool);
@@ -109,7 +109,7 @@ void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, n
         communication->channel = transfer.at("channel").get<std::string>();
         communication->members = transfer.at("members").get<std::vector<std::int64_t>>();
         communication->required = communication->members;
-        const auto & body = library_.definitions.at(frame.definition);
+        const auto & body = *library_.definitions.at(frame.definition);
 
         // The staged device operand uses the native peer stream order for its bound route.
         communication->ordered_service = std::ranges::any_of(body.work, [&](const auto & interval) {

@@ -9,8 +9,8 @@ namespace prologue {
 template <class Adjacency>
 std::vector<std::size_t> dependency_order(const Adjacency & successors) {
     std::vector<std::size_t> incoming(successors.size());
-    for (const auto & targets : successors) {
-        for (const auto target : targets) ++incoming[target];
+    for (std::size_t source = 0; source < successors.size(); ++source) {
+        for (const auto target : successors[source]) ++incoming[target];
     }
 
     std::vector<std::size_t> ready;
