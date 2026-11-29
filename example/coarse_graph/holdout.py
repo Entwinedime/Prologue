@@ -1,7 +1,6 @@
 """Keep each blind exploration isolated from all full-service targets in its matrix."""
 
 import shutil
-from hashlib import sha256
 from pathlib import Path
 
 from prologue.common.io import read_json, write_json
@@ -9,15 +8,8 @@ from prologue.host.acquisition.recording import SessionCapture
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.registry import AdapterRegistry
 from prologue.host.runtime.workspace import TaskWorkspace, file_lock
-
-
-def digest(path):
-    checksum = sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(1 << 20):
-            checksum.update(block)
-
-    return checksum.hexdigest()
+from prologue.host.runtime.workspace import file_digest as digest
+from prologue.verification.autonomous.seal import PredictionSeal
 
 
 class BlindHoldout:
@@ -101,6 +93,17 @@ class BlindHoldout:
             sealed = Path(prediction["report"]).resolve(strict=True)
             if not sealed.is_relative_to(self.root) or digest(sealed) != prediction["sha256"]:
                 raise ValueError(f"sealed blind prediction changed for {name}: {sealed}")
+            receipt = Path(prediction["seal"])
+            domain = next(row for row in self.domains if case in row["targets"])
+            release = LibraryRelease(Path(record["libraries"]))
+            if not release.directory.is_relative_to(self.root) or release.identity != record["final_release"]:
+                raise ValueError(f"blind release changed for {name}")
+            actual, _ = PredictionSeal.read(
+                receipt, asset_path(self.root, case["prediction_input"]),
+                read_json(asset_path(self.root, domain["deployment"])), release,
+            )
+            if actual != sealed:
+                raise ValueError(f"prediction seal points to another blind result for {name}")
 
         return records
 
@@ -159,7 +162,14 @@ class BlindHoldout:
         if result == 0:
             target, = report["targets"]
             path = asset_path(output, target["evidence"])
-            entry["prediction"] = {"report": str(path), "sha256": digest(path)}
+            seal = PredictionSeal.create(asset_path(self.root, case["prediction_input"]),
+                                         read_json(asset_path(self.root, domain["deployment"])), release, path)
+            receipt = directory / "prediction-seal.json"
+            if not receipt.is_file():
+                write_json(receipt, seal, replace=False)
+            if read_json(receipt) != seal:
+                raise ValueError("blind prediction no longer matches the published seal")
+            entry["prediction"] = {"report": str(path), "sha256": seal["result_sha256"], "seal": str(receipt)}
 
         for gap in ("template-gap", "cost-gap"):
             if (path := first / f"{gap}.json").is_file():

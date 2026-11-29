@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -23,14 +24,16 @@ from run import TaskCommands
 
 
 class MatrixRun:
-    def __init__(self, root, matrix):
+    def __init__(self, root, matrix, workers):
         self.root = root.resolve(strict=True)
         self.repository = Path(__file__).resolve().parents[2]
         self.matrix_path, self.matrix = matrix, json.loads(matrix.read_text())
+        self.workers = workers
         environment = json.loads((matrix.parent / "environment.json").read_text())
         self.images, self.budget = environment["images"], environment["validation_budget"]
         self.binary = (matrix.parent / "prologue").resolve(strict=True)
         self.name = self.matrix["id"]
+
         domains = [domain["id"] for domain in self.matrix["domains"]]
         cases = [case["id"] for domain in self.matrix["domains"] for case in domain["targets"]]
         if (not domains or not cases or len(set(domains)) != len(domains) or len(set(cases)) != len(cases)
@@ -38,6 +41,7 @@ class MatrixRun:
             raise ValueError(
                 "matrix needs unique domain/case identifiers containing lowercase letters, digits and hyphens"
             )
+
         self.commands = TaskCommands(self.repository, self.images)
         self.logs = self.root / "logs/independent"
         self.steps = self.logs / self.name
@@ -53,6 +57,10 @@ class MatrixRun:
         container = f"prologue-matrix-{self.name}-{name.replace('/', '--')}"
         command = command[:2] + ["--name", container] + command[2:]
         path = self.steps / f"{name}.step.json"
+        with file_lock(path.with_suffix(".lock"), blocking=True):
+            return self.run_step(path, name, container, command, charges, timeout, capture, exploration)
+
+    def run_step(self, path, name, container, command, charges, timeout, capture, exploration):
         if path.exists():
             record = json.loads(path.read_text())
             if record["command"] != command:
@@ -135,7 +143,7 @@ class MatrixRun:
             output = self.results / "sources" / name / str(index)
             command = self.commands.command(
                 "verify", "source", "--production", production, "--capture", recording.source,
-                "--libraries", release.directory, "--output", output,
+                "--libraries", release.directory, "--output", output, "--cache", self.root / "results/source-cache",
             )
             code = self.process(f"{name}/source-evidence-{index}", command)
             path = output / "source-evidence.json"
@@ -208,7 +216,8 @@ class MatrixRun:
             return self.compare(case, prediction, source, target)
         if phase == "fixed":
             return self.fixed(domain, case, source, target)
-        return self.autonomous(domain, case, native, prediction, source)
+        seal = blind["prediction"]["seal"] if blind is not None and "prediction" in blind else None
+        return self.autonomous(domain, case, native, prediction, source, seal)
 
     def physical_reference(self, phase, domain, case, native, destination, mode):
         owner = asset_path(self.root, destination)
@@ -222,8 +231,7 @@ class MatrixRun:
                 return {"status": "native-capture-failed", "capture_exit": code, "native": str(owner)}
 
         recording = self.reference(domain, owner, native, mode)
-        with AdapterRegistry.bind(source=native) as (_, adapter):
-            cards = adapter.native(native, json.loads((self.root / domain["deployment"]).read_text())).platform.devices
+        cards = self.devices(domain, native)
 
         elapsed = NativeAttempt.usage(owner).native_ns / 1e9
         return {"status": "recorded", "native": str(recording.directory), "attempt": recording.attempt_id,
@@ -282,8 +290,7 @@ class MatrixRun:
     def observe(self, step, domain, task, output, mode, timeout):
         native = json.loads(task.read_text())
         deployment = self.root / domain["deployment"]
-        with AdapterRegistry.bind(source=native) as (_, adapter):
-            cards = adapter.native(native, json.loads(deployment.read_text())).platform.devices
+        cards = self.devices(domain, native)
 
         command = self.commands.command(
             "capture",
@@ -308,6 +315,11 @@ class MatrixRun:
         allowance = timeout + 60
         charges = {"card_seconds": allowance * len(cards), "native_attempts": 1, "processing_seconds": 60}
         return self.step(step, command, charges, allowance, (output / "execution.json", cards))
+
+    def devices(self, domain, native):
+        with AdapterRegistry.bind(source=native) as (_, adapter):
+            deployment = json.loads((self.root / domain["deployment"]).read_text())
+            return adapter.native(native, deployment).platform.devices
 
     def compare(self, case, prediction, source, target):
         name = case["id"]
@@ -367,7 +379,7 @@ class MatrixRun:
             evidence += ("--work-groups", self.root / groups)
         return result | self.verify_performance(name, "fixed", "fixed-graph", evidence)
 
-    def autonomous(self, domain, case, native, prediction, source):
+    def autonomous(self, domain, case, native, prediction, source, seal):
         name = case["id"]
         explicit = "latency_observations" in case
         paths = case.get("latency_observations", [f"targets/{self.name}/{name}/latency"])
@@ -377,8 +389,9 @@ class MatrixRun:
             owner = asset_path(self.root, path)
             step = f"{name}/{index + 1}" if explicit else name
             try:
-                references.append(self.autonomous_reference(step, domain, case, native, source, result, owner,
-                                                            explicit))
+                references.append(self.autonomous_reference(
+                    step, domain, case, native, source, result, owner, explicit, seal
+                ))
             except (OSError, ValueError, KeyError) as error:
                 references.append({"status": "artifact-error", "native_task": str(owner), "error": str(error)})
 
@@ -387,7 +400,7 @@ class MatrixRun:
         status = "compared" if all(row["status"] == "compared" for row in references) else "incomplete"
         return result | {"status": status, "references": references}
 
-    def autonomous_reference(self, step, domain, case, native, source, selection, owner, explicit):
+    def autonomous_reference(self, step, domain, case, native, source, selection, owner, explicit, seal):
         result = {"native_task": str(owner)}
         if not explicit:
             timeout = case.get("latency_timeout_seconds", self.budget["task_seconds"])
@@ -400,18 +413,20 @@ class MatrixRun:
             return result | {"status": "source-prerequisite-unqualified"}
 
         evidence = ("--capture", owner, "--libraries", source["libraries"],
-                    "--input", self.root / case["prediction_input"], "--control-image", self.images["control"])
-        if case.get("retain_execution_trace"):
-            evidence += ("--details",)
-        return result | self.verify_performance(step, "autonomous", "autonomous", evidence)
+                    "--input", self.root / case["prediction_input"])
+        if seal is None:
+            evidence += ("--control-image", self.images["control"])
+            if case.get("retain_execution_trace"):
+                evidence += ("--details",)
+        return result | self.verify_performance(step, "autonomous", "autonomous", evidence, seal=seal)
 
-    def verify_performance(self, name, phase, operation, evidence):
+    def verify_performance(self, name, phase, operation, evidence, *, seal=None):
         output = self.results / phase / name
         timeout = self.budget["operation_seconds"]
-        command = self.commands.command(
-            "verify", operation, *evidence, "--output", output,
-            "--binary", self.binary, "--modeling-image", self.images["modeling"], "--timeout", timeout,
-        )
+        execution = ("--binary", self.binary, "--modeling-image", self.images["modeling"], "--timeout", timeout)
+        if seal is not None:
+            execution = ("--sealed-prediction", seal)
+        command = self.commands.command("verify", operation, *evidence, "--output", output, *execution)
         allowance = (2 * timeout if phase == "fixed" else timeout) + 60
         code = self.step(f"{name}/{phase}", command, {"processing_seconds": allowance}, allowance)
         path = output / "result.json"
@@ -452,25 +467,52 @@ class MatrixRun:
 
                 # Only actual collection occupies the cards; explicit observation reuse stays in the CPU lane.
                 contexts.enter_context(file_lock(self.logs / ".native.lock"))
-            for domain in domains:
-                for case in [domain] if phase == "sources" else domain["targets"]:
-                    try:
-                        if phase == "sources":
-                            result = self.sources(domain)
-                        else:
-                            source = sources.get(domain["id"], {"status": "not-executed"})
-                            target = targets.get(case["id"], {"status": "not-executed"})
-                            result = self.evaluate(phase, domain, case, source, target, blind.get(case["id"]))
-                    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-                        # Bad artifacts have a terminal finding; unresolved processes still stop above.
-                        result = {
-                            "id": case["id"],
-                            "status": "artifact-error",
-                            "error": f"{type(error).__name__}: {error}",
-                        }
-                    records[case["id"]] = result
-                    write_json(output, records, indent=2)
+            for name, result in self.phase_results(phase, domains, sources, targets, blind, needs_native):
+                records[name] = result
+                write_json(output, records, indent=2)
         return True
+
+    def case_result(self, phase, domain, case, sources, targets, blind):
+        name = case["id"]
+        try:
+            if phase == "sources":
+                return name, self.sources(domain)
+            source = sources.get(domain["id"], {"status": "not-executed"})
+            target = targets.get(name, {"status": "not-executed"})
+            return name, self.evaluate(phase, domain, case, source, target, blind.get(name))
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            return name, {"id": name, "status": "artifact-error", "error": f"{type(error).__name__}: {error}"}
+
+    def phase_results(self, phase, domains, sources, targets, blind, needs_native):
+        def run_domain(domain):
+            cases = (domain,) if phase == "sources" else domain["targets"]
+            return [self.case_result(phase, domain, case, sources, targets, blind) for case in cases]
+
+        if needs_native:
+            cases = [(domain, case) for domain in domains for case in domain["targets"]]
+            if phase != "blind":
+                cases.sort(key=lambda pair: self.reference_reservation(phase, *pair), reverse=True)
+            for domain, case in cases:
+                yield self.case_result(phase, domain, case, sources, targets, blind)
+        elif self.workers == 1:
+            for domain in domains:
+                yield from run_domain(domain)
+        else:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(domains))) as workers:
+                for reports in workers.map(run_domain, domains):
+                    yield from reports
+
+    def reference_reservation(self, phase, domain, case):
+        if phase == "targets" and "observation" in case or phase == "autonomous" and "latency_observations" in case:
+            return 0
+        timeout_key = {"autonomous": "latency", "targets": "detailed"}.get(phase, phase)
+        timeout = case.get(timeout_key + "_timeout_seconds", self.budget["task_seconds"])
+        try:
+            native = json.loads((self.root / case["capture_input"]).read_text())
+            return (timeout + 60) * len(self.devices(domain, native))
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            # An unreadable plan still reaches the normal per-case error report.
+            return 0
 
     def blind_gate(self, phase, contexts):
         if self.holdout is None:
@@ -498,8 +540,12 @@ def main():
         required=True,
     )
     parser.add_argument("--domain", help="one named domain; omit for the whole stage")
+    parser.add_argument("--workers", type=int, default=1, help="concurrent domains for phases reusing recordings")
     arguments = parser.parse_args()
-    raise SystemExit(0 if MatrixRun(arguments.root, arguments.matrix).run(arguments.phase, arguments.domain) else 1)
+    if arguments.workers < 1:
+        parser.error("--workers must be positive")
+    run = MatrixRun(arguments.root, arguments.matrix, arguments.workers)
+    raise SystemExit(0 if run.run(arguments.phase, arguments.domain) else 1)
 
 
 if __name__ == "__main__":
