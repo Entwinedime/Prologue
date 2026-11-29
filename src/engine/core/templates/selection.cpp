@@ -11,6 +11,11 @@
 #include <vector>
 
 namespace prologue {
+
+const TemplateSelection & TemplateSelections::get(std::size_t source) {
+    return indexes_.try_emplace(source, libraries_.at(source)).first->second;
+}
+
 namespace {
 
 bool same_realization(const TemplateFrame & left, const TemplateFrame & right) {

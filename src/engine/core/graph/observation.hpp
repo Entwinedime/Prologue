@@ -16,6 +16,8 @@
 
 namespace prologue {
 
+class JsonValue;
+
 using NativeOrder = std::int64_t;
 
 // Positions are resource-local native order, not timestamps compared across threads or devices.
@@ -110,7 +112,7 @@ struct NativeObservation {
     std::vector<NativeDependency> dependencies;
     std::optional<NativeMeasurements> measurements;
 
-    static NativeObservation read(const nlohmann::json & source);
+    static NativeObservation read(JsonValue source);
 };
 
 } // namespace prologue

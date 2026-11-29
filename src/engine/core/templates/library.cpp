@@ -1,3 +1,4 @@
+#include "core/contracts/json_io.hpp"
 #include "core/templates/library.hpp"
 
 #include <map>
@@ -349,43 +350,45 @@ nlohmann::json TemplateFrame::document() const {
     return result;
 }
 
-TemplateLibrary TemplateLibrary::read(const nlohmann::json & source, const nlohmann::json * published_header,
+TemplateLibrary TemplateLibrary::read(JsonValue source, const nlohmann::json * published_header,
                                       const DefinitionLoader & load_definition) {
     auto result = decode(source, published_header, load_definition);
     result.validate();
     return result;
 }
 
-TemplateLibrary TemplateLibrary::decode(const nlohmann::json & source, const nlohmann::json * published_header,
+TemplateLibrary TemplateLibrary::decode(JsonValue source, const nlohmann::json * published_header,
                                         const DefinitionLoader & load_definition) {
     TemplateLibrary result;
-    const auto & header = published_header ? *published_header : source;
-    result.domain = header.at("domain");
-    result.local_domain = header.at("local_domain");
-    for (const auto & resource : header.at("resources").get_ref<const nlohmann::json::array_t &>()) result.resources.push_back(Resource::read(resource));
+    const auto header = published_header ? JsonValue(*published_header) : source;
+    result.domain = header.at("domain").materialize();
+    result.local_domain = header.at("local_domain").materialize();
+    for (const auto & resource : header.at("resources").array()) result.resources.push_back(Resource::read(resource.materialize()));
 
     std::map<std::size_t, std::size_t> definitions;
-    for (const auto & definition : source.at("definitions").get_ref<const nlohmann::json::array_t &>()) {
+    for (const auto & definition : source.at("definitions").array()) {
         const auto position = result.definitions.size();
-        const auto id = published_header ? index(definition.at("id")) : position;
+        const auto id = published_header ? index(definition.at("id").materialize()) : position;
         if (!definitions.emplace(id, position).second) throw std::invalid_argument("duplicate published template definition id");
-        result.definitions.push_back(load_definition ? load_definition(definition) : TemplateDefinition::freeze(TemplateDefinition::read(definition)));
+        const auto value = definition.materialize();
+        result.definitions.push_back(load_definition ? load_definition(value) : TemplateDefinition::freeze(TemplateDefinition::read(value)));
     }
 
-    for (const auto & entry : source.at("entries").get_ref<const nlohmann::json::array_t &>()) {
+    for (const auto record : source.at("entries").array()) {
+        const auto entry = record.materialize({"observations"});
         TemplateEntry value{ entry.at("action").get<std::string>(), entry.at("condition"),
                              read_frame(entry.at("frame"), definitions, entry, result.domain), {} };
-        for (const auto & observation : entry.at("observations").get_ref<const nlohmann::json::array_t &>())
-            value.observations.insert(ObservedArguments::read(observation));
+        for (const auto & observation : record.at("observations").array())
+            value.observations.insert(ObservedArguments::read(observation.materialize()));
         result.entries.push_back(std::move(value));
     }
-    for (const auto & local : source.at("implementations")) {
-        const auto id = index(local.at("definition"));
+    for (const auto & local : source.at("implementations").array()) {
+        const auto id = index(local.at("definition").materialize());
         const auto found = definitions.find(id);
         if (found == definitions.end())
-            throw TemplateGap({ { "status", "missing_definition" }, { "contract", local.at("contract") },
+            throw TemplateGap({ { "status", "missing_definition" }, { "contract", local.at("contract").materialize() },
                                 { "definition", id }, { "domain", result.domain } });
-        result.implementations.push_back({ local.at("contract"), found->second, TemplateGuard::read(local.at("guard")) });
+        result.implementations.push_back({ local.at("contract").materialize(), found->second, TemplateGuard::read(local.at("guard").materialize()) });
     }
     return result;
 }

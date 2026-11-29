@@ -29,6 +29,7 @@ public:
     explicit TemplateSelection(const TemplateLibrary & library);
     TemplateSelection(const TemplateSelection &) = delete;
     TemplateSelection & operator=(const TemplateSelection &) = delete;
+    const TemplateLibrary & library() const { return library_; }
     TemplateEntry select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
                          const std::map<std::string, StateBindings> & state_inputs = {}, const nlohmann::json & work = nullptr) const;
     nlohmann::json query(const nlohmann::json & demand) const;
@@ -54,6 +55,16 @@ private:
     std::vector<Family> families_;
     std::map<const TemplateFrame *, std::size_t> membership_;
     std::map<std::pair<std::string, nlohmann::json>, ActionFamilies> roots_;
+};
+
+class TemplateSelections {
+public:
+    explicit TemplateSelections(const std::map<std::size_t, TemplateLibrary> & libraries) : libraries_(libraries) {}
+    const TemplateSelection & get(std::size_t source);
+
+private:
+    const std::map<std::size_t, TemplateLibrary> & libraries_;
+    std::map<std::size_t, TemplateSelection> indexes_;
 };
 
 } // namespace prologue

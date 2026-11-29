@@ -166,7 +166,7 @@ TensorObservation TensorObservation::read(const nlohmann::json & source, const S
 }
 
 void TensorObservation::bind_rows(const std::shared_ptr<const RowPacking> & rule, const ScopeInfo & scope) {
-    packing = std::make_shared<const PackedRows>(rule, rule->bind(scope.work, scope.parameters, shape));
+    packing = std::make_shared<const PackedRows>(rule, rule->bind(*scope.work, scope.parameters, shape));
 }
 
 nlohmann::json TensorObservation::document() const {
@@ -191,7 +191,7 @@ nlohmann::json TensorObservation::document() const {
     return result;
 }
 
-ScopeInfo ScopeInfo::read(const nlohmann::json & source) {
+ScopeInfo ScopeInfo::read(nlohmann::json source) {
     ScopeInfo result;
     const auto & parent = source.at("parent");
     if (!parent.is_null()) {
@@ -204,9 +204,10 @@ ScopeInfo ScopeInfo::read(const nlohmann::json & source) {
     result.implementation = source.at("implementation").get<std::string>();
     result.parameters = read_parameters(source.at("parameters"));
     result.constants = read_parameters(source.value("constants", nlohmann::json::object()));
-    result.work = source.at("work");
-    result.bindings = source.value("bindings", nlohmann::json::object());
-    if (result.role.empty() || !result.work.is_object() || !result.bindings.is_object()) throw std::invalid_argument("invalid scope identity or bindings");
+    result.work = std::make_shared<const nlohmann::json>(std::move(source.at("work")));
+    const auto bindings = source.find("bindings");
+    result.bindings = bindings == source.end() ? nlohmann::json::object() : std::move(*bindings);
+    if (result.role.empty() || !result.work->is_object() || !result.bindings.is_object()) throw std::invalid_argument("invalid scope identity or bindings");
 
     // Fixed implementation facts must agree with the observation, never override it.
     for (const auto & [name, value] : result.constants) {
@@ -233,7 +234,7 @@ nlohmann::json ScopeInfo::document() const {
         {     "parameters",                                                 parameters },
         {      "constants",                                                  constants },
         {      "arguments",                                  std::move(arguments_json) },
-        {           "work",                                                       work },
+        {           "work",                                                      *work },
         {       "bindings",                                                   bindings },
         {         "guards",                                      std::move(conditions) }
     };

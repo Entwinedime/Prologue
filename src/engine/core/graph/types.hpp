@@ -139,12 +139,12 @@ struct ScopeInfo {
     Parameters parameters;
     Parameters constants;
     std::map<std::string, Expression> arguments;
-    nlohmann::json work;
+    std::shared_ptr<const nlohmann::json> work;
     nlohmann::json bindings;
     std::vector<Expression> guards{};
     std::shared_ptr<const RowCall> row_call{};
 
-    static ScopeInfo read(const nlohmann::json & source);
+    static ScopeInfo read(nlohmann::json source);
     nlohmann::json document() const;
 };
 

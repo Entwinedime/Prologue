@@ -25,7 +25,8 @@ using prologue::read_json;
 class LocalGraphs {
 public:
     LocalGraphs(const prologue::Framework & adapter, const prologue::TemplateLibrary & library, nlohmann::json environment)
-        : library_(library), selection_(library), environment_(std::move(environment)), worker_(adapter.local_bindings(library, environment_)) {}
+        : library_(library), selection_(library), environment_(std::make_shared<const nlohmann::json>(std::move(environment))),
+          worker_(adapter.local_bindings(library, *environment_)) {}
 
     prologue::CoarseGraph build(const prologue::EntrySpecification & action, const prologue::Parameters & parameters,
                              const nlohmann::json & work) const {
@@ -33,9 +34,10 @@ public:
         auto entry = selection_.select(action.action, action.condition, parameters, states, work);
         auto graph_work = work;
         worker_->bind(entry.frame, "local", graph_work);
-        prologue::GraphInvocation call{ action.action, action.condition, parameters, library_.resources, std::move(graph_work),
+        auto resources = library_.resources;
+        for (auto & resource : resources) resource.rank = environment_->at("parallel").at("rank").get<std::int64_t>();
+        prologue::GraphInvocation call{ parameters, resources, std::make_shared<const nlohmann::json>(std::move(graph_work)),
                                       "local/" + std::to_string(action.scope), environment_, library_.domain, {} };
-        for (auto & resource : call.resources) resource.rank = environment_.at("parallel").at("rank").get<std::int64_t>();
         if (!states.empty()) {
             for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, states.at(name));
         }
@@ -61,7 +63,7 @@ private:
 
     const prologue::TemplateLibrary & library_;
     prologue::TemplateSelection selection_;
-    nlohmann::json environment_;
+    std::shared_ptr<const nlohmann::json> environment_;
     std::unique_ptr<prologue::LocalWorkerBindings> worker_;
 };
 
@@ -70,15 +72,15 @@ private:
 int main(int argc, char ** argv) {
     try {
         if (argc == 4 && std::string_view(argv[1]) == "actions") {
-            auto observed = prologue::CoarseGraph::read(read_json(argv[2]));
-            const auto & adapter = prologue::framework(observed.environment);
+            auto observed = prologue::CoarseGraph::read(prologue::JsonFile(argv[2]).root());
+            const auto & adapter = prologue::framework(*observed.environment);
             const auto declarations = adapter.describe(std::move(observed));
             if (declarations.entries.empty()) throw std::invalid_argument("target contains no native actions");
             nlohmann::json actions = nlohmann::json::array();
             for (const auto & action : declarations.entries) {
                 const auto & scope = declarations.graph.scopes[action.scope];
                 const auto & input = scope.info;
-                auto work = input.work;
+                auto work = *input.work;
 
                 // Endpoint routes are native call arguments, independently recorded before the transfer executes.
                 if (scope.communication && scope.communication->operation == "transfer") {
@@ -90,7 +92,7 @@ int main(int argc, char ** argv) {
             }
 
             // Export declared invocation inputs; generation runs without access to the observed graph.
-            prologue::Publication(argv[3]).write({{ "environment", declarations.graph.environment }, { "actions", std::move(actions) }});
+            prologue::Publication(argv[3]).write({{ "environment", *declarations.graph.environment }, { "actions", std::move(actions) }});
             return 0;
         }
         if (argc != 5 || std::string_view(argv[1]) != "expand")
@@ -98,7 +100,7 @@ int main(int argc, char ** argv) {
                                         "prologue_local_graphs expand <source-libraries.json> <action-inputs.json> <local-graphs.jsonl>");
         std::map<std::size_t, prologue::TemplateLibrary> libraries;
         for (const auto & path : read_json(argv[2])) {
-            libraries.emplace(libraries.size(), prologue::TemplateLibrary::read(read_json(path.get<std::string>().c_str())));
+            libraries.emplace(libraries.size(), prologue::TemplateLibrary::read(prologue::JsonFile(path.get<std::string>().c_str()).root()));
         }
         if (libraries.empty()) throw std::invalid_argument("local expansion requires a primary source library");
 

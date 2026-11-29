@@ -1,6 +1,9 @@
 find_package(nlohmann_json 3.11 REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
+add_library(yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
+target_include_directories(yyjson PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+
 set(service_catalog "${CMAKE_CURRENT_SOURCE_DIR}/../shared/cost_families.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${service_catalog}")
 file(READ "${service_catalog}" PROLOGUE_SERVICE_FAMILIES)
@@ -47,7 +50,7 @@ add_library(prologue_core
 target_include_directories(prologue_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 # Both evaluators use separate binary64 multiplication and addition before rounding nanoseconds.
 set_source_files_properties(core/performance/service_model.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-target_link_libraries(prologue_core PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto)
+target_link_libraries(prologue_core PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto yyjson)
 
 add_library(prologue_sglang
     adapters/registry.cpp
@@ -58,7 +61,7 @@ add_library(prologue_sglang
 )
 target_link_libraries(prologue_sglang PUBLIC prologue_core)
 
-add_executable(prologue tools/main.cpp tools/commands.cpp tools/execution_trace.cpp)
+add_executable(prologue tools/main.cpp tools/commands.cpp tools/execution_trace.cpp tools/serving.cpp)
 target_link_libraries(prologue PRIVATE prologue_sglang)
 
 # Local verification expands supplied native actions without running the serving controller.

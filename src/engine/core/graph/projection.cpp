@@ -241,7 +241,7 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     projection.project();
     if (include_evidence) result.evidence = anchors.document(observation);
 
-    graph.environment = std::move(observation.environment);
+    graph.environment = std::make_shared<const nlohmann::json>(std::move(observation.environment));
     for (std::size_t scope = 0; scope < observation.scopes.size(); ++scope) {
         graph.scopes[scope].info = std::move(observation.scopes[scope].info);
         graph.scopes[scope].communication = std::move(observation.scopes[scope].communication);

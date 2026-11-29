@@ -23,6 +23,8 @@
 
 namespace prologue {
 
+class JsonValue;
+
 // A caller sees a direct child's exported boundary, never its private event numbering.
 struct TemplateReference {
     std::size_t event;
@@ -231,14 +233,12 @@ struct ObservedBranch {
 };
 
 struct GraphInvocation {
-    std::string action;
-    nlohmann::json condition;
-    Parameters parameters;
-    std::vector<Resource> resources;
-    nlohmann::json work;
+    const Parameters & parameters;
+    std::span<const Resource> resources;
+    std::shared_ptr<const nlohmann::json> work;
     std::string identity;
-    nlohmann::json environment;
-    nlohmann::json domain;
+    std::shared_ptr<const nlohmann::json> environment;
+    const nlohmann::json & domain;
     std::map<std::string, StorageBinding> storage;
     std::map<std::string, std::string> signals{};
     std::map<std::string, std::string> pools{};
@@ -265,7 +265,7 @@ class TemplateLibrary {
 public:
     using DefinitionLoader = std::function<SharedTemplateDefinition(const nlohmann::json &)>;
 
-    static TemplateLibrary read(const nlohmann::json & body, const nlohmann::json * published_header = nullptr,
+    static TemplateLibrary read(JsonValue body, const nlohmann::json * published_header = nullptr,
                                 const DefinitionLoader & load_definition = {});
     nlohmann::json document() const;
     nlohmann::json evidence(const nlohmann::json & measured, const TemplateLibrary & recipient) const;
@@ -289,7 +289,7 @@ public:
     std::vector<LocalImplementation> implementations;
 
 private:
-    static TemplateLibrary decode(const nlohmann::json & body, const nlohmann::json * header = nullptr,
+    static TemplateLibrary decode(JsonValue body, const nlohmann::json * header = nullptr,
                                   const DefinitionLoader & load_definition = {});
     void validate_selection() const;
 };

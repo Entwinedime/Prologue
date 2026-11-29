@@ -22,6 +22,7 @@ namespace prologue {
 
 class CoarseGraph;
 class FeatureValues;
+class JsonValue;
 class WorkFeatures;
 enum class WorkKind;
 
@@ -36,11 +37,11 @@ private:
 
 class WorkCosts {
 public:
-    WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, const nlohmann::json & asset);
+    WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, JsonValue asset);
     GraphTiming timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, nlohmann::json * first_gap = nullptr,
                        bool record_bindings = false) const;
     std::int64_t external(const nlohmann::json & identity, WorkKind kind, const WorkFeatures & features) const;
-    static nlohmann::json evaluate(const nlohmann::json & groups, const nlohmann::json & asset, bool bindings);
+    static nlohmann::json evaluate(JsonValue groups, JsonValue asset, bool bindings);
 
 private:
     static void validate_binding(const nlohmann::json & model, const nlohmann::json & definition, std::size_t interval,
@@ -61,7 +62,7 @@ private:
     using IntervalModels = std::vector<Binding>;
 
     template<class Definitions>
-    WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const Definitions & definitions);
+    WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions & definitions);
     std::optional<std::size_t> external_index(const nlohmann::json & identity, WorkKind kind) const;
     static const ServiceModel * lookup(const IntervalModels & models, std::string_view phase, const nlohmann::json * operand);
     Estimate estimate(std::optional<std::size_t> definition, std::size_t interval, std::string_view phase, const FeatureValues & features,

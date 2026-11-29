@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <set>
@@ -17,6 +18,8 @@
 #include "core/graph/types.hpp"
 
 namespace prologue {
+
+class JsonValue;
 
 struct GraphPort {
     std::string name;
@@ -87,8 +90,9 @@ struct HostTail {
 
 class CoarseGraph {
 public:
-    static CoarseGraph read(const nlohmann::json & source);
+    static CoarseGraph read(JsonValue source);
     nlohmann::json document(bool include_environment = true) const;
+    void write(std::ostream & output, const nlohmann::json * evidence = nullptr) const;
     ActionLayout action_layout() const;
     std::vector<HostTail> action_host_tails() const;
     void validate() const;
@@ -97,7 +101,7 @@ public:
     std::size_t common_scope(std::size_t left, std::size_t right) const;
     bool contains(std::size_t scope, std::size_t descendant) const;
 
-    nlohmann::json environment;
+    std::shared_ptr<const nlohmann::json> environment;
     std::vector<Resource> resources;
     std::vector<GraphScope> scopes;
     std::vector<GraphEvent> events;

@@ -1,9 +1,40 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <numeric>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace prologue {
+
+class EventAdjacency {
+public:
+    using Edge = std::pair<std::size_t, std::size_t>;
+
+    EventAdjacency(std::size_t events, std::vector<Edge> edges) : offsets_(events + 1) {
+        std::ranges::sort(edges);
+        const auto duplicates = std::ranges::unique(edges);
+        edges.erase(duplicates.begin(), duplicates.end());
+        targets_.reserve(edges.size());
+        for (const auto & [source, target] : edges) {
+            ++offsets_[source + 1];
+            targets_.push_back(target);
+        }
+        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+    }
+
+    std::size_t size() const { return offsets_.size() - 1; }
+
+    std::span<const std::size_t> operator[](std::size_t event) const {
+        return std::span(targets_).subspan(offsets_[event], offsets_[event + 1] - offsets_[event]);
+    }
+
+private:
+    std::vector<std::size_t> offsets_;
+    std::vector<std::size_t> targets_;
+};
 
 // Both graph qualification and time propagation need the same dependency order.
 template <class Adjacency>

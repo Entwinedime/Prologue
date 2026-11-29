@@ -144,7 +144,7 @@ public:
         }
         const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) { return bool(scope.info.row_call); });
         const auto & root = source_.scopes[0].info;
-        const auto point = ObservedArguments::capture(root.parameters, uses_members ? admitted_members(root.work) : std::span<const nlohmann::json>{});
+        const auto point = ObservedArguments::capture(root.parameters, uses_members ? admitted_members(*root.work) : std::span<const nlohmann::json>{});
         return { entry.action, entry.condition, std::move(scopes_[0].frame), {point} };
     }
 
@@ -256,7 +256,7 @@ private:
         }
         frame.constants = observed.info.constants;
         for (const auto & access : observed.slot_accesses) {
-            if (observed.info.work.at(access.value.members).get<std::vector<std::string>>() != access.value.requests)
+            if (observed.info.work->at(access.value.members).get<std::vector<std::string>>() != access.value.requests)
                 throw std::invalid_argument("slot member binding differs from observation at " + frame.site);
             frame.state.slots.push_back(access.value.pool);
             definition.slot_accesses.push_back({ access.value.field,
@@ -268,7 +268,7 @@ private:
         }
         for (const auto & access : observed.kv_accesses) {
             if (!access.value.rule) throw std::invalid_argument("KV access has no declared member range rule at " + frame.site);
-            if (access.value.rule->evaluate(observed.info.work) != access.value.regions)
+            if (access.value.rule->evaluate(*observed.info.work) != access.value.regions)
                 throw std::invalid_argument("declared KV range differs from observation at " + frame.site);
 
             definition.kv_accesses.push_back({ access.value.access,
@@ -328,7 +328,7 @@ private:
             const auto & info = source_.scopes[child].info;
             const auto & child_definition = *library_.definitions[result.frame.definition];
             TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
-            auto bound = call.bind(observed.info.parameters, admitted_members(observed.info.work));
+            auto bound = call.bind(observed.info.parameters, admitted_members(*observed.info.work));
             if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
                 throw std::invalid_argument("declared call arguments differ from observation at " + info.site);
             for (const auto imported : result.imports) call.imports.push_back(reference(scope, imported, definition, frame));

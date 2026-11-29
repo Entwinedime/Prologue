@@ -84,9 +84,9 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
 
     // Inherited values enter the cost coordinate only when the work's own ports or guards use them.
     for (const auto & name : geometry) axes_.emplace(std::string(parameter_prefix_) + name, info.parameters.at(name));
-    const auto batch = info.work.find("members");
-    if (batch == info.work.end()) return;
-    if (const auto phase = info.work.find("phase"); phase != info.work.end()) phase_ = phase->get_ref<const std::string &>();
+    const auto batch = info.work->find("members");
+    if (batch == info.work->end()) return;
+    if (const auto phase = info.work->find("phase"); phase != info.work->end()) phase_ = phase->get_ref<const std::string &>();
 
     // A local KV read gives the work an independent context-length and attention coordinate.
     const bool reads_kv = std::ranges::any_of(scope.kv_accesses, [](const auto & access) {

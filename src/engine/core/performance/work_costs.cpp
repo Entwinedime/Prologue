@@ -4,6 +4,7 @@
 #include <ranges>
 #include <utility>
 
+#include "core/contracts/json_io.hpp"
 #include "core/graph/graph.hpp"
 #include "core/performance/work_features.hpp"
 #include "core/templates/library.hpp"
@@ -72,17 +73,18 @@ void WorkCosts::validate_binding(const nlohmann::json & model, const nlohmann::j
 }
 
 template<class Definitions>
-WorkCosts::WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const Definitions & definitions)
+WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions & definitions)
     : domain_(std::move(domain)), model_indices_(definitions.size()) {
-    const nlohmann::json * selected = nullptr;
-    for (const auto & candidate : asset.at("domains").get_ref<const nlohmann::json::array_t &>()) {
-        if (candidate.at("domain") != domain_) continue;
+    std::optional<JsonValue> selected;
+    for (const auto candidate : asset.at("domains").array()) {
+        if (candidate.at("domain").materialize() != domain_) continue;
         if (selected) throw std::invalid_argument("cost asset repeats the selected implementation domain");
-        selected = &candidate;
+        selected = candidate;
     }
     if (!selected) return;
 
-    const auto & measured = selected->at("definitions").get_ref<const nlohmann::json::array_t &>();
+    const auto measured_document = selected->at("definitions").materialize();
+    const auto & measured = measured_document.get_ref<const nlohmann::json::array_t &>();
     std::map<nlohmann::json, std::size_t> known;
     models_.resize(measured.size());
     for (std::size_t index = 0; index < measured.size(); ++index) {
@@ -98,10 +100,9 @@ WorkCosts::WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const 
         }
         models_[index].resize(work.size());
     }
-    const auto & bindings = selected->at("models").get_ref<const nlohmann::json::array_t &>();
-
-    for (std::size_t ordinal = 0; ordinal < bindings.size(); ++ordinal) {
-        const auto & model = bindings[ordinal];
+    std::size_t ordinal = 0;
+    for (const auto binding : selected->at("models").array()) {
+        const auto model = binding.materialize();
         const auto definition = model.at("definition").get<std::size_t>();
         const auto interval = model.at("interval").get<std::size_t>();
         const auto & declared = measured.at(definition);
@@ -119,7 +120,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const 
         auto & entries = models_.at(definition).at(interval);
         if (lookup(entries, phase, operand)) throw std::invalid_argument("cost asset repeats a work interval, phase and operand");
         validate_binding(model, declared, interval, operand);
-        entries.push_back({phase, operand ? *operand : nlohmann::json(nullptr), ServiceModelRegistry::decode(model, ordinal)});
+        entries.push_back({phase, operand ? *operand : nlohmann::json(nullptr), ServiceModelRegistry::decode(model, ordinal++)});
     }
 
     // Work definitions may be shared; the models always come from the selected execution domain.
@@ -135,7 +136,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, const nlohmann::json & asset, const 
     }
 }
 
-WorkCosts::WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, const nlohmann::json & asset)
+WorkCosts::WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, JsonValue asset)
     : WorkCosts(std::move(domain), asset, definitions | std::views::transform([](const auto & definition) {
         return definition->document();
     })) {
@@ -248,25 +249,27 @@ std::int64_t WorkCosts::external(const nlohmann::json & identity, WorkKind kind,
                                    { "interval", 0 }});
 }
 
-nlohmann::json WorkCosts::evaluate(const nlohmann::json & groups, const nlohmann::json & asset, bool bindings) {
+nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindings) {
     auto results = nlohmann::json::array();
-    for (const auto & group : groups.get_ref<const nlohmann::json::array_t &>()) {
-        const auto & definitions = group.at("definitions").get_ref<const nlohmann::json::array_t &>();
-        const WorkCosts costs(group.at("domain"), asset, definitions);
+    for (const auto group : groups.array()) {
+        const auto document = group.at("definitions").materialize();
+        const auto & definitions = document.get_ref<const nlohmann::json::array_t &>();
+        const WorkCosts costs(group.at("domain").materialize(), asset, definitions);
         auto estimates = nlohmann::json::array();
-        for (const auto & point : group.at("points").get_ref<const nlohmann::json::array_t &>()) {
-            if (!point.is_array() || point.size() != 3)
+        for (const auto point : group.at("points").array()) {
+            const auto row = point.materialize();
+            if (!row.is_array() || row.size() != 3)
                 throw std::invalid_argument("cost point requires a definition, interval, and features");
-            const auto definition = point[0].get<std::size_t>();
-            const auto interval = point[1].get<std::size_t>();
+            const auto definition = row[0].get<std::size_t>();
+            const auto interval = row[1].get<std::size_t>();
             const auto & declared = definitions.at(definition);
             const auto kind = work_kind(declared.at("work").at(interval).at("kind").get<std::string>());
             const auto service = declared.find("external");
-            const auto estimate = costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(point[2]),
+            const auto estimate = costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(row[2]),
                                                       service == declared.end() ? nullptr : &*service);
-            auto row = nlohmann::json::array({estimate.status(), estimate.service_ns ? nlohmann::json(*estimate.service_ns) : nullptr});
-            if (bindings) row.push_back(estimate.model ? nlohmann::json(estimate.model->binding) : nullptr);
-            estimates.push_back(std::move(row));
+            auto result = nlohmann::json::array({estimate.status(), estimate.service_ns ? nlohmann::json(*estimate.service_ns) : nullptr});
+            if (bindings) result.push_back(estimate.model ? nlohmann::json(estimate.model->binding) : nullptr);
+            estimates.push_back(std::move(result));
         }
         results.push_back(std::move(estimates));
     }

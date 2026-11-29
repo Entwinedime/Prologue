@@ -13,8 +13,15 @@ struct InstanceScope {
     const TemplateFrame * frame;
     std::optional<std::size_t> parent;
     std::size_t call;
-    std::vector<std::size_t> events;
-    std::vector<std::size_t> children;
+    std::size_t first_event;
+    std::size_t first_child = 0;
+};
+
+struct GraphSize {
+    std::size_t scopes = 0;
+    std::size_t events = 0;
+    std::size_t work = 0;
+    std::size_t edges = 0;
 };
 
 class GraphInstantiation {
@@ -25,10 +32,12 @@ public:
           entry_(entry),
           invocation_(invocation),
           origins_(origins) {
-        if (invocation.identity.empty() || !invocation.work.is_object() || invocation.resources.size() != library.resources.size())
+        if (invocation.identity.empty() || !invocation.work || !invocation.work->is_object() || invocation.resources.size() != library.resources.size())
             throw std::invalid_argument("graph invocation requires an identity, work and explicit resource bindings");
-        if (!invocation.environment.is_object()) throw std::invalid_argument("invocation requires its target environment");
-        validate_inputs(entry.frame);
+        if (!invocation.environment || !invocation.environment->is_object())
+            throw std::invalid_argument("invocation requires its target environment");
+        GraphSize size;
+        validate_inputs(entry.frame, size);
         if (external_.size() != invocation.storage.size()) throw std::invalid_argument("invocation has unknown external storage bindings");
         if (state_inputs_.size() != invocation.state_inputs.size()) throw std::invalid_argument("invocation has unknown state inputs");
         std::set<std::string> signals;
@@ -39,7 +48,13 @@ public:
         }
         if (signals.size() != invocation.signals.size()) throw std::invalid_argument("invocation has unknown completion signal bindings");
         graph_.environment = invocation.environment;
-        graph_.resources = invocation.resources;
+        graph_.resources.assign(invocation.resources.begin(), invocation.resources.end());
+        scopes_.reserve(size.scopes);
+        graph_.scopes.reserve(size.scopes);
+        graph_.events.reserve(size.events);
+        graph_.work.reserve(size.work);
+        graph_.edges.reserve(size.edges);
+        if (origins_) origins_->reserve(size.work);
     }
 
     CoarseGraph instantiate() {
@@ -51,21 +66,23 @@ public:
             const auto definition_id = scopes_[scope].frame->definition;
             const auto * bindings = scopes_[scope].frame;
             const auto & definition = *library_.definitions[definition_id];
+            scopes_[scope].first_child = scopes_.size();
             for (std::size_t child = 0; child < definition.children.size(); ++child) {
                 const auto & call = definition.children[child];
                 const auto & parent = graph_.scopes[scope].info;
-                const auto bound = call.bind(parent.parameters, admitted_members(parent.work));
+                auto bound = call.bind(parent.parameters, admitted_members(*parent.work));
 
-                const auto identity = scopes_.size();
-                scopes_[scope].children.push_back(identity);
+                auto work = parent.work;
+
+                // Row calls narrow the admitted batch; other children share the full action context.
                 if (call.row) {
-                    nlohmann::json work{{ "members", { bound.members.front() } }};
+                    nlohmann::json row_work{{ "members", { bound.members.front() } }};
                     for (const auto key : {"phase", "rank"}) {
-                        if (parent.work.contains(key)) work[key] = parent.work.at(key);
+                        if (const auto value = work->find(key); value != work->end()) row_work[key] = *value;
                     }
-                    append(bindings->children[child], scope, child, bound.parameters, call.arguments, std::move(work), call.row);
+                    work = std::make_shared<const nlohmann::json>(std::move(row_work));
                 }
-                else append(bindings->children[child], scope, child, bound.parameters, call.arguments, parent.work);
+                append(bindings->children[child], scope, child, std::move(bound.parameters), call.arguments, std::move(work), call.row);
             }
         }
         for (std::size_t scope = 0; scope < scopes_.size(); ++scope) body(scope);
@@ -74,7 +91,13 @@ public:
     }
 
 private:
-    void validate_inputs(const TemplateFrame & frame) {
+    void validate_inputs(const TemplateFrame & frame, GraphSize & size) {
+        const auto & definition = *library_.definitions[frame.definition];
+        ++size.scopes;
+        size.events += definition.events.size();
+        size.work += definition.work.size();
+        size.edges += definition.edges.size();
+
         if (frame.state_input) {
             if (!frame.accepts_state(invocation_.state_inputs))
                 throw std::invalid_argument("invocation changes its state binding contract: " + *frame.state_input);
@@ -86,13 +109,14 @@ private:
             if (target.identity.empty() || target.version < 0) throw std::invalid_argument("invalid target storage identity or version");
             external_.insert(tensor->storage);
         }
-        for (const auto & child : frame.children) validate_inputs(child);
+        for (const auto & child : frame.children) validate_inputs(child, size);
     }
 
-    void append(const TemplateFrame & frame, std::optional<std::size_t> parent, std::size_t call, const Parameters & arguments,
-                const std::map<std::string, Expression> & relations, nlohmann::json work, std::shared_ptr<const RowCall> row = {}) {
+    void append(const TemplateFrame & frame, std::optional<std::size_t> parent, std::size_t call, Parameters arguments,
+                const std::map<std::string, Expression> & relations, std::shared_ptr<const nlohmann::json> work,
+                std::shared_ptr<const RowCall> row = {}) {
         const auto & definition = *library_.definitions[frame.definition];
-        auto parameters = frame.bind(definition, arguments);
+        auto parameters = frame.bind(definition, std::move(arguments));
         if (!frame.guard.evaluate(parameters)) throw std::invalid_argument("target parameters do not satisfy the local template guard at " + frame.site);
 
         const auto identity = scopes_.size();
@@ -115,18 +139,16 @@ private:
             if (external_.contains(storage) || !allocations_.emplace(storage, identity).second)
                 throw std::invalid_argument("local storage must have one allocating call: " + storage);
         }
-        InstanceScope node{ &frame, parent, call, {}, {} };
+        const auto first_event = graph_.events.size();
         for (std::size_t slot = 0; slot < definition.resources.size(); ++slot) {
             const auto & actual = graph_.resources.at(frame.resources[slot]);
             const auto & expected = definition.resources[slot];
             if (actual.kind != expected.kind || actual.role != expected.role || actual.serial != expected.serial)
                 throw std::invalid_argument("invocation binds an incompatible execution resource");
         }
-        for (const auto resource : definition.events) {
-            node.events.push_back(graph_.events.size());
-            graph_.events.push_back({ identity, frame.resources[resource] });
-        }
-        scopes_.push_back(std::move(node));
+        // Local events and direct children are each appended in their definition's order.
+        for (const auto resource : definition.events) graph_.events.push_back({ identity, frame.resources[resource] });
+        scopes_.push_back({ &frame, parent, call, first_event });
     }
 
     std::size_t event(std::size_t scope, const TemplateReference & reference) const {
@@ -137,10 +159,10 @@ private:
             return event(parent, caller.children[node.call].imports[reference.event]);
         }
         if (reference.child) {
-            const auto child = scopes_[scope].children[*reference.child];
+            const auto child = scopes_[scope].first_child + *reference.child;
             return event(child, library_.definitions[scopes_[child].frame->definition]->exports[reference.event]);
         }
-        return scopes_[scope].events[reference.event];
+        return scopes_[scope].first_event + reference.event;
     }
 
     void body(std::size_t scope) {
@@ -155,7 +177,7 @@ private:
                  access.field,
                  access.access,
                  access.members,
-                 graph_.scopes[scope].info.work.at(access.members).get<std::vector<std::string>>(),
+                 graph_.scopes[scope].info.work->at(access.members).get<std::vector<std::string>>(),
                  access.publication },
                 event(scope, access.start),
                 event(scope, access.finish)
@@ -170,7 +192,7 @@ private:
                  binding.layer,
                  access.access,
                  binding.slice,
-                 access.rule.evaluate(graph_.scopes[scope].info.work),
+                 access.rule.evaluate(*graph_.scopes[scope].info.work),
                  access.rule },
                 event(scope, access.start),
                 event(scope, access.finish)
@@ -222,7 +244,7 @@ private:
                 tensor.buffer = binding.buffer;
                 if (binding.writer) {
                     std::size_t writer = 0;
-                    for (const auto child : *binding.writer) writer = scopes_[writer].children[child];
+                    for (const auto child : *binding.writer) writer = scopes_[writer].first_child + child;
                     tensor.writer = writer;
                 }
                 boundary.tensor = std::move(tensor);
@@ -246,7 +268,8 @@ private:
 
 CoarseGraph TemplateLibrary::instantiate(const TemplateEntry & entry, const GraphInvocation & invocation,
                                          std::vector<TemplateInterval> * origins) const {
-    if (invocation.domain != domain) throw std::invalid_argument("target implementation domain differs from the template source");
+    if (&invocation.domain != &domain && invocation.domain != domain)
+        throw std::invalid_argument("target implementation domain differs from the template source");
     return GraphInstantiation(*this, entry, invocation, origins).instantiate();
 }
 

@@ -1,5 +1,7 @@
 #include "core/graph/graph.hpp"
 
+#include "core/contracts/json_io.hpp"
+
 #include "core/graph/dependency_order.hpp"
 
 #include <algorithm>
@@ -7,7 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <numeric>
+#include <ostream>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -18,159 +20,151 @@
 namespace prologue {
 namespace {
 
-class Successors {
-public:
-    using Edge = std::pair<std::size_t, std::size_t>;
-
-    Successors(std::size_t events, std::vector<Edge> edges) : offsets_(events + 1) {
-        std::ranges::sort(edges);
-        const auto duplicates = std::ranges::unique(edges);
-        edges.erase(duplicates.begin(), duplicates.end());
-        targets_.reserve(edges.size());
-        for (const auto & [source, target] : edges) {
-            ++offsets_[source + 1];
-            targets_.push_back(target);
-        }
-        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
-    }
-
-    std::size_t size() const { return offsets_.size() - 1; }
-
-    std::span<const std::size_t> operator[](std::size_t event) const {
-        return std::span(targets_).subspan(offsets_[event], offsets_[event + 1] - offsets_[event]);
-    }
-
-private:
-    std::vector<std::size_t> offsets_;
-    std::vector<std::size_t> targets_;
-};
-
-std::size_t identity(const nlohmann::json & value) {
-    if (!value.is_number_integer() || value.get<std::int64_t>() < 0) throw std::invalid_argument("graph identity must be a nonnegative integer");
-    return value.get<std::size_t>();
+std::size_t identity(JsonValue value) {
+    const auto coordinate = value.integer();
+    if (coordinate < 0) throw std::invalid_argument("graph identity must be a nonnegative integer");
+    return static_cast<std::size_t>(coordinate);
 }
 
 } // namespace
 
-CoarseGraph CoarseGraph::read(const nlohmann::json & source) {
+CoarseGraph CoarseGraph::read(JsonValue source) {
     CoarseGraph result;
-    result.environment = source.at("environment");
-    for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>()) result.resources.push_back(Resource::read(resource));
+    result.environment = std::make_shared<const nlohmann::json>(source.at("environment").materialize());
+    for (const auto & resource : source.at("resources").array()) result.resources.push_back(Resource::read(resource.materialize()));
 
-    for (const auto & scope : source.at("scopes").get_ref<const nlohmann::json::array_t &>()) {
-        GraphScope observed{ ScopeInfo::read(scope), {} };
-        if (scope.contains("communication")) observed.communication = CommunicationGroup::read(scope.at("communication"));
-        for (const auto & port : scope.at("ports").get_ref<const nlohmann::json::array_t &>()) {
-            GraphPort boundary{ port.at("name").get<std::string>(),
-                                direction_kind(port.at("direction").get<std::string>()),
-                                port_use(port.at("use").get<std::string>()),
-                                relation_kind(port.at("relation").get<std::string>()),
+    for (const auto & scope : source.at("scopes").array()) {
+        GraphScope observed{ ScopeInfo::read(scope.materialize({"ports", "kv_accesses", "slot_accesses", "communication"})), {} };
+        if (scope.contains("communication")) observed.communication = CommunicationGroup::read(scope.at("communication").materialize());
+        for (const auto & port : scope.at("ports").array()) {
+            GraphPort boundary{ std::string(port.at("name").text()),
+                                direction_kind(port.at("direction").text()),
+                                port_use(port.at("use").text()),
+                                relation_kind(port.at("relation").text()),
                                 identity(port.at("event")),
                                 std::nullopt };
-            if (port.contains("tensor") && !port.at("tensor").is_null()) boundary.tensor = TensorObservation::read(port.at("tensor"), observed.info);
+            if (port.contains("tensor") && !port.at("tensor").is_null()) boundary.tensor = TensorObservation::read(port.at("tensor").materialize(), observed.info);
             if (port.contains("wait")) {
                 const auto & wait = port.at("wait");
                 boundary.wait = StreamWait<std::size_t>{ identity(wait.at("resource")), identity(wait.at("begin")) };
             }
             if (port.contains("rendezvous")) boundary.rendezvous = identity(port.at("rendezvous"));
-            if (boundary.use == PortUse::Signal) boundary.signal = port.at("signal").get<std::string>();
+            if (boundary.use == PortUse::Signal) boundary.signal = port.at("signal").text();
             observed.ports.push_back(std::move(boundary));
         }
-        for (const auto & access : scope.at("kv_accesses").get_ref<const nlohmann::json::array_t &>())
-            observed.kv_accesses.push_back({ KvAccess::read(access), identity(access.at("start")), identity(access.at("finish")) });
-        for (const auto & access : scope.at("slot_accesses"))
-            observed.slot_accesses.push_back({ SlotAccess::read(access), identity(access.at("start")), identity(access.at("finish")) });
+        for (const auto & access : scope.at("kv_accesses").array())
+            observed.kv_accesses.push_back({ KvAccess::read(access.materialize()), identity(access.at("start")), identity(access.at("finish")) });
+        for (const auto & access : scope.at("slot_accesses").array())
+            observed.slot_accesses.push_back({ SlotAccess::read(access.materialize()), identity(access.at("start")), identity(access.at("finish")) });
         result.scopes.push_back(std::move(observed));
     }
 
-    for (const auto & event : source.at("events").get_ref<const nlohmann::json::array_t &>())
+    for (const auto & event : source.at("events").array())
         result.events.push_back({ identity(event.at("scope")), identity(event.at("resource")) });
-    for (const auto & piece : source.at("work").get_ref<const nlohmann::json::array_t &>())
+    for (const auto & piece : source.at("work").array())
         result.work.push_back({ identity(piece.at("scope")),
                                 identity(piece.at("resource")),
-                                work_kind(piece.at("kind").get<std::string>()),
+                                work_kind(piece.at("kind").text()),
                                 identity(piece.at("start")),
-                                identity(piece.at("finish")), TensorCopy::read(piece) });
-    for (const auto & edge : source.at("edges").get_ref<const nlohmann::json::array_t &>())
-        result.edges.push_back({ identity(edge.at("source")), identity(edge.at("target")), relation_kind(edge.at("kind").get<std::string>()) });
+                                identity(piece.at("finish")), piece.contains("copy") ? TensorCopy::read(piece.materialize()) : nullptr });
+    for (const auto & edge : source.at("edges").array())
+        result.edges.push_back({ identity(edge.at("source")), identity(edge.at("target")), relation_kind(edge.at("kind").text()) });
 
     result.validate();
     return result;
 }
 
-nlohmann::json CoarseGraph::document(bool include_environment) const {
-    nlohmann::json result{
-        { "resources", nlohmann::json::array() },
-        {    "scopes", nlohmann::json::array() },
-        {    "events", nlohmann::json::array() },
-        {      "work", nlohmann::json::array() },
-        {     "edges", nlohmann::json::array() }
-    };
-    if (include_environment) result["environment"] = environment;
-    for (const auto & resource : resources) result["resources"].push_back(resource.document());
-    for (const auto & scope : scopes) {
-        auto record = scope.info.document();
-        if (scope.communication) record["communication"] = scope.communication->document();
-        record["ports"] = nlohmann::json::array();
-        record["slot_accesses"] = nlohmann::json::array();
-        for (const auto & access : scope.slot_accesses) {
-            auto value = access.value.document();
-            value["start"] = access.start;
-            value["finish"] = access.finish;
-            record["slot_accesses"].push_back(std::move(value));
-        }
+namespace {
 
-        record["kv_accesses"] = nlohmann::json::array();
-        for (const auto & access : scope.kv_accesses) {
-            auto value = access.value.document();
-            value["start"] = access.start;
-            value["finish"] = access.finish;
-            record["kv_accesses"].push_back(std::move(value));
-        }
-        for (const auto & port : scope.ports) {
-            nlohmann::json boundary{
-                {      "name",                      port.name },
-                { "direction", direction_name(port.direction) },
-                {       "use",        port_use_name(port.use) },
-                {  "relation",   relation_name(port.relation) },
-                {     "event",                     port.event }
-            };
-            if (port.tensor) boundary["tensor"] = port.tensor->document();
-            if (port.wait)
-                boundary["wait"] = {
-                    { "resource", port.wait->resource },
-                    {    "begin",    port.wait->begin }
-                };
-            if (port.rendezvous) boundary["rendezvous"] = *port.rendezvous;
-            if (port.use == PortUse::Signal) boundary["signal"] = port.signal;
+using Json = nlohmann::json;
 
-            record["ports"].push_back(std::move(boundary));
-        }
-        result["scopes"].push_back(std::move(record));
+template<class Accesses>
+Json access_documents(const Accesses & accesses) {
+    auto records = Json::array();
+    for (const auto & access : accesses) {
+        auto value = access.value.document();
+        value["start"] = access.start;
+        value["finish"] = access.finish;
+        records.push_back(std::move(value));
     }
-    for (const auto & event : events)
-        result["events"].push_back({
-            {    "scope",    event.scope },
-            { "resource", event.resource }
-        });
-    for (const auto & piece : work) {
-        result["work"].push_back({
-            {    "scope",           piece.scope },
-            { "resource",        piece.resource },
-            {     "kind", work_name(piece.kind) },
-            {    "start",           piece.start },
-            {   "finish",          piece.finish }
-        });
+    return records;
+}
 
-        if (piece.copy) result["work"].back()["copy"] = piece.copy->document();
+Json scope_document(const GraphScope & scope) {
+    auto record = scope.info.document();
+    if (scope.communication) record["communication"] = scope.communication->document();
+    record["slot_accesses"] = access_documents(scope.slot_accesses);
+    record["kv_accesses"] = access_documents(scope.kv_accesses);
+    auto ports = Json::array();
+    for (const auto & port : scope.ports) {
+        Json boundary{
+            { "name", port.name }, { "direction", direction_name(port.direction) }, { "use", port_use_name(port.use) },
+            { "relation", relation_name(port.relation) }, { "event", port.event }
+        };
+        if (port.tensor) boundary["tensor"] = port.tensor->document();
+        if (port.wait) boundary["wait"] = {{ "resource", port.wait->resource }, { "begin", port.wait->begin }};
+        if (port.rendezvous) boundary["rendezvous"] = *port.rendezvous;
+        if (port.use == PortUse::Signal) boundary["signal"] = port.signal;
+        ports.push_back(std::move(boundary));
     }
-    for (const auto & edge : edges)
-        result["edges"].push_back({
-            { "source",              edge.source },
-            { "target",              edge.target },
-            {   "kind", relation_name(edge.kind) }
-        });
+    record["ports"] = std::move(ports);
+    return record;
+}
+
+template<class Value, class Array>
+void graph_fields(const CoarseGraph & graph, bool include_environment, const Json * evidence, Value value, Array array) {
+    // Preserve the canonical object's sorted keys in both JSON output paths.
+    array("edges", graph.edges, [](const GraphEdge & edge) -> Json {
+        return {{ "kind", relation_name(edge.kind) }, { "source", edge.source }, { "target", edge.target }};
+    });
+    if (include_environment) {
+        static const Json empty;
+        value("environment", graph.environment ? *graph.environment : empty);
+    }
+    array("events", graph.events, [](const GraphEvent & event) -> Json {
+        return {{ "resource", event.resource }, { "scope", event.scope }};
+    });
+    if (evidence) value("evidence", *evidence);
+    array("resources", graph.resources, [](const Resource & resource) { return resource.document(); });
+    array("scopes", graph.scopes, scope_document);
+    array("work", graph.work, [](const GraphWork & piece) {
+        Json row = {{ "finish", piece.finish }, { "kind", work_name(piece.kind) }, { "resource", piece.resource },
+                    { "scope", piece.scope }, { "start", piece.start }};
+        if (piece.copy) row["copy"] = piece.copy->document();
+        return row;
+    });
+}
+
+} // namespace
+
+Json CoarseGraph::document(bool include_environment) const {
+    auto result = Json::object();
+    graph_fields(*this, include_environment, nullptr, [&](std::string_view key, const Json & value) { result[key] = value; },
+                 [&](std::string_view key, const auto & rows, auto encode) {
+        Json::array_t array;
+        array.reserve(rows.size());
+        for (const auto & row : rows) array.push_back(encode(row));
+        result[key] = std::move(array);
+    });
     return result;
+}
+
+void CoarseGraph::write(std::ostream & output, const Json * evidence) const {
+    char separator = '{';
+    const auto field = [&](std::string_view key) {
+        output << std::exchange(separator, ',') << '"' << key << "\":";
+    };
+    graph_fields(*this, true, evidence, [&](std::string_view key, const Json & value) { field(key); output << value; },
+                 [&](std::string_view key, const auto & rows, auto encode) {
+        field(key);
+        output << '[';
+        for (auto row = rows.begin(); row != rows.end(); ++row) {
+            if (row != rows.begin()) output << ',';
+            output << encode(*row);
+        }
+        output << ']';
+    });
+    output << '}';
 }
 
 bool CoarseGraph::contains(std::size_t scope, std::size_t descendant) const {
@@ -320,7 +314,8 @@ const GraphPort & GraphScope::port(std::string_view name, Direction direction) c
 }
 
 void CoarseGraph::validate() const {
-    if (!environment.is_object() || scopes.empty()) throw std::invalid_argument("coarse graph requires an environment and a root scope");
+    if (!environment || !environment->is_object() || scopes.empty())
+        throw std::invalid_argument("coarse graph requires an environment and a root scope");
     validate_resources();
     validate_events();
     OrderedIntervals intervals;
@@ -364,12 +359,12 @@ void CoarseGraph::validate_ports(OrderedIntervals & ordered_intervals) const {
                 throw std::invalid_argument("row call requires its input slice, written slice and packed parent output");
             const auto & slice = packed.tensor->packing->slices.at(row->member);
             const auto length = slice.at("target")[1].get<std::int64_t>() - slice.at("target")[0].get<std::int64_t>();
-            const auto members = admitted_members(scopes[scope].info.work);
+            const auto members = admitted_members(*scopes[scope].info.work);
             const std::vector<std::int64_t> shape{ length };
             auto & writes = row_writers[{*parent, row->parent_port}];
             if (writes.members.empty()) writes.source_storage = source.tensor->storage;
             if (writes.source_storage != source.tensor->storage || packed.use != PortUse::Data || destination.use != PortUse::Data
-                || members.size() != 1 || members.front() != scopes[*parent].info.work.at("members").at(row->member)
+                || members.size() != 1 || members.front() != scopes[*parent].info.work->at("members").at(row->member)
                 || members.front().at("id") != slice.at("request") || source.tensor->shape != shape || destination.tensor->shape != shape
                 || destination.tensor->storage != packed.tensor->storage || destination.tensor->dtype != packed.tensor->dtype
                 || destination.tensor->writer != scope || !writes.members.insert(row->member).second)
@@ -461,7 +456,7 @@ void CoarseGraph::validate_state_access(OrderedIntervals & ordered_intervals) co
 
 void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) const {
     // A work interval contributes start -> finish; waiting itself contributes no additional cost.
-    std::vector<Successors::Edge> dependencies;
+    std::vector<EventAdjacency::Edge> dependencies;
     dependencies.reserve(edges.size() + work.size());
     std::vector<std::optional<std::size_t>> work_finish(events.size());
     std::set<std::size_t> collective_scopes;
@@ -494,7 +489,7 @@ void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) con
             throw std::invalid_argument("invalid coarse dependency endpoint");
         dependencies.emplace_back(edge.source, edge.target);
     }
-    const Successors successors(events.size(), std::move(dependencies));
+    const EventAdjacency successors(events.size(), std::move(dependencies));
     const auto order = dependency_order(successors);
     std::vector<std::optional<std::size_t>> frontiers(resources.size());
     std::vector<std::size_t> positions(events.size());
