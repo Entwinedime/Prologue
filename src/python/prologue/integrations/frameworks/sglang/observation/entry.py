@@ -1,6 +1,7 @@
 """Capture, export or interpret one native job from the worker CLI."""
 
 import argparse
+import gc
 from pathlib import Path
 
 from prologue.common.components import contributions
@@ -52,6 +53,8 @@ def export(args):
 def interpret(args):
     from .layout import serving_facts
 
+    # This short-lived process builds a large trace index and drops it on exit.
+    gc.disable()
     facts = serving_facts(args.input, args.rank, args.trace, evidence=args.evidence)
     write_json(args.output, facts, replace=False)
 

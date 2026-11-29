@@ -1,13 +1,18 @@
 """Run native workers and broker their core and point-to-point exchanges."""
 
 import json
+import os
+import sys
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+from importlib import import_module
 from multiprocessing import Pipe
 from multiprocessing.connection import wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import active_count
+from time import time_ns
 
 import torch
 import torch.multiprocessing as multiprocessing
@@ -163,8 +168,51 @@ class WorkerPeer:
 
 
 class NativeWorkers:
+    @staticmethod
+    def limit_threads():
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+
+    @staticmethod
+    def fork_blocker():
+        if active_count() != 1:
+            return "parent has multiple Python threads"
+        if "fork" not in multiprocessing.get_all_start_methods() or not Path("/proc/self/task").is_dir():
+            return "native thread count cannot be verified for fork"
+        if len(os.listdir("/proc/self/task")) != 1:
+            return "parent has multiple native threads"
+        if (os.environ.get("SGLANG_USE_CPU_ENGINE") != "1" or torch.cuda.is_initialized()
+                or torch.distributed.is_initialized()):
+            return "parent is not an uninitialized CPU control process"
+        return None
+
+    @classmethod
+    def preload(cls):
+        reason = cls.fork_blocker()
+        if reason is None:
+            try:
+                cls.limit_threads()
+            except RuntimeError as error:
+                reason = f"parent Torch thread limits are unavailable: {error}"
+
+        if reason is None:
+            # Resolve declarations before forking. Workers alone install hooks and initialize their worlds.
+            import_module(f"{__package__}.scheduler")
+            import_module("prologue.integrations.frameworks.sglang.shared.metadata_calls")
+        return reason
+
+    @staticmethod
+    def start_method(reason):
+        if reason is not None:
+            print(f"Prologue native workers use spawn: {reason}", file=sys.stderr, flush=True)
+            return "spawn"
+        print("Prologue native workers use fork", file=sys.stderr, flush=True)
+        return "fork"
+
     @classmethod
     def run(cls, peer: ControlPeer, kernel_python: Path) -> None:
+        # Overlap the read-only imports with the core's library preparation.
+        fork_blocker = cls.preload()
         source, configuration = peer.receive(), peer.receive()
         if source["kind"] != "source" or configuration["kind"] != "configure":
             raise ValueError("Native control requires template metadata and core configuration first")
@@ -209,11 +257,13 @@ class NativeWorkers:
                 connections.append(resources.enter_context(parent))
                 children.append(resources.enter_context(child))
 
+            method = cls.start_method(fork_blocker or cls.fork_blocker())
+            inherited = (connections, peer.writer) if method == "fork" else None
             context = multiprocessing.start_processes(
                 cls.worker,
-                args=(workers, configuration["workload"], kernel_python, children),
+                args=(workers, configuration["workload"], kernel_python, children, inherited),
                 nprocs=len(workers),
-                start_method="spawn",
+                start_method=method,
                 join=False,
             )
 
@@ -233,13 +283,20 @@ class NativeWorkers:
                         process.join()
 
     @staticmethod
-    def worker(index, workers, workload, kernel_python, connections) -> None:
+    def worker(index, workers, workload, kernel_python, connections, inherited) -> None:
         source, settings, directory, rank = workers[index]
         for position, connection in enumerate(connections):
             if position != index:
                 connection.close()
 
-        CpuDeclarations.install(kernel_python)
+        if inherited is None:
+            NativeWorkers.limit_threads()
+            CpuDeclarations.install(kernel_python)
+        else:
+            parents, protocol = inherited
+            for connection in parents:
+                connection.close()
+            protocol.close()
 
         parallel_state = resolve(symbols().parallel_state)
 
@@ -374,6 +431,7 @@ class NativeCalls:
             raise ValueError("Native startup readiness must be a notification")
         self.startup.add(channel)
         if len(self.startup) == len(self.connections):
+            print(f"Prologue native workers ready ns={time_ns()}", file=sys.stderr, flush=True)
             self.enqueue("send", {"kind": "ready"}, tuple(self.connections))
             self.startup.clear()
 

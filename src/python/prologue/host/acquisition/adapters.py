@@ -2,14 +2,10 @@
 
 from typing import Protocol
 
-from prologue.common.interfaces import Deployment
 from prologue.host.acquisition.options import DeviceSampleOptions, HostSampleOptions
 
 
 class ProductionAdapter(Protocol):
-    @staticmethod
-    def platform_runtime() -> type[Deployment]: ...
-
     @staticmethod
     def image_revision(image: dict) -> str: ...
 

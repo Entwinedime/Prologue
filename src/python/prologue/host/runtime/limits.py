@@ -3,8 +3,10 @@
 import os
 import subprocess
 import time
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from multiprocessing import get_context
+from threading import Lock
 
 
 class AllowanceExhausted(RuntimeError):
@@ -66,6 +68,7 @@ class OperationLimit:
         self.root, self.storage_bytes = root, storage_bytes
         self.published_bytes = published_bytes
         self.sampled_peak_bytes = None
+        self._peak_lock = Lock()
 
     def sample(self):
         if self.root is None:
@@ -73,7 +76,8 @@ class OperationLimit:
         size = retained_bytes(self.root)
         if self.published_bytes:
             size += self.published_bytes()
-        self.sampled_peak_bytes = max(size, self.sampled_peak_bytes or 0)
+        with self._peak_lock:
+            self.sampled_peak_bytes = max(size, self.sampled_peak_bytes or 0)
         return size
 
     def check(self):
@@ -81,23 +85,26 @@ class OperationLimit:
         if size is not None and self.storage_bytes is not None and size > self.storage_bytes:
             raise AllowanceExhausted("storage allowance exhausted")
 
-    def wait(self, process, deadline):
+    def wait(self, process, deadline, cancelled=None):
         timeout = max(0, deadline - time.monotonic())
         while True:
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(process.args, timeout)
             try:
-                return process.wait(timeout=min(1, remaining) if self.root is not None else remaining)
+                monitored = self.root is not None or cancelled is not None
+                return process.wait(timeout=min(1, remaining) if monitored else remaining)
             except subprocess.TimeoutExpired:
                 self.check()
 
-    def run(self, command, log, timeout):
+    def run(self, command, log, timeout, *, cancelled=None):
         self.check()
         deadline = time.monotonic() + timeout
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
-            return self.wait(process, deadline)
+            return self.wait(process, deadline, cancelled)
         finally:
             if process.poll() is None:
                 process.kill()

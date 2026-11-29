@@ -1,6 +1,9 @@
 """Project a closed native capture, optionally compiling representative templates."""
 
 import subprocess
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from threading import Event, Lock
+from time import monotonic_ns
 from uuid import uuid4
 
 from prologue.common.io import discard_path, read_json, write_json
@@ -28,6 +31,7 @@ class CaptureProduction:
         self.output = arguments.output.resolve()
         self.capture = recording.source
         self.binary = arguments.binary.resolve(strict=True)
+        self.lock, self.cancelled = Lock(), Event()
 
         if self.output.is_relative_to(recording.directory):
             raise ValueError("production must not write inside its immutable native task")
@@ -94,7 +98,7 @@ class CaptureProduction:
                     write_json(draft / "inputs/sampling.json", self.sampling_input)
 
                 self.state = {"inputs": self.inputs, "spent_ns": 0, "attempts": 0,
-                              "completed": [], "running": None, "error": None}
+                              "completed": [], "running": {}, "error": None}
                 write_json(draft / "production.json", self.state, indent=2)
                 return
 
@@ -103,84 +107,81 @@ class CaptureProduction:
             raise ValueError("production inputs changed; use a new output directory")
         snapshot.check(self.output / "inputs/prologue")
 
-        if running := self.state["running"]:
+        running = self.state["running"] or {}
+        if "container" in running:
+            running = {running["step"]: running}
 
-            # Only the unfinished step's container and output belong to recovery.
-            OwnedContainers([running["container"]]).close()
-            discard_path(self.output / running["output"])
-            self.state.update(running=None, error="interrupted operation charged its reserved remaining budget")
+        if running:
+            OwnedContainers(step["container"] for step in running.values()).close()
+            for step in running.values():
+                discard_path(self.output / step["output"])
+
+            self.state.update(running={}, error="interrupted production charged its reserved remaining budget")
             self.publish_state()
+        else:
+            self.state["running"] = {}
+
+    def completed(self, name):
+        with self.lock:
+            return name in self.state["completed"]
+
+    def remaining(self) -> float:
+        if self.cancelled.is_set():
+            raise CancelledError()
+
+        remaining = self.deadline - monotonic_ns()
+        if remaining <= 0:
+            raise AllowanceExhausted("cumulative postprocessing budget exhausted")
+        return remaining / 1_000_000_000
+
+    def create(self, container, image, command, log):
+        # Creation completes before the cancellable attach so cleanup can find the owned container.
+        subprocess.run([
+            "docker", "create", "--rm", "--init", "--runtime", "runc", "--network", "none",
+            "--name", container, "--entrypoint", "/usr/bin/timeout", "-e", "LD_PRELOAD=",
+            "--mount", f"type=bind,src={self.capture},dst=/source,readonly",
+            "--mount", f"type=bind,src={self.output},dst=/production",
+            self.inputs["images"][image], "--signal=KILL", f"{self.remaining()}s", *command,
+        ], stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=self.remaining())
 
     def step(self, name: str, output: str, image: str, command: list[str]) -> None:
-        if name in self.state["completed"]:
-            if not (self.output / output).exists():
-                raise FileNotFoundError(f"completed production step lost its output: {output}")
-            return
+        path = self.output / output
+        with self.lock:
+            if name in self.state["completed"]:
+                if not path.exists():
+                    raise FileNotFoundError(f"completed production step lost its output: {output}")
+                return
 
-        remaining_ns = self.limit_ns - self.state["spent_ns"]
-        if remaining_ns <= 0:
-            self.state["error"] = "cumulative postprocessing budget exhausted; completed steps remain reusable"
+            self.remaining()
+            container = f"prologue-produce-{uuid4().hex}"
+            self.state["attempts"] += 1
+            log = self.output / "logs" / f"{self.state['attempts']:03d}-{name}.log"
+            self.state["running"][name] = {"container": container, "output": output}
             self.publish_state()
-            raise AllowanceExhausted(self.state["error"])
 
-        self.operation_limit.check()
-        container = f"prologue-produce-{uuid4().hex}"
-        self.state["attempts"] += 1
-        log = self.output / "logs" / f"{self.state['attempts']:03d}-{name}.log"
+        succeeded = False
+        try:
+            self.operation_limit.check()
+            with log.open("x") as stream:
+                self.create(container, image, command, stream)
+                attach = ["docker", "start", "--attach", container]
+                code = self.operation_limit.run(attach, stream, self.remaining(), cancelled=self.cancelled)
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
 
-        # Reserve before starting: hard interruption cannot reset the cumulative allowance on resume.
-        self.state["running"] = {"container": container, "step": name, "output": output}
-        self.state["error"] = None
-        with TaskWorkspace.reserve(self.state, "spent_ns", remaining_ns, self.publish_state,
-                                   settled=lambda: self.state["running"] is None):
-            try:
-                with log.open("x") as stream:
+            if not path.exists():
+                raise FileNotFoundError(f"production command did not publish {output}")
+            succeeded = True
+        finally:
+            OwnedContainers([container]).close()
+            if not succeeded:
+                discard_path(path)
 
-                    # The cumulative reservation also bounds the container after coordinator interruption.
-                    command = [
-                        "docker",
-                        "run",
-                        "--rm",
-                        "--init",
-                        "--runtime",
-                        "runc" if image == "modeling" else self.adapter.platform_runtime().source_docker_runtime(),
-                        "--network",
-                        "none",
-                        "--name",
-                        container,
-
-                        "--entrypoint",
-                        "/usr/bin/timeout",
-                        "-e",
-                        "LD_PRELOAD=",
-
-                        "--mount",
-                        f"type=bind,src={self.capture},dst=/source,readonly",
-                        "--mount",
-                        f"type=bind,src={self.output},dst=/production",
-
-                        self.inputs["images"][image],
-                        "--signal=KILL",
-                        f"{remaining_ns / 1_000_000_000}s",
-                        *command,
-                    ]
-                    code = self.operation_limit.run(command, stream, remaining_ns / 1_000_000_000)
-
-                    if code:
-                        raise subprocess.CalledProcessError(code, command)
-
-                if not (self.output / output).exists():
-                    raise FileNotFoundError(f"production command did not publish {output}")
-                self.state["completed"].append(name)
-            except BaseException as error:
-                self.state["error"] = f"{name}: {type(error).__name__}: {error}"
-                raise
-            finally:
-                OwnedContainers([container]).close()
-                if name not in self.state["completed"]:
-                    discard_path(self.output / output)
-
-                self.state["running"] = None
+            with self.lock:
+                if succeeded:
+                    self.state["completed"].append(name)
+                del self.state["running"][name]
+                self.publish_state()
 
     def project_rank(self, rank, *, templates, evidence):
         facts, graph, template = (
@@ -191,7 +192,7 @@ class CaptureProduction:
         exported = f"work/{rank}-sdk"
         terminal = f"{rank}-templates" if templates else f"{rank}-project"
 
-        if terminal not in self.state["completed"]:
+        if not self.completed(terminal):
             self.step(
                 f"{rank}-export",
                 exported,
@@ -229,6 +230,49 @@ class CaptureProduction:
             command = self.adapter.sampling_cuts(rank, f"/production/{identities}", f"/production/{cuts}")
             self.step(f"{rank}-cuts", cuts, "source", command)
 
+    def project_ranks(self, *, templates):
+        evidence = self.arguments.keep_intermediates or self.sampling_input is not None
+        with ThreadPoolExecutor(max_workers=min(len(self.ranks), 8)) as pool:
+            futures = []
+            try:
+                for rank in self.ranks:
+                    futures.append(pool.submit(self.project_rank, rank, templates=templates, evidence=evidence))
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                self.cancelled.set()
+                for future in futures:
+                    future.cancel()
+                raise
+
+    def produce(self, templates):
+        if self.completed("link-templates"):
+            if not (self.output / "assets").is_dir():
+                raise FileNotFoundError("completed production lost its linked templates")
+            return
+
+        self.project_ranks(templates=templates)
+        if templates:
+            self.step("link-templates", "assets", "modeling", [
+                "/production/inputs/prologue", "link-templates",
+                "/production/inputs/templates.json", "/production/assets",
+            ])
+
+    def publish(self, templates):
+        if not self.arguments.keep_intermediates:
+            self.release_work(self.output, () if templates else self.ranks)
+
+        write_json(self.output / "result.json", {
+            self.arguments.product: [
+                f"assets/{rank}.json" if templates else f"work/{rank}-graph.json" for rank in self.ranks
+            ],
+            **({"sampling": {str(rank): f"sampling/{rank}.json" for rank in self.ranks}}
+               if self.sampling_input else {}),
+            "observed_roles": self.ranks,
+            "postprocessing_ns": self.state["spent_ns"],
+            "qualification": "compiled_source_templates" if templates else "observed_coarse_graphs",
+        }, indent=2)
+
     def run(self) -> None:
         with file_lock(self.output / ".lock"):
             self.prepare()
@@ -236,45 +280,20 @@ class CaptureProduction:
                 return
 
             templates = self.arguments.product == "templates"
-            evidence = self.arguments.keep_intermediates or self.sampling_input is not None
-            pending = [] if "link-templates" in self.state["completed"] else self.ranks
-            for rank in pending:
-                self.project_rank(rank, templates=templates, evidence=evidence)
+            remaining = self.limit_ns - self.state["spent_ns"]
+            self.state["error"] = None
 
-            # Observed target graphs remain valid independently of source-template selection and transformation rules.
-            if templates:
-                self.step(
-                    "link-templates",
-                    "assets",
-                    "modeling",
-                    [
-                        "/production/inputs/prologue",
-                        "link-templates",
-                        "/production/inputs/templates.json",
-                        "/production/assets",
-                    ],
-                )
+            # All workers draw on one wall-clock reservation. Recovery can reuse only sealed steps.
+            with TaskWorkspace.reserve(self.state, "spent_ns", remaining, self.publish_state,
+                                       settled=lambda: not self.state["running"]) as deadline:
+                self.deadline = deadline
+                try:
+                    self.produce(templates)
+                except BaseException as error:
+                    self.state["error"] = f"{type(error).__name__}: {error}"
+                    self.publish_state()
+                    raise
 
-            if not self.arguments.keep_intermediates:
-                self.release_work(self.output, () if templates else self.ranks)
-
-            # Publish only when every observed worker has its requested product; graphs cannot be consumed as templates.
-            write_json(
-                self.output / "result.json",
-                {
-                    self.arguments.product: [
-                        f"assets/{rank}.json" if templates else f"work/{rank}-graph.json" for rank in self.ranks
-                    ],
-                    **(
-                        {"sampling": {str(rank): f"sampling/{rank}.json" for rank in self.ranks}}
-                        if self.sampling_input
-                        else {}
-                    ),
-                    "observed_roles": self.ranks,
-                    "postprocessing_ns": self.state["spent_ns"],
-                    "qualification": "compiled_source_templates" if templates else "observed_coarse_graphs",
-                },
-                indent=2,
-            )
+            self.publish(templates)
 
         print(f"Created {self.output / 'result.json'}")

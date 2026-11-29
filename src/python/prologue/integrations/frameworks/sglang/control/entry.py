@@ -19,7 +19,8 @@ def main() -> None:
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1) as protocol:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         os.environ["SGLANG_USE_CPU_ENGINE"] = "1"
-        os.environ["OMP_NUM_THREADS"] = "1"
+        for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ[variable] = "1"
 
         from .native_declarations import CpuDeclarations
 
