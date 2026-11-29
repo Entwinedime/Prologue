@@ -3,8 +3,11 @@
 import json
 import os
 import shutil
+import sys
 from collections import defaultdict
 from pathlib import Path
+from subprocess import CalledProcessError, Popen
+from tempfile import TemporaryDirectory
 from threading import get_native_id
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
@@ -22,34 +25,89 @@ class AscendExport:
         ]
 
     @staticmethod
-    def run(source: Path, rank: int, output: Path) -> None:
-        from torch_npu.profiler import ExportType
-        from torch_npu.profiler.profiler import analyse
+    def framework_rows(profile, activities):
+        from torch_npu.profiler.analysis.prof_common_func._constant import Constant
+        from torch_npu.profiler.analysis.prof_common_func._file_tag import FileTag
+        from torch_npu.profiler.analysis.prof_common_func._trace_event_manager import TraceEventManager
+        from torch_npu.profiler.analysis.prof_parse._fwk_file_parser import FwkFileParser
 
+        if Constant.CPU_ACTIVITIES not in activities:
+            return []
+
+        # Framework operations have no CANN connection IDs. Only explicit sample cuts and queue marks are used.
+        framework = FwkFileParser(str(profile))
+        event = TraceEventManager.create_x_event
+        rows = [event(op, "cpu_op") for op in framework.get_file_data_by_tag(FileTag.TORCH_OP)
+                if op.name.startswith("prologue.sample/") or op.name in {"Notify_Record", "Notify_Wait"}]
+        enqueues, dequeues = framework.get_task_queue_data()
+        names = {mark.corr_id: mark.origin_name for mark in dequeues}
+        rows.extend(event(mark, "dequeue") for mark in dequeues)
+        for mark in enqueues:
+            row = event(mark, "enqueue")
+            if mark.corr_id in names:
+                row["name"] += f"@{names[mark.corr_id]}"
+            rows.append(row)
+        return rows
+
+    @classmethod
+    def write_trace(cls, profile, timeline, output):
+        from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
+        from torch_npu.profiler.analysis.prof_parse._cann_file_parser import CANNDataEnum, CANNFileParser
+
+        config = ProfilerConfig()
+        config.load_info(str(profile))
+        rows = cls.framework_rows(profile, config.activities)
+        if code := timeline.wait():
+            raise CalledProcessError(code, timeline.args)
+
+        # Keep the SDK arrays verbatim so readers can select evidence without a second JSON encode.
+        files = CANNFileParser(str(profile)).get_file_list_by_type(CANNDataEnum.MSPROF_TIMELINE)
+        with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(b'{"prune":')
+            stream.write(json.dumps(config.get_prune_config() or []).encode())
+            stream.write(b',"framework":')
+            stream.write(json.dumps(rows, separators=(",", ":"), allow_nan=False).encode())
+            stream.write(b',"device":[')
+            for index, path in enumerate(files):
+                if index:
+                    stream.write(b",")
+                with open(path, "rb") as source:
+                    shutil.copyfileobj(source, stream, length=8 << 20)
+            stream.write(b"]}\n")
+
+    @classmethod
+    def run(cls, source: Path, rank: int, output: Path) -> None:
         profile, = (source / "native" / f"rank-{rank}").glob("*_ascend_pt")
+        cann, = profile.glob("PROF_*")
         output.mkdir()
-        working = output / profile.name
-        working.mkdir()
 
-        try:
+        with TemporaryDirectory(dir=output) as scratch:
+            working = Path(scratch) / profile.name
+            working.mkdir()
+            collection = working / cann.name
 
             # SDK analysis writes alongside its inputs; copy raw framework/CANN records, not prior exports.
             for metadata in profile.glob("profiler_*.json"):
                 shutil.copyfile(metadata, working / metadata.name)
             shutil.copytree(profile / "FRAMEWORK", working / "FRAMEWORK")
-            cann, = profile.glob("PROF_*")
-
             for directory in (cann / "host", *cann.glob("device_*")):
-                shutil.copytree(directory, working / cann.name / directory.name)
-            analyse(str(working), max_process_number=1, export_type=[ExportType.Text, ExportType.Db])
+                shutil.copytree(directory, collection / directory.name)
 
-            # The combined SDK database preserves native TASK rows even when the intermediate database is removed.
-            exports = working / "ASCEND_PROFILER_OUTPUT"
-            database, = exports.glob("ascend_pytorch_profiler*.db")
+            # The SDK builds the integer TASK database during timeline export.
+            msprof = Path(shutil.which("msprof")).resolve()
+            sdk = msprof.parents[1] / "profiler_tool/analysis/msprof/msprof.py"
+            timeline = [sys.executable, str(sdk), "export", "timeline", "--collection-dir", str(collection)]
+            packet = working.parent / "trace.json"
+            with Popen(timeline) as trace:
+                try:
+                    cls.write_trace(working, trace, packet)
+                finally:
+                    if trace.poll() is None:
+                        trace.kill()
+
+            database, = collection.glob("msprof_*.db")
             DeviceTaskIntervals.export(database, output)
-            os.link(exports / "trace_view.json", output / "trace.json")
-        finally:
-            shutil.rmtree(working)
+            os.link(packet, output / packet.name)
 
 
 class TensorCopySamples:

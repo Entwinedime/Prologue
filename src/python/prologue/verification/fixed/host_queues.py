@@ -69,7 +69,7 @@ class HostQueueEvidence:
         return None
 
     def stamp(self, command, side):
-        return self.source.host_times[f"thread/{command.thread}", getattr(command, side)]
+        return self.source.host_time(f"thread/{command.thread}", getattr(command, side))
 
     def unowned_enqueue(self, correlation):
         command = self.source.enqueue[correlation]

@@ -99,7 +99,7 @@ class WorkEvidence(SdkRecording):
             if resource["kind"] == "thread":
                 identity = resource["identity"]
                 thread = int(identity.split("/")[1])
-                waits.append((thread, self.host_times[identity, begin], self.host_times[identity, end]))
+                waits.append((thread, self.host_time(identity, begin), self.host_time(identity, end)))
 
         # Runtime indexing uses device-visible counter coordinates. Replay compares kernel events in RAW time.
         calls = []
@@ -129,9 +129,12 @@ class WorkEvidence(SdkRecording):
                 continue
 
             key = resource["identity"], point["order"]
-            self.require(key in self.host_times, f"host boundary has no original time source: {key}")
+            try:
+                measured = self.host_time(*key)
+            except KeyError as error:
+                raise ValueError(f"host boundary has no original time source: {key}") from error
             self.require(
-                point["time_ns"] == self.host_times[key],
+                point["time_ns"] == measured,
                 f"host measurement is missing or changes its original time: {key}",
             )
             checked += 1

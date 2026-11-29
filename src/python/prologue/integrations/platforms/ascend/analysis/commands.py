@@ -413,7 +413,7 @@ class StreamCommands:
 
                 # Every retained host cut names an observed native or SDK endpoint; missing handoff is an error.
                 measured = (
-                    clocks[stream, order] if stream is not None else trace.host_times[descriptor["identity"], order]
+                    clocks[stream, order] if stream is not None else trace.host_time(descriptor["identity"], order)
                 )
 
                 if (
@@ -438,7 +438,7 @@ class StreamCommands:
         return {
             "clock": "monotonic_raw_ns",
             "window_ns": [
-                trace.host_times[f"thread/{trace.window.thread}", side]
+                trace.host_time(f"thread/{trace.window.thread}", side)
                 for side in (trace.window.begin, trace.window.end)
             ],
             "coordinates": coordinates,

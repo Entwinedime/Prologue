@@ -101,15 +101,14 @@ class AscendObservation:
         # Differences of the prefix give the occupied service at any retained cut on the same thread.
         result = []
         for (lane, thread), cuts in positions.items():
-            total = 0
             before = cuts[0][1]
+            running, excluded = service.occupied(thread, thread not in self.graph.control_threads)
+            base = running.before(before) - excluded.before(before)
             for order, timestamp in cuts:
                 if timestamp < before:
                     raise ValueError("raw host cuts reverse execution order")
-                if timestamp > before:
-                    total += service.duration(thread, before, timestamp, thread not in self.graph.control_threads)
 
-                result.append([lane, order, total])
+                result.append([lane, order, running.before(timestamp) - excluded.before(timestamp) - base])
                 before = timestamp
 
         return result
