@@ -377,9 +377,8 @@ class SourceLayout:
 
     @staticmethod
     def resource_bindings(facts):
-        environment = facts["environment"]
         resources = facts["resources"]
-        if environment["parallel"]["logical_pp"] != 1 or environment["implementation"]["disaggregation_mode"] != "null":
+        if facts["environment"]["parallel"]["logical_pp"] != 1:
             return resources
 
         # Native call markers identify the caller's stream even when collectives also use private streams.

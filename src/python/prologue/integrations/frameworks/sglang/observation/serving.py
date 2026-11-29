@@ -17,13 +17,31 @@ from prologue.integrations.runtimes.pytorch.capture import TensorUpload
 
 
 class ReceiverTableCopies(TorchFunctionMode):
-    def __init__(self, owner, batch, work):
-        self.owner = owner
+    cut = ("row_copy", "request_to_token.row_copy", "torch.Tensor.__setitem__")
+
+    def __init__(self, cuts, batch, work):
+        self.cuts = cuts
         self.table = batch.req_to_token_pool.req_to_token
         self.slots = [req.req_pool_idx for req in batch.reqs]
         self.work = work
         self.target = None
         self.writes = []
+
+    def geometry(self, target, index, source):
+        if (not isinstance(index, slice) or target.ndim != 1 or target.stride(0) != 1
+                or source.ndim != 1 or source.stride(0) != 1):
+            raise ValueError("receiver copy requires contiguous source and destination slices")
+
+        slot, begin = divmod(source.storage_offset() - self.table.storage_offset(), self.table.stride(0))
+        start, end, step = index.indices(target.numel())
+        count = source.numel()
+        if step != 1 or end - start != count or begin + count > self.table.size(1):
+            raise ValueError("receiver copy exceeds its row or destination")
+
+        position = len(self.writes)
+        if position >= len(self.slots) or self.slots[position] != slot or (position and target is not self.target):
+            raise ValueError("receiver copy does not follow the admitted rows into one destination")
+        return {"slot": slot, "source": [begin, begin + count], "target": [start, end]}, count, position
 
     def __torch_function__(self, operation, types, args=(), kwargs=None):
         keywords = {} if kwargs is None else kwargs
@@ -31,44 +49,22 @@ class ReceiverTableCopies(TorchFunctionMode):
             return operation(*args, **keywords)
 
         target, index, source = args
-        if (
-            not isinstance(source, torch.Tensor)
-            or source.untyped_storage()._cdata != self.table.untyped_storage()._cdata
-        ):
+        with self.cuts.receiver_metadata():
+            from_table = (isinstance(source, torch.Tensor)
+                          and source.untyped_storage()._cdata == self.table.untyped_storage()._cdata)
+            if from_table:
+                write, count, position = self.geometry(target, index, source)
+                work = {key: self.work[key] for key in ("phase", "rank")}
+                work["members"] = [self.work["members"][position]]
+                parameters = {"elements": count}
+
+        if not from_table:
             return operation(*args, **keywords)
 
-        with self.owner.tensors.metadata():
-            if (not isinstance(index, slice) or target.ndim != 1 or target.stride(0) != 1
-                    or source.ndim != 1 or source.stride(0) != 1):
-                raise ValueError("receiver copy requires contiguous source and destination slices")
-
-            slot, begin = divmod(source.storage_offset() - self.table.storage_offset(), self.table.stride(0))
-            start, end, step = index.indices(target.numel())
-            count = source.numel()
-            if step != 1 or end - start != count or begin + count > self.table.size(1):
-                raise ValueError("receiver copy exceeds its row or destination")
-
-            view = target[index]
-
-        position = len(self.writes)
-        if position >= len(self.slots) or self.slots[position] != slot or (position and target is not self.target):
-            raise ValueError("receiver copy does not follow the admitted rows into one destination")
-        member = self.work["members"][position]
-        work = {key: self.work[key] for key in ("phase", "rank")}
-        work["members"] = [member]
-
-        # Bracket only the native assignment. Reading the resulting KV and synchronizing it belong to qualification.
-        with self.owner.capture.call("row_copy", "request_to_token.row_copy", "torch.Tensor.__setitem__",
-                                     parameters={"elements": count}, arguments={"elements": "new_tokens"},
-                                     work=work, device=True) as call:
-            call.record["row_call"] = {"member": position, "parent_port": "cache_locations",
-                                       "source_port": "source", "destination_port": "destination"}
-            call.port("source", "input", self.owner.tensors.observe(source, ["elements"]), use="state")
-            result = operation(*args, **keywords)
-            call.port("destination", "output", self.owner.tensors.observe(view, ["elements"]), use="device")
-
-        self.target = target
-        self.writes.append({"slot": slot, "source": [begin, begin + count], "target": [start, end]})
+        result = self.cuts.receiver_row(operation, args, keywords, work, parameters, position)
+        with self.cuts.receiver_metadata():
+            self.target = target
+            self.writes.append(write)
         return result
 
     def readback(self, output):
@@ -90,6 +86,16 @@ class ServingCuts(CallSegments):
 
     def request_id(self, native_id):
         return self.aliases[native_id]
+
+    def receiver_metadata(self):
+        return self.auxiliary()
+
+    def receiver_rows(self, frame):
+        if frame.operation != "prebuilt_prepare":
+            return None
+
+        with self.receiver_metadata():
+            return ReceiverTableCopies(self, frame.inputs, frame.work)
 
     def batch_work(self, batch):
         return self.work(batch, BatchTensors.members(batch), phase=BatchTensors.phase(batch))
@@ -192,6 +198,27 @@ class FlowScopes(ServingCuts):
     def rank(self):
         return self.observation.parallel["rank"]
 
+    def receiver_metadata(self):
+        return self.observation.tensors.metadata()
+
+    def receiver_row(self, operation, args, kwargs, work, parameters, position):
+        owner = self.observation
+        target, index, source = args
+        with self.receiver_metadata():
+            view = target[index]
+
+        # The native assignment owns its slice. Pool readback and synchronization belong to qualification.
+        with owner.capture.call(
+            *ReceiverTableCopies.cut, parameters=parameters, arguments={"elements": "new_tokens"},
+            work=work, device=True,
+        ) as call:
+            call.record["row_call"] = {"member": position, "parent_port": "cache_locations",
+                                       "source_port": "source", "destination_port": "destination"}
+            call.port("source", "input", owner.tensors.observe(source, ["elements"]), use="state")
+            result = operation(*args, **kwargs)
+            call.port("destination", "output", owner.tensors.observe(view, ["elements"]), use="device")
+        return result
+
     @contextmanager
     def read_boundary(self, kind, original, work, condition):
         owner = self.observation
@@ -257,16 +284,14 @@ class FlowScopes(ServingCuts):
             "invocation", frame.original, parameters=frame.parameters, work=frame.work,
         ) as call:
             call.record["envelope"] = True
-            if frame.operation == "prebuilt_prepare":
-                table = ReceiverTableCopies(self.observation, frame.inputs, frame.work)
-                with table:
-                    yield
+            with self.receiver_rows(frame) or nullcontext() as table:
+                yield
 
+            if table is not None:
                 # The last continuation publishes the completed table; the observation spans the entire native loop.
                 terminal = self.observation.capture.scopes[frame.observations[-1]]
-                terminal["page_table"] = table.readback(frame.inputs.out_cache_loc)
-            else:
-                yield
+                with self.receiver_metadata():
+                    terminal["page_table"] = table.readback(frame.inputs.out_cache_loc)
 
             if frame.local_upload is not None:
                 call.record["parameters"][frame.local_upload] = frame.parameters[frame.local_upload]

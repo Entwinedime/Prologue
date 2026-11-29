@@ -88,11 +88,7 @@ class NativeCallObservation:
                 with self.request_state.record() as accesses:
                     yield call
 
-                for key, requests in accesses.members.items():
-                    identities = [self.aliases[request] for request in requests]
-                    if not identities:
-                        continue
-
+                for key, identities in accesses.bindings(self.aliases).items():
                     field, mode = key.split("/")
                     call.record["work"][key] = identities
                     call.record.setdefault("state_accesses", []).append({

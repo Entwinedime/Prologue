@@ -381,6 +381,10 @@ class StateRecord:
     members: dict
     values: list | None
 
+    def bindings(self, aliases):
+        return {key: [aliases[request] for request in requests]
+                for key, requests in self.members.items() if requests}
+
 
 class RequestStateCalls:
     fields = ("output_token", "metadata")

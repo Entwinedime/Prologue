@@ -21,7 +21,7 @@ from prologue.integrations.frameworks.sglang.observation.kv_scopes import Native
 from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
 from prologue.integrations.frameworks.sglang.observation.pipeline import HostPipelineScopes
 from prologue.integrations.frameworks.sglang.observation.probes.batch_timing import BatchTiming
-from prologue.integrations.frameworks.sglang.observation.serving import ServingCuts
+from prologue.integrations.frameworks.sglang.observation.serving import ReceiverTableCopies, ServingCuts
 from prologue.integrations.frameworks.sglang.observation.window import ObservationWindow
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls
 from prologue.integrations.frameworks.sglang.shared.calls import native_implementation
@@ -46,6 +46,7 @@ class NativeHostSamples(ServingCuts):
         self.host_profile = host_profile
         self.profile = None
         self.communications = DeviceCollectiveCuts(self, self.record_auxiliary)
+        self.state_transfer = NativeKvScopes(self) if self.mode != "null" else None
         self.protocol = None
         self.pipeline = None
 
@@ -164,11 +165,30 @@ class NativeHostSamples(ServingCuts):
             return self.timed_call(scope, original, **arguments)
 
     def enclosing(self, frame):
-        return self.native_call("invocation", frame.original, work=frame.work)
+        entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        call = self.native_call("invocation", frame.original, work=frame.work, parameters=dict(frame.parameters),
+                                entered=entered)
+        table = self.receiver_rows(frame)
+        return call if table is None else self.receiver_invocation(call, table, frame.inputs)
+
+    @contextmanager
+    def receiver_invocation(self, call, table, batch):
+        with call:
+            with table:
+                yield
+            with self.receiver_metadata():
+                table.readback(batch.out_cache_loc)
+
+    def receiver_row(self, operation, args, kwargs, work, parameters, _position):
+        with self.scope(*ReceiverTableCopies.cut, work=work, parameters=parameters) as scope:
+            return self.timed_call(scope, operation, *args, **kwargs)
 
     @contextmanager
     def fragment(self, frame):
-        with self.native_call("segment", frame.original) as occurrence:
+        entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        with self.native_call(
+            "segment", frame.original, parameters=dict(frame.parameters), entered=entered
+        ) as occurrence:
             yield
         occurrence["bindings"]["condition"] = frame.observed_condition
         occurrence["work"]["continuation"] = frame.continuation
@@ -176,7 +196,7 @@ class NativeHostSamples(ServingCuts):
     @contextmanager
     def boundary(self, original, boundary):
         with self.native_call(boundary.operation, original, work=boundary.work,
-                              implementation=boundary.implementation) as occurrence:
+                              condition=boundary.condition, implementation=boundary.implementation) as occurrence:
             yield
         occurrence["work"]["context"] = boundary.work["context"]
         occurrence["parameters"] = boundary.parameters
@@ -244,8 +264,18 @@ class NativeHostSamples(ServingCuts):
         work = self.batch_work(batch)
         members = work["members"]
         dimensions = BatchTensors.input_dimensions(sum(member["new_tokens"] for member in members), len(members))
-        with self.native_call("run_batch", original, work=work, dimensions=dimensions, entered=enter_ns) as scope:
-            return self.timed_call(scope, original, scheduler, batch, *args, **kwargs)
+        dimensions.update(BatchTensors.model_parameters(batch, dimensions["input_tokens"]))
+        layout = dimensions | {"page_size": batch.token_to_kv_pool_allocator.page_size}
+        dimensions.update(BatchTensors.attention_layout(scheduler.server_args.attention_backend, layout, members))
+
+        with (
+            self.request_state.members(batch),
+            self.request_state.record() as accesses,
+            self.native_call("run_batch", original, work=work, dimensions=dimensions, entered=enter_ns) as scope,
+        ):
+            result = self.timed_call(scope, original, scheduler, batch, *args, **kwargs)
+            scope["slot_operands"] = accesses.bindings(self.aliases)
+            return result
 
     def forward(self, original, runner, batch, *args, **kwargs):
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
@@ -274,9 +304,10 @@ class NativeHostSamples(ServingCuts):
             MetadataTransfers(self, self.protocol).install()
         HookTable.around(symbols().model_runner_load_model, self.load_model)
         ModelScopes.install_batch_hooks(self)
+        self.request_state.install()
         self.communications.install(self.observe_expert_exchange if self.ep_size > 1 else None)
-        if self.mode != "null":
-            NativeKvScopes(self).install()
+        if self.state_transfer is not None:
+            self.state_transfer.install()
         super().install()
         if self.pipeline is not None:
             self.pipeline.install(device_api)
@@ -288,6 +319,8 @@ class NativeHostSamples(ServingCuts):
         }
         if self.protocol is not None:
             document["protocol"] = self.protocol.document()
+        if self.state_transfer is not None and (transport := self.state_transfer.timing_document()) is not None:
+            document["state_transfer"] = transport
         return document
 
 

@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,8 +24,8 @@ class WorkerProbes:
             raise ValueError("local probes must execute native worker cuts on the same framework")
         return manifest
 
-    def pair(self, request, output):
-        modes = {"structure": "--local-worker", "timing": "--local-host"}
+    def pair(self, request, output, structure="--local-worker", timing="--local-host"):
+        modes = {"structure": structure, "timing": timing}
 
         # Separate processes keep structure instrumentation outside the CPU service measurement.
         starts = sum(self.run(request, output / name, mode)["model_runner_starts"] for name, mode in modes.items())
@@ -66,10 +67,16 @@ def host_timing(invocation):
     SchedulerRunner(invocation.job, invocation.output).run(invocation.revision, host_timing=True)
 
 
-def prebuilt(invocation):
+def prebuilt(invocation, *, host_timing=False):
     from prologue.integrations.frameworks.sglang.observation.receiver_samples import PrebuiltRunner
 
-    PrebuiltRunner(invocation.job, invocation.output).run(invocation.revision)
+    PrebuiltRunner(invocation.job, invocation.output).run(invocation.revision, host_timing=host_timing)
+
+
+def prebuilt_pair(invocation):
+    WorkerProbes(invocation.revision).pair(
+        invocation.source, invocation.output, "--local-prebuilt", "--local-prebuilt-host"
+    )
 
 
 probes = (
@@ -78,4 +85,7 @@ probes = (
         "local-host", "measure local scheduler work with the independent CPU probe", host_timing, runtime_queues=True
     ),
     CaptureProbe("local-prebuilt", "observe the receiver assembling a native PD batch", prebuilt, runtime_queues=True),
+    CaptureProbe("local-prebuilt-host", "measure CPU service of a native receiver cut",
+                 partial(prebuilt, host_timing=True), runtime_queues=True),
+    CaptureProbe("local-prebuilt-pair", "observe and independently time a native receiver cut", prebuilt_pair),
 )

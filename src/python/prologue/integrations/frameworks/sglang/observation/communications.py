@@ -66,10 +66,8 @@ class DeviceCollectiveCuts:
             bound.apply_defaults()
             arguments = bound.arguments
 
-        tensors = tensor_ports(arguments, "arguments")
-        device = platform_domain().device_type
-
-        if not any(tensor.device.type == device for _, tensor in tensors):
+        tensors = tensor_ports(arguments, "arguments", self.proxy_type)
+        if not any(tensor.device.type == self.device_type for _, tensor in tensors):
             return None
 
         root_rank = group.ranks[arguments["src"]] if original.__name__ == "broadcast" else None
@@ -95,14 +93,11 @@ class DeviceCollectiveCuts:
         exchange = self.distributed_operands(signature, original, args, kwargs)
         return self.exchange(original, exchange, enter_ns, *args, **kwargs)
 
-    @staticmethod
-    def distributed_operands(signature, original, args, kwargs):
+    def distributed_operands(self, signature, original, args, kwargs):
         arguments = signature.bind(*args, **kwargs)
         arguments.apply_defaults()
-        tensors = tensor_ports(arguments.arguments, "arguments")
-        device = platform_domain().device_type
-
-        if not any(tensor.device.type == device for _, tensor in tensors):
+        tensors = tensor_ports(arguments.arguments, "arguments", self.proxy_type)
+        if not any(tensor.device.type == self.device_type for _, tensor in tensors):
             return None
 
         if arguments.arguments["async_op"]:
@@ -144,6 +139,10 @@ class DeviceCollectiveCuts:
 
     def install(self, expert_exchange=None) -> None:
         GroupCoordinator = resolve(symbols().group_coordinator)
+
+        # All calls in this observer share one deployment and native ABI.
+        self.device_type = platform_domain().device_type
+        self.proxy_type = resolve(symbols().pp_proxy_tensors)
 
         for name in (
             "all_reduce",

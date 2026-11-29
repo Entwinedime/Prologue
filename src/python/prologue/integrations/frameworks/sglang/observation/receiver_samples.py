@@ -13,6 +13,7 @@ from prologue.integrations.frameworks.sglang.observation.call_ports import (
     LocalModel,
     NativeCallObservation,
 )
+from prologue.integrations.frameworks.sglang.observation.host_timing import NativeHostSamples
 from prologue.integrations.frameworks.sglang.observation.serving import FlowScopes
 from prologue.integrations.frameworks.sglang.observation.window import (
     LocalProbe,
@@ -117,47 +118,75 @@ class PrebuiltRunner(LocalProbe):
         super().__init__(job, output)
         self.rank = job["rank"]
 
-    def observe(self, pools):
+    @staticmethod
+    def prepare(cuts, batches):
         ScheduleBatch = resolve(symbols().schedule_batch)
+        operation = DisaggregatedCalls(cuts)
+        for _, batch, _ in batches:
+            operation.prepare(ScheduleBatch.prepare_for_prebuilt, batch)
 
-        batches = [(members, *pools.batch(members)) for members in self.job["batches"]]
-        markers = device_runtime().markers(detailed_timing=False)
-        owner = NativeCallObservation(markers, "decode")
-        owner.active = True
-        owner.parallel = {**self.job["domain"]["parallel"], "rank": self.rank}
-        owner.aliases = {m["id"]: m["id"] for members, _, _ in batches for m in members}
-        cuts = FlowScopes(owner)
-        markers.synchronize()
-
-        with device_runtime().scoped_tasks.profile(self.output, self.rank), markers.window():
-            for _, batch, _ in batches:
-                DisaggregatedCalls(cuts).prepare(ScheduleBatch.prepare_for_prebuilt, batch)
-
-        # The final fence and KV reads belong to qualification, outside the captured asynchronous calls.
+    @staticmethod
+    def finish_device():
         finished = device_runtime().api.Event()
         finished.record()
         finished.synchronize()
-        environment = {**self.job["domain"], **markers.environment(), "parallel": owner.parallel}
-        raw = owner.document(environment, cuts.queries)
 
-        # The local qualifier consumes these physical writes alongside the independent device readback.
+    def observe_structure(self, markers, batches, aliases, environment):
+        owner = NativeCallObservation(markers, "decode")
+        owner.active = True
+        owner.parallel = environment["parallel"]
+        owner.aliases = aliases
+        cuts = FlowScopes(owner)
+
+        with device_runtime().scoped_tasks.profile(self.output, self.rank), markers.window():
+            self.prepare(cuts, batches)
+
+        self.finish_device()
+        raw = owner.document(environment, cuts.queries)
         observed = [scope.pop("page_table") for scope in raw["scopes"] if "page_table" in scope]
         write_json(self.output / f"rank-{self.rank}.json", raw)
         markers.release()
-        rows = []
+        return raw, observed
 
-        for (members, batch, locations), table in zip(batches, observed, strict=True):
-            if table["slots"] != batch.req_pool_indices.tolist():
-                raise ValueError("prepared batch slots differ from the native source rows")
-            rows.append({"members": members, "request_slots": table["slots"],
+    def observe_host(self, batches, aliases, environment):
+        profile = device_runtime().host_profile
+        description = {"mode": "decode", "rank_offset": self.rank, "ep_size": 1, "pp_size": 1}
+        cuts = NativeHostSamples(aliases, description, profile)
+        cuts.rank = self.rank
+        cuts.profile = profile(self.output)
+        cuts.profile.start()
+        cuts.enabled = True
+        try:
+            self.prepare(cuts, batches)
+        finally:
+            cuts.enabled = False
+            host = cuts.document()
+
+        self.finish_device()
+        write_json(self.output / "host.json", host | {"rank": self.rank, "environment": environment})
+
+    def readback(self, pools, batches, observed):
+        rows = []
+        for members, batch, locations in batches:
+            slots = batch.req_pool_indices.tolist()
+            writes, offset = [], 0
+            for slot, locations_row in zip(slots, locations, strict=True):
+                end = offset + len(locations_row)
+                writes.append({"slot": slot, "source": [0, len(locations_row)], "target": [offset, end]})
+                offset = end
+
+            rows.append({"members": members, "request_slots": slots,
                          "parameters": BatchTensors.parameters(batch, batch.extend_num_tokens),
-                         "writes": table["writes"], "verified_kv": pools.readable(batch, locations),
+                         "writes": writes, "verified_kv": pools.readable(batch, locations),
                          "completion": "device_event_synchronized_before_consumer_read"})
 
-        write_json(self.output / "receiver.json", rows)
-        return raw
+        # The detailed row writes must match the same device readback used to qualify host timing.
+        expected = [{"slots": row["request_slots"], "writes": row["writes"]} for row in rows]
+        if observed is not None and observed != expected:
+            raise ValueError("prepared batch slots differ from the native source rows")
+        write_json(self.output / "receiver.json", {"rows": rows})
 
-    def run(self, revision):
+    def run(self, revision, *, host_timing=False):
         ScheduleBatch = resolve(symbols().schedule_batch)
 
         started = monotonic_ns()
@@ -170,14 +199,27 @@ class PrebuiltRunner(LocalProbe):
         pools.allocator.clear()
         pools.slots.clear()
         warmed = monotonic_ns()
-        raw = self.observe(pools)
+        batches = [(members, *pools.batch(members)) for members in self.job["batches"]]
+        aliases = {m["id"]: m["id"] for members, _, _ in batches for m in members}
+        markers = device_runtime().markers(detailed_timing=False)
+        parallel = {**self.job["domain"]["parallel"], "rank": self.rank}
+        environment = {**self.job["domain"], **markers.environment(), "parallel": parallel}
+        markers.synchronize()
+
+        if host_timing:
+            self.observe_host(batches, aliases, environment)
+            observed, raw = None, None
+        else:
+            raw, observed = self.observe_structure(markers, batches, aliases, environment)
+        self.readback(pools, batches, observed)
 
         exporting = monotonic_ns()
-        publish_facts(self.output, self.rank, raw, self.output / "sdk", "facts.json")
+        if raw is not None:
+            publish_facts(self.output, self.rank, raw, self.output / "sdk", "facts.json")
+
         self.publish(
-            revision, 0,
-            measurements='receiver.json',
-            facts='facts.json',
+            revision, 0, rank=self.rank, boundary="receiver.json",
+            **({"facts": "facts.json"} if raw is not None else {"host": "host.json"}),
             initialization_ns=initialized - started,
             warmup_ns=warmed - initialized,
             capture_ns=exporting - warmed,

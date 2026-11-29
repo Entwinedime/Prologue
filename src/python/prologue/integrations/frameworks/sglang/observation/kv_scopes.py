@@ -39,6 +39,7 @@ class NativeKvScopes:
         self.reservations = {}
         self.receipts = []
         self.states = []
+        self.transfer_timings = []
 
     def update_status(self, original, manager, bootstrap_room, status):
         owner = self.observation
@@ -172,6 +173,9 @@ class NativeKvScopes:
 
         # FastQueue uses a reentrant condition: publish the completed marker before a consumer can take the task.
         with queue._cond:
+            with self.calls.auxiliary():
+                item._prologue_transfer_key = [self.calls.request_id(request.rid), begin, end, bool(item.is_last_chunk)]
+
             with self.calls.call(
                 "kv_enqueue", original, parameters=parameters, work=work,
                 guards=(
@@ -192,19 +196,46 @@ class NativeKvScopes:
     def dequeue(self, original, queue):
         self.chunk.set(None)
         item = original(queue)
-        if hasattr(item, "_prologue_submission"):
+        if hasattr(item, "_prologue_transfer_key"):
             self.chunk.set(item)
         return item
+
+    @staticmethod
+    def transfer_operand(original, values, chunk):
+        if original.__name__ == "send_aux":
+            peer = values["req"].mooncake_session_id
+            geometry = [len(values["dst_aux_ptrs"])]
+        else:
+            peer = values["mooncake_session_id"]
+            pages = (values["prefill_kv_indices"], values["dst_kv_indices"])
+
+            # Absolute pool positions can differ. Preserve the shape that controls page coalescing.
+            geometry = [(indices - indices[0]).tolist() if len(indices) else [] for indices in pages]
+            geometry.append(len(values["dst_kv_ptrs"]))
+            peer_fields = ("dst_tp_rank", "dst_attn_tp_size", "dst_kv_item_len")
+            geometry.extend(values[name] for name in peer_fields if name in values)
+
+        return peer, [*chunk._prologue_transfer_key, original.__qualname__, geometry]
 
     def transfer(self, signature, original, manager, *args, **kwargs):
         owner = self.observation
         chunk = self.chunk.get()
-        if not owner.active or not owner.selected or chunk is None:
+        active = self.calls.enabled if owner is None else owner.active and owner.selected
+        if not active or chunk is None:
             return original(manager, *args, **kwargs)
 
         arguments = signature.bind(manager, *args, **kwargs)
         arguments.apply_defaults()
         values = arguments.arguments
+        peer, key = self.transfer_operand(original, values, chunk)
+        if owner is None:
+            begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+            result = original(manager, *args, **kwargs)
+            end = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+            if result == 0:
+                self.transfer_timings.append({"session": peer, "key": key, "interval_ns": [begin, end]})
+            return result
+
         if "executor" in values:
             values["executor"] = ObservedExecutor(values["executor"])
 
@@ -215,8 +246,7 @@ class NativeKvScopes:
             call.record["submitted_by"] = chunk._prologue_submission
             call.record["native_transfer"] = {
                 "kind": "metadata" if original.__name__ == "send_aux" else "kv", "blocks": [],
-                "session": values["req"].mooncake_session_id
-                    if original.__name__ == "send_aux" else values["mooncake_session_id"],
+                "session": peer, "timing_key": key,
             }
 
             if original.__name__ != "send_aux":
@@ -299,6 +329,11 @@ class NativeKvScopes:
             },
         }
 
+    def timing_document(self):
+        if self.manager is not None:
+            return {"session": self.manager.engine.session_id, "calls": self.transfer_timings}
+        return None
+
     def install(self):
         HookTable.group({
             symbols().req_to_metadata_idx_allocator_init: self.metadata_allocator,
@@ -308,29 +343,26 @@ class NativeKvScopes:
             symbols().scheduler_send_kv_chunk: self.send_chunk,
             symbols().mooncake_kv_receiver_send_metadata: self.reserve,
             symbols().fast_queue_put: self.enqueue,
-        }).install()
-
-        if self.observation is None:
-            return
-
-        DeviceKVManager = resolve(symbols().device_kv_manager)
-        MooncakeKVManager = resolve(symbols().mooncake_kv_manager)
-
-        HookTable.group({
-            symbols().common_kv_manager_update_status: self.update_status,
-            symbols().mooncake_kv_manager_init: self.manager_init,
-            symbols().transfer_info_from_zmq: self.receive_reservation,
-            symbols().metadata_buffers_set_buf: self.metadata,
             symbols().fast_queue_get: self.dequeue,
-            symbols().mooncake_transfer_engine_batch_transfer_sync: self.transfer_data,
+            symbols().mooncake_kv_manager_init: self.manager_init,
         }).install()
 
+        manager = resolve(symbols().device_kv_manager)
+        mooncake = resolve(symbols().mooncake_kv_manager)
         for cls, method in (
-            (DeviceKVManager, "send_kvcache"),
-            (MooncakeKVManager, "send_kvcache_slice"),
-            (MooncakeKVManager, "send_aux"),
+            (manager, "send_kvcache"),
+            (mooncake, "send_kvcache_slice"),
+            (mooncake, "send_aux"),
         ):
             HookTable.around(
                 f"{cls.__module__}.{cls.__qualname__}.{method}",
                 partial(self.transfer, inspect.signature(getattr(cls, method))),
             )
+
+        if self.observation is not None:
+            HookTable.group({
+                symbols().common_kv_manager_update_status: self.update_status,
+                symbols().transfer_info_from_zmq: self.receive_reservation,
+                symbols().metadata_buffers_set_buf: self.metadata,
+                symbols().mooncake_transfer_engine_batch_transfer_sync: self.transfer_data,
+            }).install()
