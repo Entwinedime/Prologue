@@ -42,7 +42,10 @@ def write_json(path: Path, value: Any, *, indent: int | None = None, replace: bo
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream, indent=indent, separators=(",", ":") if indent is None else None, allow_nan=False)
+            if indent is None:
+                stream.write(json.dumps(value, separators=(",", ":"), allow_nan=False))
+            else:
+                json.dump(value, stream, indent=indent, allow_nan=False)
             stream.write("\n")
 
         # Immutable artifacts use an atomic link; an existing file or symlink must remain untouched.

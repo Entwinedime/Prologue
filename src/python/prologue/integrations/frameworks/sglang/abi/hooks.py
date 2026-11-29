@@ -1,9 +1,12 @@
 """Install process-wide native hooks at plugin load, or scope a replacement to one call."""
 
+import sys
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
+from inspect import getattr_static
+from types import ModuleType
 
 from prologue.integrations.frameworks.sglang.abi.registry import abi, resolve
 
@@ -54,8 +57,21 @@ class HookTable:
         cls(HookSpec(target, callback, "replace")).install()
 
     @staticmethod
-    def apply():
-        resolve(abi().symbols.hook_registry).apply_hooks()
+    def apply(*, indexed=False):
+        symbols = abi().symbols
+        registry = resolve(symbols.hook_registry)
+        if not indexed:
+            registry.apply_hooks()
+            return
+
+        module, name = symbols.hook_propagation.rsplit(".", 1)
+        owner = resolve(module)
+        propagate = getattr(owner, name)
+        setattr(owner, name, ModuleAliases(propagate, registry._hooks))
+        try:
+            registry.apply_hooks()
+        finally:
+            setattr(owner, name, propagate)
 
     @staticmethod
     @contextmanager
@@ -77,3 +93,72 @@ class HookTable:
                     restore.callback(setattr, instance, name, local)
 
             yield
+
+
+class ModuleAliases:
+    """Index the native registry's identity-based propagation for one child startup."""
+
+    def __init__(self, original_lookup, targets):
+        self.original_lookup = original_lookup
+        self.targets = tuple(target.split(".") for target in targets)
+        self.modules = ()
+        self.bindings = {}
+
+    def loaded_targets(self):
+        for parts in self.targets:
+            for end in range(len(parts) - 1, 0, -1):
+                owner = sys.modules.get(".".join(parts[:end]))
+                if owner is None:
+                    continue
+
+                # Resolve an already loaded target without importing or invoking any descriptor.
+                for name in parts[end:]:
+                    owner = getattr_static(owner, name, None)
+                if isinstance(owner, (staticmethod, classmethod)):
+                    owner = owner.__func__
+                if callable(owner):
+                    yield owner
+                break
+
+    def refresh(self, original):
+        modules = tuple(sys.modules.values())
+        if modules == self.modules:
+            return
+
+        # Imports can add aliases to existing modules. Reindex the active objects when the module set changes.
+        self.modules = modules
+        self.bindings = {id(value): (value, []) for value in (*self.loaded_targets(), original)}
+        for module in modules:
+            if isinstance(module, ModuleType):
+                for name, value in vars(module).copy().items():
+                    if (binding := self.bindings.get(id(value))) is not None:
+                        binding[1].append((module, name))
+
+    def __call__(self, original, wrapper, source):
+        if not callable(original):
+            self.modules = ()
+            return self.original_lookup(original, wrapper, source)
+
+        self.refresh(original)
+        binding = self.bindings.get(id(original))
+        if binding is None:
+
+            # Native resolution may produce a target that static lookup cannot see.
+            self.modules = ()
+            return self.original_lookup(original, wrapper, source)
+
+        replaced = 0
+        _, updated = self.bindings.setdefault(id(wrapper), (wrapper, []))
+        for module, name in binding[1]:
+            if module is source or vars(module).get(name) is not original:
+                continue
+            try:
+                setattr(module, name, wrapper)
+            except (AttributeError, TypeError):
+                continue
+            updated.append((module, name))
+            replaced += 1
+
+        if isinstance(source, ModuleType):
+            updated.extend((source, name) for name, value in vars(source).items() if value is wrapper)
+        return replaced

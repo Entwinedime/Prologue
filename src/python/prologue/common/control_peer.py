@@ -2,11 +2,19 @@
 
 import json
 import os
-from typing import TextIO
+from typing import BinaryIO
+
+try:
+    from orjson import dumps, loads
+except ImportError:
+    loads = json.loads
+
+    def dumps(value):
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
 class ControlPeer:
-    def __init__(self, reader: TextIO, writer: TextIO) -> None:
+    def __init__(self, reader: BinaryIO, writer: BinaryIO) -> None:
         self.reader = reader
         self.writer = writer
         self.buffer = b""
@@ -21,10 +29,10 @@ class ControlPeer:
                 raise EOFError("Core execution disconnected")
             self.buffer += data
         line, self.buffer = self.buffer.split(b"\n", 1)
-        return json.loads(line)
+        return loads(line)
 
     def send(self, message) -> None:
-        self.writer.write(json.dumps(message, separators=(",", ":")) + "\n")
+        self.writer.write(dumps(message) + b"\n")
         self.writer.flush()
 
     def call(self, kind: str, **parameters):

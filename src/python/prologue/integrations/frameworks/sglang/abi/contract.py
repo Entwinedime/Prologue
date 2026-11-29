@@ -28,6 +28,7 @@ class NativeSymbols:
     compute_parallelism_ranks: str
     conn: str
     connect_to_bootstrap_server: str
+    cpu_topology: str
     create_receiver_and_enqueue: str
     dec_lock_ref_result: str
     decode: str
@@ -63,6 +64,7 @@ class NativeSymbols:
     get_world_group: str
     group_coordinator: str
     group_coordinator_all_gather: str
+    hook_propagation: str
     hook_registry: str
     hook_type: str
     inc_lock_ref_result: str
@@ -85,6 +87,7 @@ class NativeSymbols:
     metadata_buffers_set_buf: str
     mlp_sync_batch_info_all_gather: str
     model_config: str
+    model_registry: str
     model_runner_module: str
     model_runner_forward: str
     model_runner_init_torch_distributed: str

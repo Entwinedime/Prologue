@@ -314,12 +314,28 @@ def merged(ranges):
     return result
 
 
+class OccupiedIntervals:
+    def __init__(self, intervals):
+        self.starts, self.ends, self.elapsed = [], [], [0]
+        for begin, end in intervals:
+            self.starts.append(begin)
+            self.ends.append(end)
+            self.elapsed.append(self.elapsed[-1] + end - begin)
+
+    def before(self, timestamp):
+        index = bisect_right(self.starts, timestamp) - 1
+        if index < 0:
+            return 0
+        return self.elapsed[index] + min(timestamp, self.ends[index]) - self.starts[index]
+
+
 class ThreadService:
     def __init__(self, rows, dequeues, excluded, unavailable=()):
         self.activity = {}
         self.excluded = self.by_thread(excluded)
         self.unavailable = self.by_thread(unavailable)
         self.dequeues = self.by_thread(dequeues)
+        self.occupancy = {}
         self.loss = []
 
         for row in rows:
@@ -385,24 +401,28 @@ class ThreadService:
         return self.intersect(self.within(active, begin, end), [(begin, end)])
 
     def duration(self, thread, begin, end, submission):
-        if self.within(self.unavailable.get(thread, ()), begin, end):
+        observation = self.activity.get(thread)
+        if observation is None or not observation[0] <= begin < end <= observation[1]:
             return None
-        covered = self.running_intervals(thread, begin, end)
-
-        if covered is None:
+        if (unavailable := self.unavailable.get(thread)) and self.within(unavailable, begin, end):
             return None
-        if submission:
 
-            # An idle or spinning submission thread between two queue commands performs no modeled work.
-            covered = self.intersect(covered, self.within(self.dequeues.get(thread, ()), begin, end))
+        running, excluded = self.occupied(thread, submission)
+        return running.before(end) - running.before(begin) - (excluded.before(end) - excluded.before(begin))
 
-        covered = list(covered)
-        occupied = sum(y - x for x, y in covered)
-        excluded = sum(
-            y - x for x, y in self.intersect(covered, self.within(self.excluded.get(thread, ()), begin, end))
-        )
+    def occupied(self, thread, submission):
+        key = thread, submission
+        if (intervals := self.occupancy.get(key)) is None:
+            running = self.activity[thread][2]
+            if submission:
+                running = list(self.intersect(running, self.dequeues.get(thread, ())))
 
-        return occupied - excluded
+            # Clip occupancy once per lane. Every measured interval is a difference of two prefixes.
+            excluded = self.intersect(running, self.excluded.get(thread, ()))
+            intervals = OccupiedIntervals(running), OccupiedIntervals(excluded)
+            self.occupancy[key] = intervals
+
+        return intervals
 
 
 @dataclass(frozen=True, slots=True)
