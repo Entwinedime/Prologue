@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/serving/controller/cpu_messages.hpp"
 
 #include <algorithm>
@@ -71,10 +73,10 @@ ServiceDuration CpuMessages::estimate(const Endpoint & owner, const nlohmann::js
 CpuMessages::Service CpuMessages::service(const nlohmann::json & key, const Endpoint & endpoint,
                                          const nlohmann::json & execution, bool posting, std::optional<std::size_t> prerequisite) {
     const auto & resource = actors_.at(endpoint.group).control;
-    ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, std::make_shared<const nlohmann::json>(execution.at("work")),
+    ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, std::make_shared<const StructuredValue>(structured_json(execution.at("work"))),
                     {{ "cpu_protocol", {{ "key", key }, { "descriptor", endpoint.descriptor }, { "execution", execution }} }}, {} };
     CoarseGraph graph;
-    static const auto environment = std::make_shared<const nlohmann::json>(nlohmann::json::object());
+    static const auto environment = std::make_shared<const StructuredValue>(StructuredValue::object());
     graph.environment = environment;
     graph.resources.push_back(resource);
     const auto finish = posting ? 2U : 1U;

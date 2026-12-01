@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "adapters/sglang/workers.hpp"
 
 #include <algorithm>

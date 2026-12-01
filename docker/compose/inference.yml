@@ -58,6 +58,7 @@ services:
     command: bash
 
   modeling:
+    profiles: [build]
     working_dir: /workspace/prologue
     network_mode: none
     build:

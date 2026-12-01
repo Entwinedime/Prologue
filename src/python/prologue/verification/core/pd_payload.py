@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 
 from prologue.verification.core.adapters import kv_buffers
+from prologue.verification.core.graph_ids import by_id
 from prologue.verification.engine import FindingLedger
 
 
@@ -18,9 +19,9 @@ class PdPayloadEvidence:
 
     def ownership(self, contents, parent, call, source, target):
         graph = contents.graph
-        scope = graph["scopes"][contents.source_ids[parent["id"]]]
+        scope = by_id(graph["scopes"], contents.source_ids[parent["id"]])
         entered, = [port["event"] for port in scope["ports"] if port["name"] == "call.enter"]
-        begin = graph["evidence"]["events"][entered]["time_ns"]
+        begin = by_id(graph["evidence"]["events"], entered, "event_id")["time_ns"]
         end = call["host_interval"]["end_raw_ns"]
 
         if graph["evidence"]["clock"] != "monotonic_raw_ns" or begin is None or end < begin:
@@ -229,11 +230,11 @@ class PdPayloadEvidence:
                     for request in access["requests"]:
                         writers[request].append(original["id"])
 
-        for index, scope in enumerate(contents.graph["scopes"]):
+        for index, scope in contents.scope_by_id.items():
             calls = [
-                raw["scopes"][origin]
+                by_id(raw["scopes"], origin)
                 for origin in scope["bindings"]["source_scopes"]
-                if "native_transfer" in raw["scopes"][origin]
+                if "native_transfer" in by_id(raw["scopes"], origin)
             ]
 
             if not calls:
@@ -243,7 +244,7 @@ class PdPayloadEvidence:
 
             for call in calls:
                 transfer = call["native_transfer"]
-                parent = raw["scopes"][call["submitted_by"]]
+                parent = by_id(raw["scopes"], call["submitted_by"])
                 member, = parent["work"]["members"]
                 source, target = raw["kv_session"], transfer["session"]
                 self.ownership(contents, parent, call, source, target)
@@ -251,7 +252,7 @@ class PdPayloadEvidence:
                 if transfer["kind"] == "metadata":
                     slots.update(self.metadata(transfer, parent, source, target))
                     origin, = writers[member["id"]]
-                    producer = contents.graph["scopes"][contents.source_ids[origin]]
+                    producer = contents.scope_by_id[contents.source_ids[origin]]
                     written, = [access["finish"] for access in producer["slot_accesses"]
                                 if (access["pool"], access["field"], access["access"]) == ("local", "metadata", "write")
                                 and member["id"] in access["requests"]]

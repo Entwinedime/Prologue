@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/selection.hpp"
 
 #include <algorithm>
@@ -45,13 +47,13 @@ private:
         local["interface"] = library_.call_interface(frame).document();
         std::set<nlohmann::json> shared;
         std::map<std::string, Expression> arguments;
-        for (const auto & parameter : library_.definitions[frame.definition]->parameters) arguments.emplace(parameter, Expression::read(parameter));
-        for (const auto & [name, value] : frame.constants) arguments.insert_or_assign(name, Expression::read(value));
+        for (const auto & parameter : library_.definitions[frame.definition]->parameters) arguments.emplace(parameter, read_expression(parameter));
+        for (const auto & [name, value] : frame.constants) arguments.insert_or_assign(name, read_expression(value));
         foreign_bindings(frame, space, space, arguments, {}, shared);
         local["shared_bindings"] = std::move(shared);
         if (caller) {
             const auto & call = library_.definitions[*caller]->children[position.back()];
-            for (const auto & [name, expression] : call.arguments) local["arguments"][name] = expression.document();
+            for (const auto & [name, expression] : call.arguments) local["arguments"][name] = legacy_json(expression.document());
             if (call.row) local["row_call"] = call.row->document();
         }
 
@@ -155,7 +157,7 @@ private:
         }
         for (std::size_t child = 0; child < frame.children.size(); ++child) {
             std::map<std::string, Expression> parameters;
-            for (const auto & [name, value] : frame.children[child].constants) parameters.emplace(name, Expression::read(value));
+            for (const auto & [name, value] : frame.children[child].constants) parameters.emplace(name, read_expression(value));
             const auto & call = definition.children[child];
             for (const auto & [name, expression] : call.arguments)
                 parameters.emplace(name, call.row ? expression : expression.substitute(arguments));

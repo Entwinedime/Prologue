@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/entries.hpp"
 
 #include <algorithm>
@@ -16,14 +18,17 @@ namespace prologue {
 
 class EntryExtraction::Cut {
 public:
-    Cut(const EntryExtraction & extraction, std::size_t root) : extraction_(extraction), source_(extraction.source_) {
+    Cut(const EntryExtraction & extraction, std::size_t root, std::vector<std::size_t> * nested_actions)
+        : extraction_(extraction), source_(extraction.source_), combined_(nested_actions != nullptr) {
         const auto & source = source_;
         graph_.environment = source.environment;
         graph_.resources = source.resources;
         std::vector<std::size_t> subtree{ root };
         for (std::size_t position = 0; position < subtree.size(); ++position) {
             const auto & children = extraction.scopes_.at(subtree[position]).children;
-            subtree.insert(subtree.end(), children.begin(), children.end());
+            for (const auto child : children) {
+                if (combined_ || !extraction.action_roots_.contains(child)) subtree.push_back(child);
+            }
         }
 
         // Preserve source binding order, visiting only this call's descendants.
@@ -35,6 +40,9 @@ public:
                 copy.info.arguments.clear();
                 copy.info.row_call.reset();
             }
+            for (auto & slot : copy.info.state_slots) slot.owner_scope = graph_.scopes.size();
+            if (nested_actions && extraction.action_roots_.contains(scope))
+                nested_actions->push_back(graph_.scopes.size());
             scope_ids_.emplace(scope, graph_.scopes.size());
             graph_.scopes.push_back(std::move(copy));
         }
@@ -126,7 +134,7 @@ public:
         }
         for (const auto identity : work_ids_) {
             const auto & piece = source_.work[identity];
-            graph_.work.push_back({ scope_ids_.at(piece.scope), piece.resource, piece.kind, event_ids_.at(piece.start), event_ids_.at(piece.finish), piece.copy });
+            graph_.work.push_back({ scope_ids_.at(piece.scope), piece.resource, piece.kind, event_ids_.at(piece.start), event_ids_.at(piece.finish), piece.copy, piece.repeat_count });
         }
         for (const auto & [target, _] : event_ids_) {
             for (const auto identity : extraction_.incoming_[target]) connect(source_.edges[identity]);
@@ -165,7 +173,7 @@ private:
         if (edge.kind == Relation::Order && source_.events[edge.source].resource == resource && source_.resources[resource].serial) return;
 
         // A wait resolves the target's submitted stream frontier, never the source run's last task.
-        if (edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events[edge.source].resource })) return;
+        if (!combined_ && edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events[edge.source].resource })) return;
         if (event_ids_.contains(edge.source)) {
             graph_.edges.push_back({ event_ids_.at(edge.source), event_ids_.at(edge.target), edge.kind });
             return;
@@ -205,6 +213,7 @@ private:
 
     const EntryExtraction & extraction_;
     const CoarseGraph & source_;
+    bool combined_;
     CoarseGraph graph_;
     std::vector<std::size_t> work_ids_;
     std::map<std::size_t, std::size_t> scope_ids_;
@@ -215,12 +224,23 @@ private:
     std::map<std::size_t, std::set<SlotContent>> slot_inputs_;
 };
 
-EntryExtraction::EntryExtraction(const CoarseGraph & source)
+EntryExtraction::EntryExtraction(const CoarseGraph & source, std::span<const std::size_t> action_roots)
     : source_(source),
+      action_roots_(action_roots.begin(), action_roots.end()),
       scopes_(source.scopes.size()),
       retained_(source.events.size()),
       incoming_(source.events.size()),
       event_order_(source.events.size()) {
+    std::vector<std::optional<std::size_t>> enclosing(source.scopes.size());
+    for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
+        if (const auto parent = source.scopes[scope].info.parent) enclosing[scope] = enclosing[*parent];
+        if (!action_roots_.contains(scope)) continue;
+        if (const auto parent = enclosing[scope]) {
+            nested_parents_.insert(*parent);
+            nested_children_.insert(scope);
+        }
+        enclosing[scope] = scope;
+    }
 
     // Every cut shares one immutable source order and boundary index; only local bindings are rebuilt.
     for (const auto & scope : source.scopes) {
@@ -282,8 +302,15 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source)
     }
 }
 
-CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins) const {
-    return Cut(*this, scope).extract(origins);
+CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins,
+                                     std::vector<std::size_t> * nested_actions) const {
+    try {
+        return Cut(*this, scope, nested_actions).extract(origins);
+    } catch (const std::logic_error & error) {
+        if (!has_nested_actions(scope) && !nested_children_.contains(scope)) throw;
+        throw DiagnosticError({ErrorCode::invalid_reference, "/actions",
+                               std::string("nested action cut cannot preserve its dependencies: ") + error.what()});
+    }
 }
 
 } // namespace prologue

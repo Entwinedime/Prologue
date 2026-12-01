@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from itertools import pairwise
 from pathlib import Path
 
+from prologue.common.io import read_json
 from prologue.integrations.frameworks.sglang.shared.kv_layout import KvBufferAddresses, MhaKvLayout
 
 
 class NativeKvFacts:
     def __init__(self, directory: Path, rank: int) -> None:
         self.directory = directory
-        self.recording = json.loads((directory / f"rank-{rank}.json").read_text())
+        self.recording = read_json(directory / f"rank-{rank}.json")
         self.registrations = {}
 
     def registration(self, recording):
@@ -194,7 +194,7 @@ class NativeKvFacts:
         # The target registration is independent native evidence; source pointer arithmetic cannot invent its layout.
         pools = self.directory / self.recording.get("kv_pool_directory", "kv-pools")
         for path in sorted(pools.glob("*.json")):
-            recording = json.loads(path.read_text())
+            recording = read_json(path)
             session = recording["registration"]["session"]
             if session in self.registrations:
                 raise ValueError("native KV session identifies more than one pool")
@@ -219,6 +219,18 @@ class NativeKvFacts:
 
             if expected != self.recording["environment"]["kv_peers"][binding]:
                 raise ValueError("native transfer registration differs from the planned peer interface")
+            if transfer["kind"] == "metadata":
+                slots = [("local", "slot:metadata", "read"), (binding, "slot:metadata", "write")]
+            else:
+                local = self.registrations[self.recording["kv_session"]][1].layout
+                remote = buffers.layout
+                slots = [(pool, f"kv:{layer}", permission)
+                         for pool, layout, permission in (("local", local, "read"), (binding, remote, "write"))
+                         for layer in range(layout.start_layer, layout.end_layer)]
+            scope["state_slots"] = [
+                {"owner_scope": scope["id"], "state_domain": pool, "slot_name": name, "permissions": [permission]}
+                for pool, name, permission in slots
+            ]
             scope["state_accesses"] = self.accesses(scope)
 
         # KV and metadata have different inputs; retain each service and expose only the chunk's final completion.

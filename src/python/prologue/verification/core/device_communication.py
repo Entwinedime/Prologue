@@ -5,6 +5,7 @@ from itertools import pairwise
 
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.batch_sync import BatchSynchronization
+from prologue.verification.core.graph_ids import by_id, root_scope
 from prologue.verification.core.metadata import compare_metadata
 
 
@@ -28,7 +29,7 @@ class CommunicationEvidence:
         for piece in contents.work[index]:
             if piece["kind"] == "collective":
                 return piece["start"], piece["finish"]
-        port = next(port for port in contents.graph["scopes"][index]["ports"] if "rendezvous" in port)
+        port = next(port for port in contents.scope_by_id[index]["ports"] if "rendezvous" in port)
         return port["rendezvous"], port["event"]
 
     @staticmethod
@@ -40,7 +41,7 @@ class CommunicationEvidence:
         return port["direction"], tensor["dtype"], tensor["shape"]
 
     def endpoint(self, contents, index, label, identity, event_ids, values):
-        scope = contents.graph["scopes"][index]
+        scope = contents.scope_by_id[index]
         entered = next(port["event"] for port in scope["ports"] if port["name"] == "call.enter")
         ready, complete = self.communication_bounds(contents, index)
         return {
@@ -73,9 +74,9 @@ class CommunicationEvidence:
             ):
                 raise ValueError("batch synchronization requires its actual ordered segment span")
 
-            parent = raw["scopes"][parts[0]]["parent"]
+            parent = by_id(raw["scopes"], parts[0])["parent"]
             if parts != [
-                i for i, scope in enumerate(raw["scopes"]) if scope["parent"] == parent and scope["role"] == "segment"
+                scope["id"] for scope in raw["scopes"] if scope["parent"] == parent and scope["role"] == "segment"
             ]:
                 raise ValueError("batch synchronization observation omits or borrows an invocation segment")
 
@@ -95,15 +96,15 @@ class CommunicationEvidence:
         continuation = identity.get("work", {}).get("continuation") or {}
 
         if continuation.get("owner") == "batch_sync_exchange":
-            returned = next(port["event"] for port in graph["scopes"][0]["ports"] if port["name"] == "call.return")
+            returned = next(port["event"] for port in root_scope(graph)["ports"] if port["name"] == "call.return")
             self.action_returns[events[returned]] = {"key": key, "work": identity, "completed_ns": None}
 
     def add_predicted(self, contents, index, key, path, identity, events):
         graph = contents.graph
-        scope = graph["scopes"][index]
+        scope = by_id(graph["scopes"], index)
         communication = scope["communication"]
         entered = next(port["event"] for port in scope["ports"] if port["name"] == "call.enter")
-        rank = graph["resources"][graph["events"][entered]["resource"]]["rank"]
+        rank = by_id(graph["resources"], by_id(graph["events"], entered)["resource"])["rank"]
         if communication["rank"] != rank:
             raise ValueError("communication endpoint belongs to another worker")
 

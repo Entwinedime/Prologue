@@ -9,7 +9,7 @@ class PredictionOptions:
     output: Path
     binary: Path
     control_image: str
-    modeling_image: str
+
     timeout: float
     execution_trace: bool = False
     execution_inputs: Path | None = None
@@ -22,7 +22,7 @@ class ExplorationOptions:
     libraries: Path
     binary: Path
     control_image: str
-    modeling_image: str
+
     timeout: float
     details: bool
     prediction_workers: int

@@ -5,6 +5,7 @@ from dataclasses import replace
 from itertools import chain
 
 from prologue.verification.core import FixedPublications
+from prologue.verification.core.graph_ids import by_id
 from prologue.verification.core.ingress import IngressEvidence
 from prologue.verification.core.source_clock import ClockRealization, CounterPoint
 from prologue.verification.fixed.fixed_timeline import (
@@ -181,7 +182,7 @@ class FixedReference:
         begin, end = call.begin, call.end
         graph = self.case.sources[rank][0].graph
 
-        if graph["resources"][piece["resource"]]["kind"] == "thread":
+        if by_id(graph["resources"], piece["resource"])["kind"] == "thread":
             window = self.collective_window(rank, graph, piece, ())
             if window is None:
                 return None
@@ -564,7 +565,7 @@ class FixedReference:
                 continue
 
             graph = self.case.sources[rank][0].graph
-            resource = graph["resources"][graph["events"][event]["resource"]]
+            resource = by_id(graph["resources"], by_id(graph["events"], event)["resource"])
             seen = self.case.clocks[rank].window(event)
             if resource["kind"] != "thread" or seen is None or seen[0] != seen[1] or seen[0] < self.origin_ns:
                 self.gaps.setdefault("unqualified_entry_boundaries", []).append({"rank": rank, "event": event})

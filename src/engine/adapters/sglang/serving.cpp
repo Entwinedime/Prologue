@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "adapters/sglang/serving.hpp"
 
 #include <algorithm>
@@ -49,7 +51,7 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
                      const nlohmann::json & timing, ServiceCosts & costs, ControlPeer & peer, ExecutionObserver * execution_observer,
                      ResourceObserver * resource_observer, ControlObserver * control_observer) {
     const auto & workload = task.at("workload");
-    auto requests = Request::read(workload.at("requests"));
+    auto requests = read_requests(workload.at("requests"));
     const auto given = task.contains("given_work_ns");
     if (given + !timing.is_null() + costs.available() != 1)
         throw std::invalid_argument("expected exactly one serving timing source");

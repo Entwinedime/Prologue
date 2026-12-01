@@ -1,6 +1,5 @@
 """Own one prediction process and its isolated core/control lifecycle."""
 
-import json
 import math
 import os
 import subprocess
@@ -12,9 +11,18 @@ from select import select
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from prologue.common.io import content_id, write_json
-from prologue.host.runtime.docker import DockerImage, OwnedContainers
+from prologue.common.io import MAX_JSON_BYTES, DigestDomain, content_id, decode_json, encode_json, read_json, write_json
+from prologue.host.runtime.docker import (
+    STARTUP_TIMEOUT,
+    TERM_GRACE,
+    DockerImage,
+    OwnedContainers,
+    container_deadline,
+    finish_container,
+    start_container,
+)
 from prologue.host.runtime.limits import OperationLimit
+from prologue.host.runtime.native import NativeEngineRunner
 from prologue.host.workflow.options import PredictionOptions
 
 
@@ -41,24 +49,24 @@ class PredictionProcess:
     def recover(output):
         path = output / "containers.json"
         if path.exists():
-            OwnedContainers(json.loads(path.read_text())).close()
+            OwnedContainers(read_json(path)).close()
 
     @staticmethod
     def basis(source, release, adapter):
         task = adapter(source, release.templates)
         if task.binding is None:
-            return content_id(["missing_workers", task.domain])
+            return content_id(DigestDomain.WORK, ["missing_workers", task.domain])
 
-        workers = {content_id(domain) for domain in task.execution_domains()}
+        workers = {content_id(DigestDomain.WORK, domain) for domain in task.execution_domains()}
         costs = {worker: release.cost_identities.get(worker) for worker in workers}
-        return content_id([release.templates.program_identity(task.binding), costs])
+        return content_id(DigestDomain.WORK, [release.templates.program_identity(task.binding), costs])
 
     def gap(self):
         output = self.arguments.output
         for status, name in (("template_gap", "template-gap.json"), ("cost_gap", "cost-gap.json")):
             evidence = output / name
             if evidence.is_file():
-                detail = json.loads(evidence.read_bytes())
+                detail = read_json(evidence)
                 action = detail.get("invocation", detail)
                 if "native_inputs" not in action and self.task.bind_gap(action, detail["domain"]):
                     write_json(evidence, detail)
@@ -117,90 +125,44 @@ class PredictionProcess:
         print(f"Created {output / 'result.json'}")
         return True
 
-    def launch(self, task, output, link, deadline, *, batch=False, local_core=False):
+    def launch(self, task, output, link, deadline, *, batch=False):
         args = self.arguments
-        roles = {"control": args.control_image}
-        if not local_core:
-            roles["modeling"] = args.modeling_image
-        descriptions = {role: DockerImage.inspect(image, timeout=remaining(deadline)) for role, image in roles.items()}
-        self.task.require_control(descriptions["control"])
-        images = {role: image["Id"] for role, image in descriptions.items()}
+        description = DockerImage.inspect(args.control_image, timeout=remaining(deadline))
+        self.task.require_control(description)
+        name = f"prologue-serve-{uuid4().hex}-control"
+        write_json(output / "containers.json", [name], replace=False)
 
-        stem = f"prologue-serve-{uuid4().hex}"
-        names = [f"{stem}-core", f"{stem}-control"]
-        write_json(output / "containers.json", names[1:] if local_core else names, replace=False)
-        commands = self.launch_arguments(task, output, link, names, images, remaining(deadline),
-                                         batch=batch, local_core=local_core)
-        return PredictionPeers(commands, names, output, link, self.limit, deadline, batch, local_core)
-
-    def launch_arguments(self, task, output, link, names, images, timeout, *, batch, local_core):
-        docker = ["docker", "run", "--rm", "--init", "--runtime", "runc", "--network", "none"]
-        entry = ["--entrypoint", "/usr/bin/timeout"]
-        allowance = ["--signal=KILL", f"{timeout}s"]
-        link_mount = mount(link, "/link", writable=True)
+        soft_timeout = remaining(deadline)
         control = [
-            *docker, "--shm-size", "512m", "--name", names[1], *link_mount, *entry,
-            images["control"], *allowance, *self.task.control_command, "--socket", "/link/control.sock",
+            "docker", "create", "--init", "--runtime", "runc", "--network", "none",
+            "--shm-size", "512m", "--name", name, *mount(link, "/link", writable=True),
+            "--entrypoint", "/usr/bin/timeout", description["Id"],
+            f"--kill-after={TERM_GRACE:g}s", "--signal=TERM", f"{soft_timeout}s",
+            *self.task.control_command, "--socket", "/link/control.sock",
         ]
         if batch:
             control.append("--batch")
 
-        executable, arguments, mounts = self.core_arguments(task, output, link, batch, local_core)
-        if local_core:
-            return [executable, *arguments], control
+        templates = output / "templates"
+        templates.mkdir()
+        binding = self.task.binding
+        for index, source in enumerate(binding.paths):
+            (templates / f"{index}.json").symlink_to(source)
+        if binding.definitions:
+            (templates / "definitions").symlink_to(binding.definitions, target_is_directory=True)
 
-        core = [*docker, *(["-i"] if batch else []), "--name", names[0], *entry, *link_mount,
-                *mounts, images["modeling"], *allowance, executable, *arguments]
-        return core, control
-
-    def core_arguments(self, task, output, link, batch, local_core):
-        args = self.arguments
-        binary = args.binary.resolve(strict=True)
-        templates = output / "local-templates" if local_core else "/inputs/templates"
-        mounts = self.template_inputs(templates, local_core)
-        if local_core:
-            executable, task_path, destination, socket = binary, task, output, "control.sock"
-        else:
-            executable, task_path = "/app/prologue", "/inputs/task.json"
-            destination, socket = Path("/output"), "/link/control.sock"
-            mounts.extend((*mount(binary, executable), *mount(task, task_path),
-                           *mount(output, destination, writable=True)))
-
-        arguments = [
-            "serve-batch" if batch else "serve", templates, task_path,
-            destination / ("jobs" if batch else ".result.json"), "--control-socket", socket,
+        core = [
+            "serve-batch" if batch else "serve", templates, task,
+            output / ("jobs" if batch else ".result.json"), "--control-socket", link / "control.sock",
         ]
         if args.execution_trace:
-            arguments.extend(("--trace", destination / "execution.partial.jsonl"))
+            core.extend(("--trace", output / "execution.partial.jsonl"))
 
         if self.given_work_ns is None:
             timing = (args.execution_inputs or self.release.costs).resolve(strict=True)
-            option = "--execution-inputs" if args.execution_inputs else "--costs"
-            timing_path = timing if local_core else f"/inputs/{option[2:]}.json"
-            if not local_core:
-                mounts.extend(mount(timing, timing_path))
-            arguments.extend((option, timing_path))
-        return executable, arguments, mounts
-
-    def template_inputs(self, templates, local_core):
-        binding = self.task.binding
-        mounts = []
-        if local_core:
-            templates.mkdir()
-        for index, source in enumerate(binding.paths):
-            path = Path(templates) / f"{index}.json"
-            if local_core:
-                path.symlink_to(source)
-            else:
-                mounts.extend(mount(source, path))
-
-        if binding.definitions:
-            path = Path(templates) / "definitions"
-            if local_core:
-                path.symlink_to(binding.definitions, target_is_directory=True)
-            else:
-                mounts.extend(mount(binding.definitions, path))
-        return mounts
+            core.extend(("--execution-inputs" if args.execution_inputs else "--costs", timing))
+        engine = NativeEngineRunner(args.binary, remaining(deadline))
+        return PredictionPeers(engine, core, control, name, output, link, self.limit, deadline, batch, soft_timeout)
 
 
 def remaining(deadline):
@@ -217,32 +179,38 @@ def mount(source, destination, *, writable=False):
 class PredictionPeers:
     """Own core and control processes and their private, data-free socket directory."""
 
-    def __init__(self, commands, names, output, link, limit, deadline, batch, local_core):
-        self.commands, self.names, self.output, self.link = commands, names, output, link
-        self.limit, self.deadline, self.batch, self.local_core = limit, deadline, batch, local_core
+    def __init__(self, engine, core, control, name, output, link, limit, deadline, batch, soft_timeout):
+        self.engine, self.core_command, self.control_command = engine, core, control
+        self.name, self.output, self.link = name, output, link
+        self.limit, self.deadline, self.batch = limit, deadline, batch
         self.resources = ExitStack()
-        self.processes = []
+        self.control = None
+        self.soft_timeout = soft_timeout
 
-    def start(self, command, role, **options):
+    def log(self, role, command):
         log = self.resources.enter_context((self.output / f"{role}.log").open("x"))
-        command = [str(argument) for argument in command]
-        log.write(json.dumps(command) + "\n")
+        log.write(encode_json(list(map(str, command))) + "\n")
         log.flush()
-        process = subprocess.Popen(command, stderr=log, **options)
-        self.processes.append((role, process))
-        return process
+        return log
 
     def __enter__(self):
         try:
-            control = self.start(self.commands[1], "control", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            log = self.log("control", self.control_command)
+            subprocess.run(
+                self.control_command, stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=STARTUP_TIMEOUT,
+            )
+            self.control = start_container(self.name, log, stdout=subprocess.DEVNULL)
+            self.control_deadline = container_deadline(self.soft_timeout)
             while not (self.link / "control.sock").is_socket():
-                if control.poll() is not None:
-                    raise RuntimeError(f"control exited with {control.returncode}; inspect {self.output}")
+                if self.control.poll() is not None:
+                    raise RuntimeError(f"control exited with {self.control.returncode}; inspect {self.output}")
                 time.sleep(min(0.01, remaining(self.deadline)))
 
             io = subprocess.PIPE if self.batch else subprocess.DEVNULL
-            self.core = self.start(self.commands[0], "core", stdin=io, stdout=io,
-                                   cwd=self.link if self.local_core else None)
+            self.core = self.resources.enter_context(self.engine.start(
+                *self.core_command, stdin=io, stdout=io,
+                stderr=self.log("core", [self.engine.binary, *self.core_command]),
+            ))
             if self.batch:
                 self.resources.callback(self.core.stdin.close)
                 self.resources.callback(self.core.stdout.close)
@@ -252,10 +220,16 @@ class PredictionPeers:
             raise
 
     def wait(self):
-        for role, process in reversed(self.processes):
-            code = self.limit.wait(process, self.deadline)
-            if code:
-                raise RuntimeError(f"{role} exited with {code}; inspect {self.output}")
+        core_code = self.limit.wait(self.core, self.deadline)
+        control_code = self.wait_control()
+        if core_code:
+            raise RuntimeError(f"core exited with {core_code}; inspect {self.output}")
+        if control_code:
+            raise RuntimeError(f"control exited with {control_code}; inspect {self.output}")
+
+    def wait_control(self):
+        code = self.limit.wait(self.control, self.control_deadline)
+        return code
 
     def job(self, ordinal):
         self.core.stdin.write(f"{ordinal}\n".encode())
@@ -268,20 +242,22 @@ class PredictionPeers:
             if not block:
                 raise RuntimeError(f"Batch engine exited during workload {ordinal}; inspect {self.output}")
             buffer.extend(block)
-        result = json.loads(buffer)
+            if len(buffer) > MAX_JSON_BYTES:
+                raise ValueError("batch response exceeds its byte budget")
+        result = decode_json(buffer)
         if result["run"] != ordinal:
             raise RuntimeError("Batch engine returned an out-of-order workload")
         return result
 
     def close(self):
         try:
-            OwnedContainers(self.names).close()
-        finally:
-            for _, process in self.processes:
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
             self.resources.close()
+        finally:
+            try:
+                if self.control is not None:
+                    finish_container(self.name, self.control)
+            finally:
+                OwnedContainers([self.name]).close()
 
     def __exit__(self, *error):
         self.close()
@@ -290,11 +266,11 @@ class PredictionPeers:
 class PredictionSession:
     """Reuse a single release and deployment across serial, independent workload predictions."""
 
-    def __init__(self, arguments, release, source, adapter, *, local_core=False):
+    def __init__(self, arguments, release, source, adapter):
         if arguments.execution_inputs or arguments.execution_trace:
             raise ValueError("A resident prediction session requires autonomous or uniform work timing")
         self.prediction = PredictionProcess(arguments, release, source, adapter)
-        self.release, self.adapter, self.local_core = release, adapter, local_core
+        self.release, self.adapter = release, adapter
         self.source = source
         self.resources = ExitStack()
         self.closed = False
@@ -314,7 +290,7 @@ class PredictionSession:
         try:
             link = Path(self.resources.enter_context(TemporaryDirectory(dir=self.output, prefix=".link-")))
             self.peers = self.resources.enter_context(self.prediction.launch(
-                program, self.output, link, self.deadline, batch=True, local_core=self.local_core
+                program, self.output, link, self.deadline, batch=True
             ))
             return self
         except BaseException:

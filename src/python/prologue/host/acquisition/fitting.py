@@ -1,17 +1,16 @@
 """Qualify training samples against required work before publishing fitted costs."""
 
 import hashlib
-import json
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from statistics import median
 
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
-from prologue.common.io import read_json, write_json
+from prologue.common.io import decode_json, read_json, write_json
 from prologue.host.acquisition.options import FitCostsOptions
 from prologue.host.performance.fitting import FittedCosts
 from prologue.host.performance.requirements import CostRequirements
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 
 
 class TransportSamples:
@@ -22,7 +21,7 @@ class TransportSamples:
         protocols = {}
         for path in dict.fromkeys(p.resolve(strict=True) for p in paths):
             content = path.read_bytes()
-            source = json.loads(content)
+            source = decode_json(content)
             if "transport_profile" not in source:
                 raise ValueError(f"expected a physical peer service profile at {path}")
 
@@ -109,7 +108,7 @@ class FitCosts:
             if self.arguments.binary is None:
                 raise ValueError("cost demand and sample checks require --binary")
             directory.mkdir(parents=True, exist_ok=True)
-            model = ModelingProcess(self.arguments.binary, self.arguments.modeling_image, self.arguments.timeout)
+            model = NativeEngineRunner(self.arguments.binary, self.arguments.timeout)
 
         fitted, counts, missing, estimates = self.qualify(
             sources, demand, model, directory, self.reuse_samples, held_out=checks

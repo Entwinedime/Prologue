@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -16,8 +17,10 @@ namespace prologue {
 // Detach one semantic call, exporting cross-cut dependencies instead of copying its neighbours.
 class EntryExtraction {
 public:
-    explicit EntryExtraction(const CoarseGraph & source);
-    CoarseGraph extract(std::size_t scope, std::vector<std::size_t> * origins = nullptr) const;
+    explicit EntryExtraction(const CoarseGraph & source, std::span<const std::size_t> action_roots = {});
+    CoarseGraph extract(std::size_t scope, std::vector<std::size_t> * origins = nullptr,
+                        std::vector<std::size_t> * nested_actions = nullptr) const;
+    bool has_nested_actions(std::size_t scope) const { return nested_parents_.contains(scope); }
 
 private:
     using SlotContent = std::tuple<std::string, std::string, std::string>;
@@ -28,6 +31,7 @@ private:
         std::vector<std::size_t> work;
     };
     const CoarseGraph & source_;
+    std::set<std::size_t> action_roots_, nested_parents_, nested_children_;
     std::vector<ScopeContents> scopes_;
     std::vector<bool> retained_;
     std::vector<std::vector<std::size_t>> incoming_;

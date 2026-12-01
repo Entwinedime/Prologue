@@ -1,4 +1,6 @@
-#include "core/contracts/serving.hpp"
+#include "core/legacy/json_io.hpp"
+
+#include "core/serving/action.hpp"
 #include "core/serving/controller/native.hpp"
 
 #include <algorithm>

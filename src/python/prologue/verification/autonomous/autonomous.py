@@ -81,7 +81,7 @@ class AutonomousVerification(VerificationRun):
         source, release = args.source, args.release
         if args.sealed_prediction is None:
             options = PredictionOptions(output=self.output / "prediction", timeout=args.timeout, binary=args.binary,
-                                      modeling_image=args.modeling_image, control_image=args.control_image,
+                                      control_image=args.control_image,
                                       execution_inputs=None, execution_trace=args.details)
             process = PredictionProcess(options, release, source, self.adapter)
             task = process.task

@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "adapters/sglang/templates.hpp"
 
 #include <algorithm>
@@ -140,7 +142,7 @@ public:
 
         // Capture and control already share these semantic cuts; observer scopes cannot redefine them.
         for (const auto name : { "entry", "exit" }) {
-            const auto & boundary = continuation.at(name).get_ref<const std::string &>();
+            const auto & boundary = std::get<std::string>(continuation.at(name).value);
             if (boundary.empty()) throw std::invalid_argument("segment has an unfinished native continuation: " + info.site);
             condition[name] = boundary;
         }
@@ -150,7 +152,7 @@ public:
     std::set<std::string> bind_state(std::size_t scope, ScopeInfo & info) const {
         std::set<std::string> accesses;
         std::vector<std::size_t> pending{ scope };
-        std::shared_ptr<nlohmann::json> updated;
+        std::shared_ptr<StructuredValue> updated;
 
         // An action owns only its subtree; unrelated later actions cannot contribute request-state bindings.
         for (std::size_t position = 0; position < pending.size(); ++position) {
@@ -162,12 +164,12 @@ public:
 
                 // Background work must use the action's member binding, not a captured source request ID.
                 const auto & work = updated ? *updated : *info.work;
-                if (const auto member = work.find(value.members); member != work.end()) {
+                if (const auto member = work.find(value.members); member != nullptr) {
                     if (*member != value.requests)
                         throw std::invalid_argument("action children disagree on request-state member binding: " + value.members);
                     continue;
                 }
-                if (!updated) updated = std::make_shared<nlohmann::json>(work);
+                if (!updated) updated = std::make_shared<StructuredValue>(work);
                 (*updated)[value.members] = value.requests;
             }
         }
@@ -251,14 +253,14 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         }
 
         // Native selection can run between PD caller segments while remaining an independently submitted action.
-        const bool action = info.role == "segment" || bindings.value("action", false) || (info.parent == 0 && info.role != "invocation");
+        const bool action = info.role == "segment" || bindings.get_or("action", false) || (info.parent == 0 && info.role != "invocation");
         if (scope == 0 || !action) continue;
 
         nlohmann::json condition{
-            { "phase", info.work->value("phase", std::string("idle")) }
+            { "phase", info.work->get_or("phase", std::string("idle")) }
         };
         condition["state_accesses"] = conditions.bind_state(scope, info);
-        if (bindings.contains("condition")) condition.update(bindings.at("condition"));
+        if (bindings.contains("condition")) condition.update(legacy_json(bindings.at("condition")));
         if (info.role == "segment") condition.update(conditions.segment(scope, bindings.at("segment")));
         if (info.role == "signal_wait") {
             const bool device = bindings.at("device_wait").get<bool>();
@@ -287,7 +289,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         auto work = *info.work;
         work["bindings"] = {{ "transport_order", order }};
         work["pools"] = std::move(pools);
-        info.work = std::make_shared<const nlohmann::json>(std::move(work));
+        info.work = std::make_shared<const StructuredValue>(std::move(work));
     }
     return { std::move(graph), std::move(entries) };
 }
@@ -295,7 +297,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
 ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     std::vector<TemplateInterval> origins;
-    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(*graph.environment), &origins);
+    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(legacy_json(*graph.environment)), &origins);
 
     // Each cost belongs to the implementation that actually ran at this position in the graph.
     observed.validate_observations();
@@ -304,7 +306,7 @@ ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations &
 
 TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
-    const auto & environment = *graph.environment;
+    const auto environment = legacy_json(*graph.environment);
     auto library = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(environment));
 
     // All candidate libraries belong to one initialized model/layout; PD mode and capacity remain caller-owned.

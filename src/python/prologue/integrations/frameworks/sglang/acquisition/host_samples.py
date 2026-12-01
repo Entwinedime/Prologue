@@ -238,71 +238,71 @@ class HostCostSamples:
         if local is not None:
             local_pairs = {scope: local_pairs[scope] for scope in local.scopes}
 
-        evidence = graph["evidence"]["events"]
         samples = ServiceSamples(catalog.domain, catalog.definitions)
         measured, missing = Counter(), Counter()
         copies = Counter()
         for piece, definition, interval, features in catalog:
-            resource = graph["resources"][piece["resource"]]
-            if transfers and resource["kind"] == "service" and ServiceSamples.state_transfer(
-                catalog.definitions[definition], interval
-            ):
-                scope = graph["scopes"][piece["scope"]]
-                origin, = scope["bindings"]["source_scopes"]
-                if (duration := transfers.get(origin)) is not None:
-                    size = sum(length for _, _, length in original["scopes"][origin]["native_transfer"]["blocks"])
-                    if size != scope["parameters"]["transfer_bytes"]:
-                        raise ValueError("state transfer timing disagrees with the projected payload")
+            for begin, end in catalog.service_ranges(piece):
+                resource = graph["resources"][piece["resource"]]
+                if transfers and resource["kind"] == "service" and ServiceSamples.state_transfer(
+                    catalog.definitions[definition], interval
+                ):
+                    scope = graph["scopes"][piece["scope"]]
+                    origin, = scope["bindings"]["source_scopes"]
+                    if (duration := transfers.get(origin)) is not None:
+                        size = sum(length for _, _, length in original["scopes"][origin]["native_transfer"]["blocks"])
+                        if size != scope["parameters"]["transfer_bytes"]:
+                            raise ValueError("state transfer timing disagrees with the projected payload")
 
-                    samples.add(definition, interval, features, duration, copy=(size, "peer_device"),
-                                direct_native_call=True)
-                    self.qualification["paired_state_transfers"] += 1
-                continue
-
-            thread_copy = piece["kind"] == "transfer" and resource["kind"] == "thread" and "copy" not in piece
-            if not thread_copy and not self.supports(piece, resource):
-                continue
-
-            scope = graph["scopes"][piece["scope"]]
-            source, = scope["bindings"]["source_scopes"]
-            key = f"{resource['role']}/{scope['role']}"
-            direct = False
-            if piece["kind"] == "collective":
-                duration = collectives.get(pairs.get(source))
-            else:
-                begin, end = (evidence[piece[side]]["order"] for side in ("start", "finish"))
-                thread = int(resource["identity"].split("/")[1])
-
-                if thread_copy:
-
-                    # Copies with declared tensor operands use the ready-operand probe.
-                    copy = exact.synchronous_copy(source, thread, begin, end)
-                    if copy is None:
-                        copies["missing"] += 1
-                    else:
-                        duration, operand = copy
-                        samples.add(definition, interval, features, duration, copy=operand, direct_native_call=True)
-                        copies["measured"] += 1
+                        samples.add(definition, interval, features, duration, copy=(size, "peer_device"),
+                                    direct_native_call=True)
+                        self.qualification["paired_state_transfers"] += 1
                     continue
 
-                submission = resource["role"] == "submission"
-                duration = exact.duration(source, thread, begin, end, submission)
-                direct = (thread, begin, end) in exact.direct_reads
+                thread_copy = piece["kind"] == "transfer" and resource["kind"] == "thread" and "copy" not in piece
+                if not thread_copy and not self.supports(piece, resource):
+                    continue
 
-                if duration is None and local_pairs and source in local_pairs:
-                    if (sample_features := source_calls.local_features(scope, features, observed_calls, local_pairs)):
-                        duration = local.duration(source, thread, begin, end, submission)
-                        if duration is not None:
-                            self.qualification["locally_matched_work"] += 1
-                            self.qualification["measured_batch_coordinates"] += sample_features != features
-                            features = sample_features
-                            direct = (thread, begin, end) in local.direct_reads
+                scope = graph["scopes"][piece["scope"]]
+                source, = scope["bindings"]["source_scopes"]
+                key = f"{resource['role']}/{scope['role']}"
+                direct = False
+                if piece["kind"] == "collective":
+                    duration = collectives.get(pairs.get(source))
+                else:
+                    thread = int(resource["identity"].split("/")[1])
 
-            if duration is None:
-                missing[key] += 1
-                continue
-            samples.add(definition, interval, features, duration, direct_native_call=direct)
-            measured[key] += 1
+                    if thread_copy:
+
+                        # Copies with declared tensor operands use the ready-operand probe.
+                        copy = exact.synchronous_copy(source, thread, begin, end)
+                        if copy is None:
+                            copies["missing"] += 1
+                        else:
+                            duration, operand = copy
+                            samples.add(definition, interval, features, duration, copy=operand, direct_native_call=True)
+                            copies["measured"] += 1
+                        continue
+
+                    submission = resource["role"] == "submission"
+                    duration = exact.duration(source, thread, begin, end, submission)
+                    direct = (thread, begin, end) in exact.direct_reads
+
+                    if duration is None and local_pairs and source in local_pairs:
+                        sample_features = source_calls.local_features(scope, features, observed_calls, local_pairs)
+                        if sample_features:
+                            duration = local.duration(source, thread, begin, end, submission)
+                            if duration is not None:
+                                self.qualification["locally_matched_work"] += 1
+                                self.qualification["measured_batch_coordinates"] += sample_features != features
+                                features = sample_features
+                                direct = (thread, begin, end) in local.direct_reads
+
+                if duration is None:
+                    missing[key] += 1
+                    continue
+                samples.add(definition, interval, features, duration, direct_native_call=direct)
+                measured[key] += 1
 
         if "protocol" in probe:
             self.cpu_services(samples, probe["protocol"], alignment.service)

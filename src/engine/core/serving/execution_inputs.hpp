@@ -9,7 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/contracts/serving.hpp"
+#include "core/serving/action.hpp"
 #include "core/serving/execution/timing.hpp"
 
 namespace prologue {

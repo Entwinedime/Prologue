@@ -3,6 +3,7 @@
 from prologue.common.components import contributions
 from prologue.verification.core.action_order import ActionOrderComparison
 from prologue.verification.core.cpu_payloads import compare_wire_payloads
+from prologue.verification.core.graph_ids import root_scope
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.engine import FindingLedger
 
@@ -61,7 +62,7 @@ class ActionComparison:
 
     def rejected_action(self, row, conditions):
         group, step, graph = row["group"], row["step"], row["graph"]
-        root = graph["scopes"][0]
+        root = root_scope(graph)
         record = conditions.matched_invocation(group, root)
 
         if step + 1 != conditions.positions[group] or record["operation"] != "action":
@@ -72,7 +73,7 @@ class ActionComparison:
         rank, scope = conditions.ranks[group], record["source"]["scope"]
         case = self.reference
         source, _, identities = case.sources[rank]
-        observed = source.graph["scopes"][scope]
+        observed = source.scope_by_id[scope]
         comparison = LocalActionComparison()
         comparison.compare(case, rank, scope, graph)
 

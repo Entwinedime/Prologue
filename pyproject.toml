@@ -8,6 +8,9 @@ version = "0.0.0"
 requires-python = ">=3.10"
 description = "Serving execution prediction, evidence acquisition and verification"
 
+[project.optional-dependencies]
+verification = ["scipy", "sympy"]
+
 [project.scripts]
 prologue-cli = "prologue.host.cli.cli:main"
 

@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.acquisition.budget import AcquisitionBudget
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.options import LocalAcquisitionOptions, QualificationOptions, ReplenishmentOptions
@@ -12,8 +12,9 @@ from prologue.host.libraries.increment import LocalLibraryIncrement
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.libraries.store import LibraryStore
 from prologue.host.performance.requirements import CostRequirements, MeasuredWork
-from prologue.host.runtime.docker import DockerImage, ModelingProcess
+from prologue.host.runtime.docker import DockerImage
 from prologue.host.runtime.limits import AllowanceExhausted
+from prologue.host.runtime.native import NativeEngineRunner
 
 
 class Replenishment:
@@ -31,15 +32,14 @@ class Replenishment:
         self.deployment = read_json(args.deployment)
         self.source_image = DockerImage.id(args.source_image)
         self.budget = AcquisitionBudget(self.root, self.store, args)
-        self.qualification = QualificationOptions(timeout=args.timeout, modeling_image=task.runtime["modeling_image"],
-                                                  binary=task.root / "inputs/prologue")
+        self.qualification = QualificationOptions(timeout=args.timeout, binary=task.binary)
         self.failed = {}
         self.measured = {}
         self.unresolved_services = {}
 
     def model(self, seconds):
         options = self.qualification
-        return ModelingProcess(options.binary, options.modeling_image, min(seconds, options.timeout))
+        return NativeEngineRunner(options.binary, min(seconds, options.timeout))
 
     def open(self):
         release = self.store.open()
@@ -56,14 +56,14 @@ class Replenishment:
 
         for path in sorted(self.sessions.glob("*/demand.json")):
             original = read_json(path)
-            keys = {content_id(q) for q in original["queries"]}
+            keys = {content_id(DigestDomain.WORK, q) for q in original["queries"]}
             began = next(LocalSession(path.parent / "session").executions(), None) is not None
 
             if (began or original["origin"] == origin) and keys.intersection(queries) - answers.keys():
                 pending[path.parent.name] = original
 
         # Recover the original batch even if another publication resolved some of its siblings.
-        covered = {content_id(q) for group in pending.values() for q in group["queries"]}
+        covered = {content_id(DigestDomain.WORK, q) for group in pending.values() for q in group["queries"]}
         compatible = defaultdict(list)
         for key, query in queries.items():
             if key in covered or key in answers:
@@ -74,8 +74,8 @@ class Replenishment:
                 answers[key] = gap.report
 
         for (rule, _), group in compatible.items():
-            group.sort(key=content_id)
-            key = content_id([rule, origin, [content_id(q) for q in group]])
+            group.sort(key=lambda query: content_id(DigestDomain.WORK, query))
+            key = content_id(DigestDomain.WORK, [rule, origin, [content_id(DigestDomain.WORK, q) for q in group]])
             pending[key] = {"queries": group, "rule": rule, "origin": origin}
 
         return pending
@@ -100,7 +100,6 @@ class Replenishment:
         args = LocalAcquisitionOptions(
             binary=self.qualification.binary,
             timeout=self.qualification.timeout,
-            modeling_image=self.qualification.modeling_image,
             source_image=self.source_image,
             storage_bytes=self.budget.limit.storage_bytes,
             output=directory,
@@ -186,7 +185,7 @@ class Replenishment:
 
             for asset, points in receipt.get("required_work", {}).items():
                 source = read_json(asset_path(path.parent, asset))
-                if content_id(source) != receipt["assets"][asset]:
+                if content_id(DigestDomain.BUILD_STEP, source) != receipt["assets"][asset]:
                     raise ValueError("required work refers to a changed native sample table")
 
                 for index, interval, features in points:
@@ -202,14 +201,14 @@ class Replenishment:
             _, missing, _ = demand.check(model, domains, self.sessions)
 
         queries = [demand.work_query(point) for point in missing]
-        return {content_id(query): query for query in queries}
+        return {content_id(DigestDomain.WORK, query): query for query in queries}
 
     def advance(self, targets, release):
         queries, users = {}, defaultdict(list)
         for target in targets:
             if target["status"] in {"template_gap", "cost_gap"}:
                 query = read_json(self.root / target["evidence"])
-                key = content_id(query)
+                key = content_id(DigestDomain.WORK, query)
                 queries[key] = query
                 users[key].append(target)
 
@@ -260,7 +259,8 @@ class Replenishment:
             folder = self.sessions / key
             group = demand["queries"]
 
-            if not any(content_id(q) in queries and content_id(q) not in answers for q in group):
+            identities = {content_id(DigestDomain.WORK, query) for query in group}
+            if not (identities & queries.keys()) - answers.keys():
                 continue
             try:
                 receipt, published = self.measure(folder, demand, release)
@@ -272,7 +272,8 @@ class Replenishment:
                 # A PD receiver can share its pool only while every admitted member fits simultaneously.
                 middle = len(group) // 2
                 for part in (group[:middle], group[middle:]):
-                    pending[content_id([key, [content_id(q) for q in part]])] = {**demand, "queries": part}
+                    keys = [content_id(DigestDomain.WORK, query) for query in part]
+                    pending[content_id(DigestDomain.WORK, [key, keys])] = {**demand, "queries": part}
                 continue
 
             for i, query in enumerate(group):
@@ -282,9 +283,9 @@ class Replenishment:
 
                 if folder.exists():
                     detail["session"] = str(folder.relative_to(self.root))
-                answers[content_id(query)] = detail
+                answers[content_id(DigestDomain.WORK, query)] = detail
                 if receipt["status"] in {"native_failed", "untriggered"}:
-                    self.failed[content_id(query)] = detail
+                    self.failed[content_id(DigestDomain.WORK, query)] = detail
 
             if published and published.identity != release.identity:
                 return published

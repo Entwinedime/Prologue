@@ -1,7 +1,7 @@
 """Store measured template fragments and compose initialized workers in their observed domains."""
 
 
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.libraries.release import TemplateCatalog
 
 
@@ -46,7 +46,7 @@ class TemplatePublication:
             shard["initialization"] = {key: facts[key] for key in ("initial_state", "capacity", "configured_settings")}
             if self.catalog.select(query["domain"]) is None:
                 self.index["bindings"].append({"domain": query["domain"], "workers": self.origin, "imports": []})
-                self.initialized.add(content_id(query["domain"]))
+                self.initialized.add(content_id(DigestDomain.WORK, query["domain"]))
                 self.catalog = TemplateCatalog(self.directory, self.index)
 
     @staticmethod
@@ -69,7 +69,7 @@ class TemplatePublication:
 
     def assemble(self, binding):
         workers = self.observations[binding["workers"]]
-        domain = content_id(binding["domain"])
+        domain = content_id(DigestDomain.WORK, binding["domain"])
         fragments = self.added
 
         if domain in self.initialized:

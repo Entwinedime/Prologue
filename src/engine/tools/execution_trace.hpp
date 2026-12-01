@@ -3,15 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 
 #include <nlohmann/json.hpp>
 
+#include "core/legacy/json_io.hpp"
 #include "core/serving/execution/observer.hpp"
 #include "core/serving/observer.hpp"
 #include "core/serving/resources/observer.hpp"
@@ -51,14 +52,23 @@ public:
     void finish();
 
 private:
-    std::size_t context_value(const nlohmann::json & value);
+    nlohmann::json context_value(const nlohmann::json & value);
 
-    std::ofstream stream_;
+    void record(const nlohmann::json & value) { records_.append(value); }
+    nlohmann::json encode_graph(const CoarseGraph & graph);
+    Publication records_;
     std::map<std::size_t, std::size_t> completion_reads_;
     struct ContextOrder {
         bool operator()(const nlohmann::json & left, const nlohmann::json & right) const;
     };
-    std::map<nlohmann::json, std::size_t, ContextOrder> context_indices_;
+    static constexpr std::size_t max_context_entries = 4096;
+    static constexpr std::size_t max_context_bytes = 8 * 1024 * 1024;
+    void prepare_contexts(const std::set<nlohmann::json, ContextOrder> & record_values);
+
+    std::map<nlohmann::json, std::int64_t, ContextOrder> context_indices_;
+    std::size_t context_bytes_ = 0;
+    std::int64_t next_context_ = 0;
+    std::int64_t generation_ = 0;
 };
 
 } // namespace prologue

@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 
 namespace prologue {
 namespace {
@@ -43,7 +43,7 @@ void relocate(TemplateFrame & frame, const std::vector<std::size_t> & definition
 }
 
 std::string body_key(const Json & body) {
-    return sha256(body.dump());
+    return content_id(DigestDomain::template_definition, body);
 }
 
 struct SourceCall {
@@ -307,7 +307,8 @@ TemplateLibrary TemplateLibrary::supplement(const Json & demand, const Json & ev
 
     CandidateBindings increment(*this, evidence);
     increment.apply(demand, gap);
-    auto candidate = decode(increment.take());
+    const auto document = increment.take();
+    auto candidate = decode(document);
     candidate.validate_observations();
     candidate.collect_local_implementations();
     candidate.validate_selection();

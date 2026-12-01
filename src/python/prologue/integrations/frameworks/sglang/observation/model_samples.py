@@ -1,7 +1,6 @@
 """Measure targeted native attention and embedding cuts with physical readback."""
 
 import hashlib
-import json
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
@@ -12,7 +11,7 @@ import torch
 import torch.distributed as distributed
 from torch.multiprocessing import spawn
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.integrations.bindings import device_runtime, platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
@@ -559,7 +558,7 @@ class EmbeddingRunner(LocalProbe):
         spawn(self.worker, nprocs=world, join=True)
         workers = {}
         for rank in self.job["ranks"]:
-            raw = json.loads((self.output / f"rank-{rank}.json").read_bytes())
+            raw = read_json(self.output / f"rank-{rank}.json")
             name = f"facts-{rank}.json"
             publish_facts(self.output, rank, raw, self.output / f"sdk-{rank}", name)
             workers[str(rank)] = {"facts": name, "readback": f"rows-{rank}.json"}

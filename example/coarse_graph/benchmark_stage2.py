@@ -4,7 +4,7 @@ import time
 from statistics import median
 
 from holdout import digest
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.libraries.release import LibraryRelease
 from prologue.host.registry import AdapterRegistry
 from prologue.host.workflow.options import PredictionOptions
@@ -29,12 +29,13 @@ class ResidentBenchmark:
     def __init__(self, benchmark):
         self.benchmark = benchmark
 
-    def execute(self, case, label, source, work, *, local_core=False):
+    def execute(self, case, label, source, work):
         directory = self.benchmark.output / label
         report = directory / "benchmark.json"
         release = LibraryRelease(case.library)
-        identity = {"local_core": local_core, "binary_sha256": digest(case.binary), "images": case.images,
-                    "release": release.identity, "inputs_sha256": content_id([source, list(work.items())])}
+        identity = {"binary_sha256": digest(case.binary), "images": case.images,
+                    "release": release.identity,
+                    "inputs_sha256": content_id(DigestDomain.BUILD_STEP, [source, list(work.items())])}
         if report.is_file():
             existing = read_json(report)
             if any(existing.get(key) != value for key, value in identity.items()):
@@ -42,10 +43,10 @@ class ResidentBenchmark:
             return existing
 
         options = PredictionOptions(output=directory, binary=case.binary, control_image=case.images["control"],
-                                    modeling_image=case.images["modeling"], timeout=1800)
+                                    timeout=1800)
         before = time.perf_counter_ns()
         with AdapterRegistry.bind(source=source, release=release) as (_, adapter):
-            with PredictionSession(options, release, source, adapter.prediction, local_core=local_core) as session:
+            with PredictionSession(options, release, source, adapter.prediction) as session:
                 rows = {name: self.run_job(session, workload) for name, workload in work.items()}
 
         result = identity | {"jobs": rows, "wall_ns": time.perf_counter_ns() - before}

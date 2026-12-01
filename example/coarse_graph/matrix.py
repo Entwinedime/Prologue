@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,27 +10,28 @@ from pathlib import Path
 
 from acceptance import Acceptance
 from holdout import BlindHoldout
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.registry import AdapterRegistry
 from prologue.host.runtime.docker import OwnedContainers
 from prologue.host.runtime.limits import OperationLimit
+from prologue.host.runtime.native import configure_binary
 from prologue.host.runtime.workspace import file_lock
 from prologue.verification.core import ReferenceRecording
 from run import TaskCommands
 
 
 class MatrixRun:
-    def __init__(self, root, matrix, workers):
+    def __init__(self, root, matrix, workers, binary=None):
         self.root = root.resolve(strict=True)
         self.repository = Path(__file__).resolve().parents[2]
-        self.matrix_path, self.matrix = matrix, json.loads(matrix.read_text())
+        self.matrix_path, self.matrix = matrix, read_json(matrix)
         self.workers = workers
-        environment = json.loads((matrix.parent / "environment.json").read_text())
+        environment = read_json(matrix.parent / "environment.json")
         self.images, self.budget = environment["images"], environment["validation_budget"]
-        self.binary = (matrix.parent / "prologue").resolve(strict=True)
+        self.binary = configure_binary(binary or environment.get("binary")).absolute()
         self.name = self.matrix["id"]
 
         domains = [domain["id"] for domain in self.matrix["domains"]]
@@ -62,7 +62,7 @@ class MatrixRun:
 
     def run_step(self, path, name, container, command, charges, timeout, capture, exploration):
         if path.exists():
-            record = json.loads(path.read_text())
+            record = read_json(path)
             if record["command"] != command:
                 raise ValueError(f"frozen step command changed: {name}")
             if record["exit_code"] is None:
@@ -71,7 +71,7 @@ class MatrixRun:
 
         # All investigation stages share one reservation owner; terminal failures never trigger retries.
         with file_lock(self.logs / ".budget.lock", blocking=True):
-            previous = [json.loads(p.read_text()) for p in self.logs.rglob("*.step.json")]
+            previous = [read_json(p) for p in self.logs.rglob("*.step.json")]
             unavailable = [category for category, amount in charges.items()
                            if sum(row["charges"].get(category, 0) for row in previous) + amount > self.budget[category]]
             self.storage.check()
@@ -103,7 +103,7 @@ class MatrixRun:
         try:
             if exploration is not None:
                 if exploration.is_file():
-                    usage = json.loads(exploration.read_text())["usage"]
+                    usage = read_json(exploration)["usage"]
                     native = usage["native_charged_ns"] / 1e9
                     processing = max(elapsed - native, usage["postprocessing_ns"] / 1e9)
                     record.update(charges={"card_seconds": usage["card_ns"] / 1e9,
@@ -115,7 +115,7 @@ class MatrixRun:
             else:
                 owner, cards = capture
                 if owner.is_file():
-                    attempts = json.loads(owner.read_text())["attempts"]
+                    attempts = read_json(owner)["attempts"]
                     if all(row["status"] != "running" for row in attempts):
                         native = sum(row["charged_ns"] for row in attempts) / 1e9
                         record.update(charges={"card_seconds": native * len(cards), "native_attempts": len(attempts),
@@ -159,7 +159,7 @@ class MatrixRun:
     def local_source(self, step, recording, release, output):
         command = self.commands.command(
             "verify", "source", "--from-session", recording.session, "--libraries", release.directory,
-            "--output", output, "--binary", self.binary, "--modeling-image", self.images["modeling"],
+            "--output", output, "--binary", self.binary,
             "--timeout", self.budget["operation_seconds"],
         )
         code = self.process(step, command)
@@ -182,8 +182,8 @@ class MatrixRun:
                 "source_recordings": list(task.binding.recordings), "unverified_recordings": missing}
 
     def evaluate(self, phase, domain, case, source, target, blind):
-        native = json.loads((self.root / case["capture_input"]).read_text())
-        prediction = json.loads((self.root / case["prediction_input"]).read_text())
+        native = read_json(self.root / case["capture_input"])
+        prediction = read_json(self.root / case["prediction_input"])
         with AdapterRegistry.bind(source=native):
             if difference := ReferenceRecording.input_difference(native, prediction):
                 raise ValueError(f"native and prediction inputs differ in {difference}")
@@ -238,7 +238,7 @@ class MatrixRun:
                 "card_seconds": elapsed * len(cards)}
 
     def reference(self, domain, owner, native, mode):
-        deployment = json.loads((self.root / domain["deployment"]).read_text())
+        deployment = read_json(self.root / domain["deployment"])
         conditions = {"image": self.images["source"], "deployment": deployment, mode.replace("-", "_"): True}
         if mode == "latency-only":
             conditions["host_timing"] = None
@@ -278,7 +278,6 @@ class MatrixRun:
             "--output", production,
             "--binary", self.binary,
             "--source-image", self.images["source"],
-            "--modeling-image", self.images["modeling"],
             "--budget-seconds", self.budget["operation_seconds"],
             "--keep-intermediates",
         )
@@ -288,7 +287,7 @@ class MatrixRun:
         return result | {"status": "target-production-failed" if code else "produced"}
 
     def observe(self, step, domain, task, output, mode, timeout):
-        native = json.loads(task.read_text())
+        native = read_json(task)
         deployment = self.root / domain["deployment"]
         cards = self.devices(domain, native)
 
@@ -318,7 +317,7 @@ class MatrixRun:
 
     def devices(self, domain, native):
         with AdapterRegistry.bind(source=native) as (_, adapter):
-            deployment = json.loads((self.root / domain["deployment"]).read_text())
+            deployment = read_json(self.root / domain["deployment"])
             return adapter.native(native, deployment).platform.devices
 
     def compare(self, case, prediction, source, target):
@@ -346,8 +345,6 @@ class MatrixRun:
             output,
             "--binary",
             self.binary,
-            "--modeling-image",
-            self.images["modeling"],
             "--control-image",
             self.images["control"],
             "--timeout",
@@ -361,7 +358,7 @@ class MatrixRun:
         path = output / "result.json"
         if not path.exists():
             return result | {"status": "verification-error"}
-        return result | json.loads(path.read_text()) | {"report": str(path)}
+        return result | read_json(path) | {"report": str(path)}
 
     def fixed(self, domain, case, source, target):
         name = case["id"]
@@ -423,7 +420,7 @@ class MatrixRun:
     def verify_performance(self, name, phase, operation, evidence, *, seal=None):
         output = self.results / phase / name
         timeout = self.budget["operation_seconds"]
-        execution = ("--binary", self.binary, "--modeling-image", self.images["modeling"], "--timeout", timeout)
+        execution = ("--binary", self.binary, "--timeout", timeout)
         if seal is not None:
             execution = ("--sealed-prediction", seal)
         command = self.commands.command("verify", operation, *evidence, "--output", output, *execution)
@@ -432,7 +429,7 @@ class MatrixRun:
         path = output / "result.json"
         if not path.exists():
             return {"status": "verification-error", "verification_exit": code}
-        return {"status": json.loads(path.read_text())["status"], "report": str(path)}
+        return {"status": read_json(path)["status"], "report": str(path)}
 
     def run(self, phase, domain_name):
         if self.matrix["status"] != "frozen":
@@ -454,7 +451,7 @@ class MatrixRun:
             results = {}
             for name in {"sources", "targets", report}:
                 path = self.results / f"{name}.json"
-                results[name] = json.loads(path.read_text()) if path.exists() else {}
+                results[name] = read_json(path) if path.exists() else {}
             sources, targets, records = (results[name] for name in ("sources", "targets", report))
             needs_native = (
                 phase in {"blind", "detailed", "light"}
@@ -508,7 +505,7 @@ class MatrixRun:
         timeout_key = {"autonomous": "latency", "targets": "detailed"}.get(phase, phase)
         timeout = case.get(timeout_key + "_timeout_seconds", self.budget["task_seconds"])
         try:
-            native = json.loads((self.root / case["capture_input"]).read_text())
+            native = read_json(self.root / case["capture_input"])
             return (timeout + 60) * len(self.devices(domain, native))
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             # An unreadable plan still reaches the normal per-case error report.
@@ -533,18 +530,19 @@ class MatrixRun:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="existing investigation directory")
-    parser.add_argument("--matrix", type=Path, required=True, help="frozen matrix beside environment.json and prologue")
+    parser.add_argument("--matrix", type=Path, required=True, help="frozen matrix beside environment.json")
     parser.add_argument(
         "--phase",
         choices=("sources", "blind", "detailed", "light", "targets", "compare", "fixed", "autonomous", "summary"),
         required=True,
     )
+    parser.add_argument("--binary", type=Path, help="portable native engine")
     parser.add_argument("--domain", help="one named domain; omit for the whole stage")
     parser.add_argument("--workers", type=int, default=1, help="concurrent domains for phases reusing recordings")
     arguments = parser.parse_args()
     if arguments.workers < 1:
         parser.error("--workers must be positive")
-    run = MatrixRun(arguments.root, arguments.matrix, arguments.workers)
+    run = MatrixRun(arguments.root, arguments.matrix, arguments.workers, arguments.binary)
     raise SystemExit(0 if run.run(arguments.phase, arguments.domain) else 1)
 
 

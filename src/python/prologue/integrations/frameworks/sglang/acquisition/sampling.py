@@ -1,12 +1,11 @@
 """Choose targeted sampling windows from the original training graph."""
 
-import json
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 
 from prologue.common.cost import cost_identity
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, decode_json, read_json, write_json
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.options import HostSampleOptions
 from prologue.host.acquisition.recording import LocalSession, PublishedCapture
@@ -65,7 +64,8 @@ class SourceRuleWindow:
     def collect(self, arguments, requested, limit, processing):
         source = self.owner.source
         self.owner.launch.require_recorded_placement(source.recording.inputs["deployment"])
-        queries = sorted((self.points[point] for point in requested), key=content_id)
+        queries = sorted((self.points[point] for point in requested),
+                         key=lambda query: content_id(DigestDomain.WORK, query))
         acquisition = self.owner.launch.local_acquisition(None, arguments, training_sources=self.owner.sampling_sources)
         receipt = acquisition.run(
             arguments, queries, source.deployment, limit, processing, available_queries=self.points.values()
@@ -129,7 +129,7 @@ class SGLangSampling:
                 if widths[work["scope"]] <= 1:
                     self.single_request_host_points.add(point)
             elif point.transport is not None:
-                if operand := LocalCopies.operand(definition, point.interval, json.loads(point.transport)):
+                if operand := LocalCopies.operand(definition, point.interval, decode_json(point.transport)):
                     self.copies[point.domain, operand] = card
             elif work["kind"] == "device" and self.runner_input and LocalAttention.matches(demand.work_query(point)):
                 self.attention.setdefault((point.domain, point.definition), len(self.attention))

@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/selection.hpp"
 
 #include <algorithm>
@@ -192,6 +194,7 @@ public:
                               source.tensors,
                               {},
                               source.state,
+                              source.state_slots,
                               source.state_input,
                               source.communication,
                               source.allocations,

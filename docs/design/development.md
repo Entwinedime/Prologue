@@ -8,12 +8,12 @@
 
 | 镜像标签 | 核心职责 | Docker Runtime |
 | --- | --- | --- |
-| `prologue-modeling:ubuntu24.04` | C++23 核心编译（GCC 13 / CMake≥3.20 / Ninja / nlohmann-json≥3.11 / OpenSSL）、静态检查与纯预测仿真 | 显式 `runc` |
+| `prologue-modeling:ubuntu24.04` | C++23 核心编译（GCC 13 / CMake≥3.20 / Ninja / nlohmann-json≥3.11）、静态链接和离线 CPU 验证 | 显式 `runc` |
 | `prologue-sglang-env:ubuntu22.04` | 官方 SGLang 推理软件基础层，不含项目业务观察代码 | —（构建基座） |
 | `prologue-sglang:ubuntu22.04` | 官方框架、当前采集包、Ascend/PyTorch 原生采集桥与观察资源 | 真实采集/后处理显式 `ascend` |
 | `prologue-control:ubuntu22.04` | 与 `sglang` 同上游软件来源的无设备原生控制与元数据代理 | 显式 `runc` |
 
-- **显式 Runtime 与无网络纯预测**：CPU 协调器、`modeling`、`control` 与独立验证均显式使用 `runc`，避免继承主机默认加速器 runtime；纯预测保持无设备、无网络，不加载模型权重、采集插件或目标验证数据。真实 NPU 采集及需 SDK 环境的离线导出显式使用 `ascend`；原生采集桥在推理镜像内单独按 C++23 构建，不链入 `prologue_core`。
+- **显式 Runtime 与无网络纯预测**：宿主机直接执行静态建模引擎并通过 Unix socket 连接控制进程。`control` 与构建工具链容器显式使用 `runc`。纯预测保持无设备、无网络，不加载模型权重、采集插件或目标验证数据。真实 NPU 采集及需 SDK 环境的离线导出显式使用 `ascend`；原生采集桥在推理镜像内单独按 C++23 构建，不链入 `prologue_core`。
 - **上游版本一致性**：Docker Compose 配置位于 [`docker/compose/inference.yml`](../../docker/compose/inference.yml)。执行 [`./docker/build_inference.sh`](../../docker/build_inference.sh) 要求 `third_party/sglang` 工作树干净，自动写入 `PROLOGUE_SGLANG_REVISION` 与 `org.prologue.sglang.revision`，先构建 `sglang` 再构建继承它的 `control`。采集清单、后处理、预测与控制端逐级核对真实上游提交与 Torch 版本（不维护内部格式版本号或旧格式回退）。构建代理监听宿主回环时可设 `PROLOGUE_BUILD_NETWORK=host`。
 - **Python 与 C++ 基线**：Python 源码与宿主/容器入口统一保持 Python≥3.10 语法基线（宿主调度需 Docker CLI）；C++23 关闭编译器扩展。
 
@@ -24,17 +24,17 @@
 git submodule update --init third_party/sglang
 docker build -t prologue-sglang-env:ubuntu22.04 docker/images/base/sglang
 ./docker/build_inference.sh
-docker compose -f docker/compose/inference.yml build modeling
+docker compose -f docker/compose/inference.yml --profile build build modeling
 
-# 2. 在 modeling 容器内构建 C++23 目标（统一构建目录：build/coarse-graph）
-mkdir -p build/coarse-graph
+# 2. 在 modeling 容器内构建 C++23 目标（构建目录 `build/clean-stage1`）
+mkdir -p build/clean-stage1
 docker run --rm --runtime runc --network none \
-  -v "$PWD:/repo:ro" -v "$PWD/build/coarse-graph:/build" \
+  -v "$PWD:/workspace/prologue" -w /workspace/prologue \
   prologue-modeling:ubuntu24.04 bash -c \
-  'cmake -S /repo -B /build -DCMAKE_BUILD_TYPE=Release && cmake --build /build --parallel 8'
+  'cmake -S . -B build/clean-stage1 -DCMAKE_BUILD_TYPE=Release && cmake --build build/clean-stage1 --parallel 8'
 ```
 
-正式 CMake 目标定义在 [`CMakeLists.txt`](../../CMakeLists.txt)：静态库 `prologue_core`、`prologue_sglang`，可执行文件 `prologue` 与 `prologue_local_graphs`。删除或变更目标须同步清理源文件、Python 导入、Docker COPY、示例与说明。
+正式 CMake 目标定义在 [`CMakeLists.txt`](../../CMakeLists.txt)：静态库 `prologue_contracts`、`prologue_graph`、`prologue_core`、`prologue_sglang`，可执行文件 `prologue` 与 `prologue_local_graphs`。删除或变更目标须同步清理源文件、Python 导入、Docker COPY、示例与说明。
 
 ### 3. 运行时发布、锁与恢复红线
 
@@ -176,7 +176,7 @@ PYTHONPATH=src/python python3 -m prologue predict run \
   --binary <modeling构建的prologue> --output <新输出目录> --timeout 180
 ```
 
-- 入口调度无网络的 `modeling` 与 `control` 双容器（带 `--init`），`core.log` / `control.log` 首行记录完整命令，结束后发布 `result.json`；结构缺口落 `template-gap.json`，成本缺口落 `cost-gap.json`。
+- 入口启动宿主机原生引擎与无网络的 `control` 容器，`core.log` / `control.log` 首行记录完整命令，结束后发布 `result.json`；结构缺口落 `template-gap.json`，成本缺口落 `cost-gap.json`。
 - **追查单项工作估值**：传 `--execution-trace` 流式写出 `execution.jsonl`（运行中写 `execution.partial.jsonl`，结束后原子发布，不改变精简结果）。展开图中通过 `work_ns` 与 `model_bindings` 下标定位参与者成本域 `models`，再经 `training_rows` 追回原始样本源与行号；`prologue cost-points` 与 `work-costs` 加 `--bindings` 返回同一绑定下标。
 
 #### `execution.jsonl` 记录种类速查

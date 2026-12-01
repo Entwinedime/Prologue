@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-#include "core/contracts/serving.hpp"
+#include "core/serving/action.hpp"
 #include "core/graph/graph.hpp"
 
 namespace prologue {

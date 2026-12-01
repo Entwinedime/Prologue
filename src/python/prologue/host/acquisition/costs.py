@@ -20,9 +20,10 @@ from prologue.host.acquisition.production import CaptureProduction
 from prologue.host.acquisition.recording import LocalSession, PublishedCapture, SourceProductions
 from prologue.host.acquisition.rules import EvidenceGap
 from prologue.host.performance.requirements import CostRequirements
-from prologue.host.runtime.docker import DockerImage, ModelingCommand, OwnedContainers
+from prologue.host.runtime.docker import DockerImage, OwnedContainers
 from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage, retained_bytes
-from prologue.host.runtime.workspace import BinarySnapshot, TaskWorkspace, file_lock
+from prologue.host.runtime.native import NativeEngineRunner, configure_binary
+from prologue.host.runtime.workspace import TaskWorkspace, file_lock
 
 
 class CostSource:
@@ -65,7 +66,7 @@ class CostAcquisition:
         self.place = place
         self.reuse_samples = reuse_samples
         self.output = args.output.resolve()
-        self.binary = args.binary.resolve(strict=True)
+        self.binary = configure_binary(args.binary).absolute()
         durations = args.timeout, args.postprocessing_budget_seconds
 
         if any(not math.isfinite(value) or value < 1e-9 for value in durations):
@@ -77,10 +78,8 @@ class CostAcquisition:
         self.budget = Usage(int(args.native_budget_seconds * 1e9), args.attempt_limit,
                             int(args.postprocessing_budget_seconds * 1e9))
         self.limit = OperationLimit(self.output, args.storage_bytes)
-        self.images = {
-            role: DockerImage.id(image)
-            for role, image in (("source", args.source_image), ("modeling", args.modeling_image))
-        }
+        self.images = {"source": DockerImage.id(args.source_image)}
+        self.engine_sha256 = NativeEngineRunner(self.binary, args.timeout).sha256
 
         collections = list(dict.fromkeys(path.resolve(strict=True) for path in args.production))
         self.collections = collections
@@ -96,6 +95,7 @@ class CostAcquisition:
         self.graphs = {graph.resolve(strict=True): identities.resolve(strict=True) for graph, identities in args.demand}
         self.inputs = {
             "collections": [str(path) for path in collections], "images": self.images,
+            "engine_sha256": self.engine_sha256,
             "samples": [str(path) for path in self.samples], "gaps": [str(path) for path in self.gaps],
             "demand": [[str(graph), str(identities)] for graph, identities in self.graphs.items()],
             "keep_intermediates": args.keep_intermediates,
@@ -124,10 +124,8 @@ class CostAcquisition:
         write_json(self.output / "execution.json", self.state, indent=2)
 
     def prepare(self):
-        snapshot = BinarySnapshot(self.binary)
         with TaskWorkspace(self.output).initialize("execution.json") as draft:
             if draft is not None:
-                snapshot.copy_to(draft / "prologue")
                 self.state = {"inputs": self.inputs, "postprocessing_ns": 0, "container": None}
                 write_json(draft / "execution.json", self.state, indent=2)
                 return
@@ -135,7 +133,6 @@ class CostAcquisition:
         self.state = read_json(self.output / "execution.json")
         if self.state["inputs"] != self.inputs:
             raise ValueError("cost acquisition inputs changed")
-        snapshot.check(self.output / "prologue")
 
         if self.state["container"] is not None:
             OwnedContainers([self.state["container"]]).close()
@@ -164,19 +161,16 @@ class CostAcquisition:
                     OwnedContainers([container]).close()
                 self.state["container"] = None
 
-    def command(self, output, command):
+    def run_model(self, operation, output, *inputs):
         if output.is_file():
             return
         output.parent.mkdir(parents=True, exist_ok=True)
-        with self.processing(command.name) as allowance, output.with_suffix(".log").open("a") as log:
-            arguments = command.arguments(allowance)
-            result = self.limit.run(arguments, log, allowance)
-            if result:
-                raise subprocess.CalledProcessError(result, arguments)
-
-    def run_model(self, operation, output, *inputs):
-        command = ModelingCommand(self.output / "prologue", self.images["modeling"], operation, output, *inputs)
-        self.command(output, command)
+        with self.processing() as allowance, output.with_suffix(".log").open("a") as log:
+            runner = NativeEngineRunner(self.binary, allowance, expected_sha256=self.engine_sha256)
+            with runner.start(operation, *inputs, output, stdout=log, stderr=subprocess.STDOUT) as process:
+                code = self.limit.wait(process, runner.deadline)
+                if code:
+                    raise subprocess.CalledProcessError(code, process.args)
 
     def sample(self, output, operation, options):
         if not output.is_file():
@@ -198,9 +192,9 @@ class CostAcquisition:
             raise AllowanceExhausted("cost projection allowance exhausted")
 
         CaptureProduction(ProductionOptions(
-            output=source.projection, binary=self.output / "prologue", product="graphs",
+            output=source.projection, binary=self.binary, product="graphs",
             budget_seconds=allowance.processing_ns / 1e9, source_image=self.images["source"],
-            modeling_image=self.images["modeling"], keep_intermediates=True,
+            keep_intermediates=True,
         ), source.recording, self.place, self.limit).run()
 
     def inspect(self, source, requirements):
@@ -252,9 +246,8 @@ class CostAcquisition:
     def measure(self, recipe, output, requested, allowance_ns):
         arguments = LocalAcquisitionOptions(
             output=output, timeout=self.args.timeout, budget_seconds=allowance_ns / 1e9,
-            attempt_limit=1, source_image=self.images["source"], binary=self.output / "prologue",
-            modeling_image=self.images["modeling"],
-        )
+            attempt_limit=1, source_image=self.images["source"], binary=self.binary,
+            )
         recipe.collect(arguments, requested, self.limit, self.processing)
         self.samples.update(recipe.samples(output, self))
 

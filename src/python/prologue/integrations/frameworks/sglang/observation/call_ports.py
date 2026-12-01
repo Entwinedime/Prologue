@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import fields, is_dataclass
@@ -11,6 +10,7 @@ from typing import Any
 
 import torch
 
+from prologue.common.io import decode_json
 from prologue.common.observation import SemanticCapture
 from prologue.integrations.bindings import platform_domain
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
@@ -32,7 +32,7 @@ class LocalModel:
         )
         resolve(symbols().set_global_server_args_for_scheduler)(self.args)
         self.config = resolve(symbols().model_config).from_server_args(self.args)
-        self.document = json.loads(self.config.hf_config.to_json_string(use_diff=False))
+        self.document = decode_json(self.config.hf_config.to_json_string(use_diff=False))
         self.matches = self.document == impl["model"] and str(self.config.dtype) == impl["dtype"]
 
 
@@ -88,7 +88,14 @@ class NativeCallObservation:
                 with self.request_state.record() as accesses:
                     yield call
 
-                for key, identities in accesses.bindings(self.aliases).items():
+                bindings = accesses.bindings(self.aliases)
+                if bindings:
+                    call.record.setdefault("state_slots", []).extend([
+                        {"owner_scope": call.identity, "state_domain": "local",
+                         "slot_name": f"slot:{field}", "permissions": ["read", "write"]}
+                        for field in self.request_state.fields
+                    ])
+                for key, identities in bindings.items():
                     field, mode = key.split("/")
                     call.record["work"][key] = identities
                     call.record.setdefault("state_accesses", []).append({
@@ -230,6 +237,11 @@ class AttentionCachePorts:
         if direction == "output" and not self.writes:
             return
 
+        if direction == "input":
+            call.record.setdefault("state_slots", []).append({
+                "owner_scope": call.identity, "state_domain": "local",
+                "slot_name": f"kv:{self.layer}", "permissions": ["read", "write"] if self.writes else ["read"],
+            })
         members = call.record["work"]["members"]
         call.record.setdefault("state_accesses", []).append(
             {

@@ -1,16 +1,11 @@
 """Local JSON framing shared by core transport and native worker call interfaces."""
 
-import json
 import os
 from typing import BinaryIO
 
-try:
-    from orjson import dumps, loads
-except ImportError:
-    loads = json.loads
+from prologue.common.io import decode_json, encode_json
 
-    def dumps(value):
-        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 class ControlPeer:
@@ -28,11 +23,16 @@ class ControlPeer:
             if not data:
                 raise EOFError("Core execution disconnected")
             self.buffer += data
+            if self.buffer.find(b"\n", 0, MAX_FRAME_BYTES + 1) < 0 and len(self.buffer) > MAX_FRAME_BYTES:
+                raise ValueError("control frame exceeds byte budget")
         line, self.buffer = self.buffer.split(b"\n", 1)
-        return loads(line)
+        return decode_json(line, limit=MAX_FRAME_BYTES)
 
     def send(self, message) -> None:
-        self.writer.write(dumps(message) + b"\n")
+        frame = encode_json(message).encode("utf-8")
+        if len(frame) > MAX_FRAME_BYTES:
+            raise ValueError("control frame exceeds byte budget")
+        self.writer.write(frame + b"\n")
         self.writer.flush()
 
     def call(self, kind: str, **parameters):

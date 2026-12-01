@@ -7,27 +7,27 @@
 #include <variant>
 #include <vector>
 
-#include <nlohmann/json_fwd.hpp>
+#include "core/contracts/json.hpp"
 
 namespace prologue {
 
 using Parameters = std::map<std::string, std::int64_t>;
 
-Parameters read_parameters(const nlohmann::json & source);
+Parameters read_parameters(const StructuredValue & source);
 
 struct ExpressionOperator;
 
 // The same checked expressions bind both observed and projected geometry.
 class Expression {
 public:
-    static Expression read(const nlohmann::json & value);
+    static Expression read(const StructuredValue & value);
 
     std::int64_t evaluate(const Parameters & parameters) const;
     bool parameterized() const;
     std::set<std::string> variables() const;
     Expression substitute(const std::map<std::string, Expression> & expressions) const;
-    nlohmann::json document() const;
-    nlohmann::json document(const std::map<std::string, Expression> & arguments) const;
+    StructuredValue document() const;
+    StructuredValue document(const std::map<std::string, Expression> & arguments) const;
 
 private:
     struct Operation {

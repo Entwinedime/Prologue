@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 
 from prologue.common.cost import WorkCatalog
+from prologue.common.io import read_json
 from prologue.common.workload import ExpertRoutes, WorkloadContent
 from prologue.integrations.bindings import platform_domain
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
@@ -312,7 +312,7 @@ class AttentionCatalog:
     @classmethod
     def extract(cls, source, work, rank, identities, runner, task_reader):
         catalog = WorkCatalog(work / f"{rank}-graph.json", identities)
-        facts = json.loads((work / f"{rank}-facts.json").read_bytes())
+        facts = read_json(work / f"{rank}-facts.json")
         return cls.from_catalog(source, work / f"{rank}-sdk/trace.json", rank, catalog, facts, runner, task_reader)
 
     @staticmethod

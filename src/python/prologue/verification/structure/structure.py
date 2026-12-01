@@ -7,7 +7,7 @@ from time import monotonic_ns
 
 from prologue.common.io import read_json
 from prologue.host.libraries.release import LibraryRelease
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 from prologue.host.workflow.options import PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
 from prologue.verification.core.source import ProductionEvidence
@@ -45,7 +45,6 @@ class StructureVerification(VerificationRun):
             output=prediction,
             timeout=args.timeout,
             binary=args.binary,
-            modeling_image=args.modeling_image,
             control_image=args.control_image,
             execution_inputs=timing / "execution-inputs.json",
             execution_trace=True,
@@ -143,7 +142,7 @@ class StructureVerification(VerificationRun):
         started = monotonic_ns()
         with TemporaryDirectory(prefix=".action-layouts-", dir=self.output) as temporary:
             layouts = Path(temporary)
-            modeling = ModelingProcess(args.binary, args.modeling_image, args.timeout)
+            modeling = NativeEngineRunner(args.binary, args.timeout)
             try:
                 for rank in reference.sources:
                     modeling.run_model(

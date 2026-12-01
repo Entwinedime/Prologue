@@ -10,9 +10,10 @@ from prologue.common.io import discard_path, read_json, write_json
 from prologue.common.observation import CapturedWorkers
 from prologue.host.acquisition.adapters import ProductionAdapter
 from prologue.host.acquisition.options import ProductionOptions
-from prologue.host.runtime.docker import DockerImage, OwnedContainers
+from prologue.host.runtime.docker import STARTUP_TIMEOUT, TERM_GRACE, DockerImage, OwnedContainers, run_container
 from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage
-from prologue.host.runtime.workspace import BinarySnapshot, TaskWorkspace, file_lock
+from prologue.host.runtime.native import NativeEngineRunner, configure_binary
+from prologue.host.runtime.workspace import TaskWorkspace, file_lock
 
 
 class CaptureProduction:
@@ -30,7 +31,7 @@ class CaptureProduction:
         self.operation_limit = limit if limit is not None else OperationLimit()
         self.output = arguments.output.resolve()
         self.capture = recording.source
-        self.binary = arguments.binary.resolve(strict=True)
+        self.binary = configure_binary(arguments.binary).absolute()
         self.lock, self.cancelled = Lock(), Event()
 
         if self.output.is_relative_to(recording.directory):
@@ -49,14 +50,13 @@ class CaptureProduction:
 
         if not self.ranks:
             raise ValueError("source production requires at least one profiled worker")
-        images = {}
-        for role, image in (("source", arguments.source_image), ("modeling", arguments.modeling_image)):
-            images[role] = DockerImage.inspect(image)
+        image = DockerImage.inspect(arguments.source_image)
 
-        if adapter.image_revision(images["source"]) != capture["framework_revision"]:
+        if adapter.image_revision(image) != capture["framework_revision"]:
             raise ValueError("source postprocessing image differs from the captured framework revision")
         self.inputs = {"capture_path": str(self.capture), "capture": capture, "native_image": recording.inputs["image"],
-                       "images": {role: image["Id"] for role, image in images.items()},
+                       "images": {"source": image["Id"]},
+                       "engine_sha256": NativeEngineRunner(self.binary, 30).sha256,
                        "product": arguments.product, "keep_intermediates": arguments.keep_intermediates}
 
     def publish_state(self) -> None:
@@ -84,15 +84,13 @@ class CaptureProduction:
                     discard_path(path)
 
     def prepare(self) -> None:
-        snapshot = BinarySnapshot(self.binary)
         with TaskWorkspace(self.output).initialize("production.json") as draft:
             if draft is not None:
                 for name in ("inputs", "work", "logs"):
                     (draft / name).mkdir()
-                snapshot.copy_to(draft / "inputs/prologue")
 
                 if self.arguments.product == "templates":
-                    templates = [f"/production/work/{rank}-templates.json" for rank in self.ranks]
+                    templates = [str(self.output / f"work/{rank}-templates.json") for rank in self.ranks]
                     write_json(draft / "inputs/templates.json", templates)
                 if self.sampling_input:
                     write_json(draft / "inputs/sampling.json", self.sampling_input)
@@ -105,14 +103,13 @@ class CaptureProduction:
         self.state = read_json(self.output / "production.json")
         if self.state["inputs"] != self.inputs:
             raise ValueError("production inputs changed; use a new output directory")
-        snapshot.check(self.output / "inputs/prologue")
 
         running = self.state["running"] or {}
         if "container" in running:
             running = {running["step"]: running}
 
         if running:
-            OwnedContainers(step["container"] for step in running.values()).close()
+            OwnedContainers(step["container"] for step in running.values() if step["container"]).close()
             for step in running.values():
                 discard_path(self.output / step["output"])
 
@@ -134,15 +131,16 @@ class CaptureProduction:
             raise AllowanceExhausted("cumulative postprocessing budget exhausted")
         return remaining / 1_000_000_000
 
-    def create(self, container, image, command, log):
+    def create(self, container, image, command, log, soft_timeout):
         # Creation completes before the cancellable attach so cleanup can find the owned container.
         subprocess.run([
-            "docker", "create", "--rm", "--init", "--runtime", "runc", "--network", "none",
+            "docker", "create", "--init", "--runtime", "runc", "--network", "none",
             "--name", container, "--entrypoint", "/usr/bin/timeout", "-e", "LD_PRELOAD=",
             "--mount", f"type=bind,src={self.capture},dst=/source,readonly",
             "--mount", f"type=bind,src={self.output},dst=/production",
-            self.inputs["images"][image], "--signal=KILL", f"{self.remaining()}s", *command,
-        ], stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=self.remaining())
+            self.inputs["images"][image], f"--kill-after={TERM_GRACE:g}s", "--signal=TERM",
+            f"{soft_timeout}s", *command,
+        ], stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=STARTUP_TIMEOUT)
 
     def step(self, name: str, output: str, image: str, command: list[str]) -> None:
         path = self.output / output
@@ -153,7 +151,7 @@ class CaptureProduction:
                 return
 
             self.remaining()
-            container = f"prologue-produce-{uuid4().hex}"
+            container = f"prologue-produce-{uuid4().hex}" if image == "source" else None
             self.state["attempts"] += 1
             log = self.output / "logs" / f"{self.state['attempts']:03d}-{name}.log"
             self.state["running"][name] = {"container": container, "output": output}
@@ -163,9 +161,18 @@ class CaptureProduction:
         try:
             self.operation_limit.check()
             with log.open("x") as stream:
-                self.create(container, image, command, stream)
-                attach = ["docker", "start", "--attach", container]
-                code = self.operation_limit.run(attach, stream, self.remaining(), cancelled=self.cancelled)
+                if container is None:
+                    runner = NativeEngineRunner(
+                        self.binary, self.remaining(), expected_sha256=self.inputs["engine_sha256"],
+                    )
+                    with runner.start(*command, stdout=stream, stderr=subprocess.STDOUT) as process:
+                        code = self.operation_limit.wait(process, runner.deadline, self.cancelled)
+                else:
+                    soft_timeout = self.remaining()
+                    self.create(container, image, command, stream, soft_timeout)
+                    code = run_container(
+                        container, self.operation_limit, stream, soft_timeout, cancelled=self.cancelled,
+                    )
                 if code:
                     raise subprocess.CalledProcessError(code, command)
 
@@ -173,7 +180,8 @@ class CaptureProduction:
                 raise FileNotFoundError(f"production command did not publish {output}")
             succeeded = True
         finally:
-            OwnedContainers([container]).close()
+            if container is not None:
+                OwnedContainers([container]).close()
             if not succeeded:
                 discard_path(path)
 
@@ -203,14 +211,14 @@ class CaptureProduction:
                                              evidence=evidence)
             self.step(f"{rank}-interpret", facts, "source", command)
 
-        self.step(f"{rank}-project", graph, "modeling", [
-            "/production/inputs/prologue", "project", f"/production/{facts}", f"/production/{graph}",
+        self.step(f"{rank}-project", graph, "native", [
+            "project", self.output / facts, self.output / graph,
             *(["--evidence"] if evidence else []),
         ])
 
         if templates:
-            self.step(f"{rank}-templates", template, "modeling", [
-                "/production/inputs/prologue", "templates", f"/production/{graph}", f"/production/{template}",
+            self.step(f"{rank}-templates", template, "native", [
+                "templates", self.output / graph, self.output / template,
             ])
 
         if self.sampling_input:
@@ -218,12 +226,11 @@ class CaptureProduction:
             self.step(
                 f"{rank}-work",
                 identities,
-                "modeling",
+                "native",
                 [
-                    "/production/inputs/prologue",
                     "work-identities",
-                    f"/production/{graph}",
-                    f"/production/{identities}",
+                    self.output / graph,
+                    self.output / identities,
                 ],
             )
             cuts = f"sampling/{rank}.json"
@@ -253,9 +260,9 @@ class CaptureProduction:
 
         self.project_ranks(templates=templates)
         if templates:
-            self.step("link-templates", "assets", "modeling", [
-                "/production/inputs/prologue", "link-templates",
-                "/production/inputs/templates.json", "/production/assets",
+            self.step("link-templates", "assets", "native", [
+                "link-templates",
+                self.output / "inputs/templates.json", self.output / "assets",
             ])
 
     def publish(self, templates):

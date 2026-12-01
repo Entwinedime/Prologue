@@ -18,7 +18,7 @@ class CaptureOptions:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class QualificationOptions:
     binary: Path | None
-    modeling_image: str
+
     timeout: float
     structure_session: Sequence[Path] = ()
 
@@ -26,7 +26,7 @@ class QualificationOptions:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LocalAcquisitionOptions(CaptureOptions):
     binary: Path | None
-    modeling_image: str
+
     structure_session: Sequence[Path] = ()
     storage_bytes: int | None = None
     card_budget_ns: int | None = None
@@ -38,7 +38,7 @@ class ProductionOptions:
     output: Path
     binary: Path
     source_image: str
-    modeling_image: str
+
     product: str
     budget_seconds: float
     keep_intermediates: bool
@@ -48,7 +48,7 @@ class ProductionOptions:
 class FitCostsOptions:
     output: Path
     binary: Path | None
-    modeling_image: str
+
     timeout: float
     samples: dict[Path, dict]
     gap: Sequence[Path]
@@ -61,7 +61,7 @@ class CostAcquisitionOptions:
     output: Path
     binary: Path
     source_image: str
-    modeling_image: str
+
     timeout: float
     storage_bytes: int
     native_budget_seconds: float

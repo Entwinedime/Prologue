@@ -23,7 +23,6 @@ RUN apt-get update \
         git \
         jq \
         less \
-        libssl-dev \
         locales \
         lld \
         make \
@@ -31,6 +30,8 @@ RUN apt-get update \
         nlohmann-json3-dev \
         pkg-config \
         python3 \
+        python3-scipy \
+        python3-sympy \
         python3-pip \
         python3-venv \
         python3-yaml \

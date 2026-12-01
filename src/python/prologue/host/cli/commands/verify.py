@@ -5,7 +5,7 @@ from pathlib import Path
 from prologue.host.acquisition.options import QualificationOptions
 from prologue.host.acquisition.recording import SessionCapture
 from prologue.host.cli.arguments import command, control, modeling, paths, timeout
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 from prologue.verification.autonomous.autonomous import AutonomousVerification
 from prologue.verification.autonomous.latency_metrics import compare_publications
 from prologue.verification.autonomous.schedule import compare_schedule
@@ -119,8 +119,8 @@ def check_envelope(args):
 
 def local_source(args):
     recording = SessionCapture(args.from_session)
-    model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
-    options = QualificationOptions(binary=args.binary, modeling_image=args.modeling_image, timeout=args.timeout)
+    model = NativeEngineRunner(args.binary, args.timeout)
+    options = QualificationOptions(binary=args.binary, timeout=args.timeout)
     acquisition = args.adapters.native.local_acquisition(args.release, options)
     return LocalTemplateEvidence(recording, args.release, model, acquisition.template_resources).run(args.output)
 

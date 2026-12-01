@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/contracts/serving.hpp"
 #include "core/serving/resources/service.hpp"
 

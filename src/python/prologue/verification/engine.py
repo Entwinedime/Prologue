@@ -3,7 +3,7 @@
 import json
 from collections import Counter, defaultdict
 
-from prologue.common.io import read_json, write_json
+from prologue.common.io import MAX_JSON_BYTES, canonical_utf8, decode_json, read_json, write_json
 
 
 class FindingLedger:
@@ -61,34 +61,84 @@ class TraceReader:
         return read_json(graphs / f"{rank}-graph.json"), read_json(capture / f"rank-{rank}.json")
 
     def __iter__(self):
-        contexts = ContextValues()
+        contexts = TraceContexts()
         self.complete = False
         self.terminal_records = 0
 
         with self.path.open("rb") as stream:
-            for line in stream:
-
-                # A killed writer may leave an unterminated record after the last usable prefix.
+            while line := stream.readline(MAX_JSON_BYTES + 1):
+                if self.complete:
+                    raise ValueError("execution trace continues after its end record")
                 if not line.endswith(b"\n"):
-                    self.complete = False
-                    return
+                    raise ValueError("execution trace has an incomplete record")
 
-                row = json.loads(line)
+                row = decode_json(line[:-1])
                 kind = row["kind"]
-                self.complete = kind == "end"
-                self.terminal_records += self.complete
-
-                if kind == "context_value":
+                if kind == "context_def":
                     contexts.declare(row)
                     continue
+                if kind == "context_retire":
+                    contexts.retire(row)
+                    continue
+                if kind not in {
+                    "graph", "rejected_layout", "edge", "activation", "completion", "boundary_time",
+                    "logical_boundary", "resources", "resource", "condition_used", "action_values",
+                    "native_protocol", "state_query", "completion_read", "notification_declared",
+                    "notification_ready", "input_read", "state_binding", "binding", "end",
+                }:
+                    raise ValueError(f"unknown execution trace record kind: {kind}")
 
-                if kind == "graph":
+                if kind in {"graph", "rejected_layout"}:
                     for scope in row["graph"]["scopes"]:
-                        scope["work"] = contexts.decode(scope["work"])
+                        scope["work"] = ContextValues.transform(scope["work"], contexts.resolve)
                 elif kind == "input_read":
-                    row["identity"] = contexts.decode(row["identity"])
+                    row["identity"] = ContextValues.transform(row["identity"], contexts.resolve)
 
+                self.complete = kind == "end"
+                if self.complete and row.keys() != {"kind"}:
+                    raise ValueError("execution trace end record has extra fields")
+                self.terminal_records = int(self.complete)
                 yield row
+
+        if not self.complete:
+            raise ValueError("execution trace requires an end record")
+
+
+class TraceContexts:
+    MAX_ENTRIES = 4096
+    MAX_BYTES = 8 * 1024 * 1024
+
+    def __init__(self):
+        self.active = {}
+        self.last_id = -1
+        self.generation = 0
+        self.active_bytes = 0
+
+    def declare(self, row):
+        identity, generation, value = row["id"], row["generation"], row["value"]
+        if (row.keys() != {"kind", "id", "generation", "value"} or type(identity) is not int
+                or identity <= self.last_id or type(generation) is not int or generation != self.generation):
+            raise ValueError("invalid or duplicate execution trace context definition")
+        size = len(canonical_utf8(value))
+        if len(self.active) >= self.MAX_ENTRIES or size > self.MAX_BYTES - self.active_bytes:
+            raise ValueError("execution trace context generation exceeds its budget")
+        self.active[identity] = value
+        self.active_bytes += size
+        self.last_id = identity
+
+    def retire(self, row):
+        generation = row["generation"]
+        if row.keys() != {"kind", "generation"} or type(generation) is not int or generation != self.generation:
+            raise ValueError("invalid execution trace context retirement")
+        self.active.clear()
+        self.active_bytes = 0
+        self.generation += 1
+
+    def resolve(self, reference):
+        if (not isinstance(reference, dict) or reference.keys() != {"context_ref"}
+                or type(reference["context_ref"]) is not int or reference["context_ref"] not in self.active):
+            raise ValueError("execution trace refers to an invalid, undefined or retired context")
+        return self.active[reference["context_ref"]]
 
 
 class ReportBuilder:
@@ -145,12 +195,7 @@ class ContextValues:
         return self.indices[key]
 
     def encode(self, frame):
-        return self.transform(frame, self.intern)
-
-    def declare(self, record):
-        if type(record["index"]) is not int or record["index"] != len(self.values):
-            raise ValueError("execution trace context values must be declared in reference order")
-        self.values.append(record["value"])
+        return self.transform(frame, lambda value: {"context_ref": self.intern(value)})
 
     def resolve(self, index):
         if type(index) is not int or not 0 <= index < len(self.values):
@@ -158,7 +203,12 @@ class ContextValues:
         return self.values[index]
 
     def decode(self, frame):
-        return self.transform(frame, self.resolve)
+        def resolve(reference):
+            if not isinstance(reference, dict) or reference.keys() != {"context_ref"}:
+                raise ValueError("invalid execution context reference")
+            return self.resolve(reference["context_ref"])
+
+        return self.transform(frame, resolve)
 
 
 class BoundarySignature:
@@ -168,9 +218,9 @@ class BoundarySignature:
     def explain_work(self, group):
         resource, work = group
         signature, count = min(work)
-        scope, kind, *masks = signature
+        scope, kind, repeat_count, *masks = signature
         result = {"resource": resource, "work_count": sum(count for _, count in work),
-                  "example": {"scope": scope, "kind": kind, "count": count}}
+                  "example": {"scope": scope, "kind": kind, "repeat_count": repeat_count, "count": count}}
         for field, mask in zip(("before_start", "before_finish", "after_start", "after_finish"), masks, strict=True):
             result["example"][field] = {"count": mask.bit_count(), "examples": self.labels(mask, 3)}
         return result
@@ -273,7 +323,7 @@ class CausalIndex:
     @classmethod
     def observed(cls, graph):
         result = cls()
-        result.add_events(range(len(graph["events"])))
+        result.add_events(event["id"] for event in graph["events"])
         for edge in graph["edges"]:
             result.connect(edge["source"], edge["target"], edge["kind"])
         for work in graph["work"]:
@@ -352,11 +402,12 @@ class CausalIndex:
 
         boundaries = {name: before[position - begin] for name, position in zip(names, anchors, strict=True)}
         placement = defaultdict(Counter)
-        for (scope, kind, resource), start, finish in work:
+        for (scope, kind, resource, repeat_count), start, finish in work:
             placement[resource][
                 (
                     scope,
                     kind,
+                    repeat_count,
                     before[start - begin],
                     before[finish - begin],
                     after[start - begin],

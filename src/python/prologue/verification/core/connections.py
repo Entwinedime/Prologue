@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.device_communication import CommunicationEvidence
+from prologue.verification.core.graph_ids import by_id, root_scope
 from prologue.verification.engine import FindingLedger
 
 
@@ -24,9 +25,10 @@ class Connections:
 
     def native(self, contents, raw, rank, instance, dependencies, identities):
         graph, owners = contents.graph, {}
-        native_events = range(len(graph["events"]))
+        native_events = {event: event for event in contents.event_by_id}
         endpoints = []
         metadata = {}
+        raw_scopes = {scope["id"]: scope for scope in raw["scopes"]}
 
         for record in raw.get("action_values", ()):
             if "collective" not in record["values"]:
@@ -35,8 +37,8 @@ class Connections:
 
             if (
                 type(index) is not int
-                or not 0 < index < len(raw["scopes"])
-                or raw["scopes"][index]["role"] != "metadata_collective"
+                or index not in raw_scopes
+                or raw_scopes[index]["role"] != "metadata_collective"
             ):
                 raise ValueError("metadata evidence requires a unique observed collective")
 
@@ -45,8 +47,8 @@ class Connections:
                 raise ValueError("metadata collective has competing native observations")
             metadata[index] = record["values"]["collective"]
 
-        for root, scope in enumerate(graph["scopes"]):
-            if not ActionIdentity.selected(root, scope):
+        for root, scope in contents.scope_by_id.items():
+            if not ActionIdentity.selected(scope, contents.root):
                 continue
             identity = identities[root]
             key = (identity["group"], root)
@@ -61,7 +63,7 @@ class Connections:
         # The writing child and the scope exporting its value need not be the same scope.
         exports = defaultdict(list)
         for index, (key, path, _) in owners.items():
-            for port in graph["scopes"][index]["ports"]:
+            for port in by_id(graph["scopes"], index)["ports"]:
                 if port["use"] != "data" or port["direction"] != "output":
                     continue
                 tensor = port["tensor"]
@@ -73,7 +75,7 @@ class Connections:
                     )
 
         for index, (key, path, identity) in owners.items():
-            scope = graph["scopes"][index]
+            scope = by_id(graph["scopes"], index)
             for port in scope["ports"]:
                 if port["use"] != "data" or port["direction"] != "input" or 0 in port["tensor"]["shape"]:
                     continue
@@ -129,9 +131,9 @@ class Connections:
         # Native handles or declared scope boundaries identify producers independently of projected signal names.
         signals, inputs = defaultdict(set), []
         for index, (key, path, identity) in owners.items():
-            projected = {(port["name"], port["direction"]): port for port in graph["scopes"][index]["ports"]}
-            origins = graph["scopes"][index]["bindings"]["source_scopes"]
-            native_ports = (port for origin in origins for port in raw["scopes"][origin]["ports"])
+            projected = {(port["name"], port["direction"]): port for port in by_id(graph["scopes"], index)["ports"]}
+            origins = by_id(graph["scopes"], index)["bindings"]["source_scopes"]
+            native_ports = (port for origin in origins for port in by_id(raw["scopes"], origin)["ports"])
 
             for port in native_ports:
                 if port["use"] != "signal":
@@ -173,12 +175,12 @@ class Connections:
             self.signal_inputs[label] = producers, identity
 
     def predicted(self, contents, identity, events, key):
-        graph, paths = contents.graph, contents.paths(0)
+        graph, paths = contents.graph, contents.paths(contents.root)
         group = identity["group"]
         self.communication.begin_action(graph, identity, events, key)
 
         for index, path in paths.items():
-            scope = graph["scopes"][index]
+            scope = by_id(graph["scopes"], index)
             if scope["role"] == "query" and scope["work"]["context"]["query"] == "event":
                 returned = next(port["event"] for port in scope["ports"] if port["name"] == "call.return")
                 self.query_consumers[events[returned]] = (key, path, "query", "completion"), identity
@@ -214,7 +216,7 @@ class Connections:
                 self.reads[label] = producer, output, identity
 
         # Only root exports cross an invocation boundary; internal or pass-through ports cannot replace the producer.
-        for port in graph["scopes"][0]["ports"]:
+        for port in root_scope(graph)["ports"]:
             if port["use"] != "data" or port["direction"] != "output":
                 continue
             tensor = port["tensor"]

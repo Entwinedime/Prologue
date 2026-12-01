@@ -1,11 +1,10 @@
 """Publish selected service models in the domains that supplied their training evidence."""
 
-import json
 from collections import defaultdict
 from itertools import chain
 
 from prologue.common.cost import cost_identity
-from prologue.common.io import write_json
+from prologue.common.io import decode_json, read_json, write_json
 from prologue.host.performance.registry import service_models
 
 
@@ -61,7 +60,7 @@ class DomainCosts:
     def document(self):
         accepted, unresolved = [], []
         for (definition, interval, phase, transport), rows in sorted(self.groups.items()):
-            operand = json.loads(transport) if transport else None
+            operand = decode_json(transport) if transport else None
             rows = self.select_observations(definition, interval, rows)
             model = service_models.fit(self.definitions[definition], interval, rows, operand)
             if operand is not None:
@@ -123,7 +122,7 @@ class FittedCosts:
             write_json(directory / "costs.json", FittedCosts({}, []).document(), replace=False)
             return
 
-        fitted = json.loads(asset.read_bytes())
+        fitted = read_json(asset)
         origins = fitted["sample_recordings"]
         names = {}
         (directory / "samples").mkdir(parents=True)
@@ -134,7 +133,7 @@ class FittedCosts:
             path = asset.parent / name
             content = path.read_bytes()
 
-            if json.loads(content).get("native_recordings", []) != recordings:
+            if decode_json(content).get("native_recordings", []) != recordings:
                 raise ValueError(f"fitted model and sample disagree about the native recordings: {path}")
             relative = f"samples/{index}.json"
             (directory / relative).write_bytes(content)

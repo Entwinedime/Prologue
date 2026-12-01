@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from prologue.verification.core.graph_ids import root_scope, trace_event_ids
 from prologue.verification.core.pd_polling import PdPollingEvidence
 from prologue.verification.core.protocol import PdStateEvidence
 from prologue.verification.engine import CausalIndex
@@ -187,7 +188,8 @@ class PdPredictionEvidence:
 
     def graph(self, record, groups):
         graph = record["graph"]
-        root = graph["scopes"][0]
+        event_ids = trace_event_ids(record)
+        root = root_scope(graph)
         if root["role"] == "kv_reservation":
             context = root["work"]["context"]
             publisher = groups[root["work"]["rank"]]
@@ -200,7 +202,7 @@ class PdPredictionEvidence:
             if (key in self.reservation_events or port["event"] != entered
                     or port["use"] != "signal" or port["direction"] != "output"):
                 raise ValueError(f"PD reservation has no unique send-entry signal: {key}")
-            self.reservation_events[key] = record["event_ids"][entered]
+            self.reservation_events[key] = event_ids[entered]
             return
 
         effects = defaultdict(set)
@@ -231,7 +233,7 @@ class PdPredictionEvidence:
             covered = {finish for finish in effects if dependencies.reaches(finish, port["event"])}
             if not covered:
                 continue
-            event = record["event_ids"][port["event"]]
+            event = event_ids[port["event"]]
             producers = set()
 
             for target, request, kind in set().union(*(effects[finish] for finish in covered)):

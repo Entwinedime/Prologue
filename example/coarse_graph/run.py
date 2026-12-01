@@ -1,8 +1,10 @@
 """Launch the formal exploration task with the repository example inputs."""
 
 import argparse
+import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,33 +54,30 @@ def main():
     parser.add_argument("--input", type=Path, default=Path(__file__).with_name("input.json"))
     parser.add_argument("--libraries", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--binary", type=Path, default=repository / "build/coarse-graph/prologue")
-    parser.add_argument("--modeling-image", default="prologue-modeling:ubuntu24.04")
+    parser.add_argument("--binary", type=Path)
     parser.add_argument("--control-image", default="prologue-control:ubuntu22.04")
     options, remaining = parser.parse_known_args()
-    images = {"control": options.control_image, "modeling": options.modeling_image}
-    commands = TaskCommands(repository, images)
+    images = {"control": options.control_image}
+    command = [sys.executable, "-m", "prologue", "predict", "explore"]
+    environment = os.environ | {"PYTHONPATH": str(repository / "src/python"), "PYTHONDONTWRITEBYTECODE": "1"}
     if "--help" in remaining or "-h" in remaining:
-        raise SystemExit(subprocess.call(commands.command("predict", "explore", "--help", files=())))
+        raise SystemExit(subprocess.call([*command, "--help"], env=environment))
     if options.libraries is None:
         parser.error("--libraries is required")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     output = (options.output or repository / "data" / f"{stamp}_exploration").resolve()
     libraries = options.libraries.resolve()
-    source, binary = options.input.resolve(strict=True), options.binary.resolve(strict=True)
+    source = options.input.resolve(strict=True)
     if output.is_relative_to(libraries) or libraries.is_relative_to(output):
         parser.error("exploration output and published libraries must be separate")
-    output.mkdir(parents=True, exist_ok=True)
-    files = [(source, True), (binary, True), (output, False)]
-    if libraries.exists():
-        files.append((libraries, True))
-
-    command = commands.command(
-        "predict", "explore", "--input", source, "--libraries", libraries, "--output", output, "--binary", binary,
-        "--modeling-image", images["modeling"], "--control-image", images["control"], *remaining, files=files,
-    )
-    raise SystemExit(subprocess.call(command))
+    command.extend(str(value) for value in (
+        "--input", source, "--libraries", libraries, "--output", output,
+        "--control-image", images["control"], *remaining,
+    ))
+    if options.binary is not None:
+        command.extend(("--binary", str(options.binary.absolute())))
+    raise SystemExit(subprocess.call(command, env=environment))
 
 
 if __name__ == "__main__":

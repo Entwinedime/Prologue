@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 
 from prologue.verification.core.action_identity import ActionIdentity
+from prologue.verification.core.graph_ids import by_id, root_scope, trace_event_ids
 from prologue.verification.engine import FindingLedger
 
 
@@ -57,12 +58,13 @@ class StateValueComparison:
                 raise ValueError("state value observation has no unique native scope")
             values[scope] = record["values"]["state"]
 
-        declarations = {raw["scopes"][index]["parent"]: set()
-                        for index in values if raw["scopes"][index]["role"] == "segment"}
-        if any(raw["scopes"][parent]["role"] != "invocation" for parent in declarations):
+        declarations = {by_id(raw["scopes"], index)["parent"]: set()
+                        for index in values if by_id(raw["scopes"], index)["role"] == "segment"}
+        if any(by_id(raw["scopes"], parent)["role"] != "invocation" for parent in declarations):
             raise ValueError("state segment has no native invocation envelope")
 
-        for index, scope in enumerate(raw["scopes"]):
+        for scope in raw["scopes"]:
+            index = scope["id"]
             parent = scope["parent"]
             if index not in values and (scope["role"] != "segment" or parent not in declarations):
                 continue
@@ -108,15 +110,17 @@ class StateValueComparison:
     def observe(self, row):
         if row["kind"] == "graph":
             graph = row["graph"]
-            root = graph["scopes"][0]
-            group = self.groups[graph["resources"][0]["rank"]]
+            root = root_scope(graph)
+            entered = next(port["event"] for port in root["ports"] if port["name"] == "call.enter")
+            lane = by_id(graph["events"], entered)["resource"]
+            group = self.groups[by_id(graph["resources"], lane)["rank"]]
             declared = self.declared((scope["slot_accesses"] for scope in graph["scopes"]), group)
             declared = self.invocation_fields(group, root, declared)
 
             if not any(field == "metadata" for field, _, _ in declared):
                 return
             boundary = next(port["event"] for port in root["ports"] if port["name"] == "call.return")
-            self.returns[row["event_ids"][boundary]] = {"group": group, "declared": declared, "completed": None}
+            self.returns[trace_event_ids(row)[boundary]] = {"group": group, "declared": declared, "completed": None}
         elif row["kind"] == "completion" and row["event"] in self.returns:
             self.returns[row["event"]]["completed"] = row["time_ns"]
         elif row["kind"] == "action_values" and "state" in row["values"]:
@@ -211,8 +215,10 @@ class ActionResults:
         self.counts = Counter()
 
     def source(self, raw, group, mode, source_ids):
-        for index, scope in enumerate(raw["scopes"]):
-            if not ActionIdentity.selected(index, scope):
+        root = root_scope(raw)["id"]
+        for scope in raw["scopes"]:
+            index = scope["id"]
+            if not ActionIdentity.selected(scope, root):
                 continue
 
             # Prefill's sender acknowledges transfer; Decode publishes the user's serving response.
@@ -224,11 +230,12 @@ class ActionResults:
             self.requests = [request["id"] for request in row["requests"]]
         elif row["kind"] == "graph":
             graph = row["graph"]
-            ports = {port["name"]: port for port in graph["scopes"][0]["ports"]}
+            ports = {port["name"]: port for port in root_scope(graph)["ports"]}
             entered, returned = (ports[name]["event"] for name in ("call.enter", "call.return"))
-            group = self.groups[graph["resources"][graph["events"][returned]["resource"]]["rank"]]
-            self.returns[row["event_ids"][returned]] = {
-                "key": (group, row["event_ids"][entered]), "completed_ns": None,
+            group = self.groups[by_id(graph["resources"], by_id(graph["events"], returned)["resource"])["rank"]]
+            event_ids = trace_event_ids(row)
+            self.returns[event_ids[returned]] = {
+                "key": (group, event_ids[entered]), "completed_ns": None,
             }
         elif row["kind"] == "completion" and row["event"] in self.returns:
             self.returns[row["event"]]["completed_ns"] = row["time_ns"]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
@@ -10,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace, DeviceTask
 from prologue.integrations.platforms.ascend.runtime.sampling import AscendExport
 from prologue.integrations.platforms.ascend.trace_store import (
@@ -475,7 +474,7 @@ class ScopedTasks:
 
     @classmethod
     def source(cls, capture, trace, rank, catalog, scopes, facts):
-        native = json.loads((capture / f"rank-{rank}.json").read_text())
+        native = read_json(capture / f"rank-{rank}.json")
         profile, = (capture / "native" / f"rank-{rank}").glob("*_ascend_pt")
         source = AscendTrace(profile, capture / "runtime", native, trace)
         tasks = {(command.stream, command.begin, command.end): cls.identity(command.source.record)
@@ -599,10 +598,10 @@ class ScopedTasks:
 
     @classmethod
     def publish(cls, directory):
-        manifest = json.loads((directory / "capture.json").read_text())
+        manifest = read_json(directory / "capture.json")
         for instance in manifest["instances"]:
             for actor, relative in instance["attention_samples"].items():
                 path = directory / relative
-                record = json.loads(path.read_text())
+                record = read_json(path)
                 cls.export_calls(directory, int(actor), record["calls"])
                 write_json(path, record)

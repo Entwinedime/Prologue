@@ -1,3 +1,6 @@
+#include "core/legacy/json_io.hpp"
+#include "core/contracts/checked_duration.hpp"
+
 #include "core/templates/library.hpp"
 
 #include <algorithm>
@@ -55,6 +58,22 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
     const auto rendezvous = std::ranges::count_if(definition.ports, [](const auto & port) { return port.rendezvous.has_value(); });
     if (rendezvous != (bindings.communication ? 1 : 0)) throw std::invalid_argument("template communication binding differs from its ports");
     for (const auto & name : definition.fixed) bindings.constants.at(name);
+    std::map<std::pair<std::string_view, std::string_view>, const StateSlot *> state_slots;
+    for (const auto & slot : bindings.state_slots) {
+        if (slot.owner_scope != 0 || !state_slots.emplace(std::pair{slot.state_domain, slot.slot_name}, &slot).second)
+            throw DiagnosticError({ErrorCode::invalid_reference, "/frame/state_slots", "invalid owner or duplicate slot"});
+    }
+    const auto require_access = [&](const std::string & domain, const std::string & name, StateAccess access) {
+        const auto declaration = state_slots.find({domain, name});
+        if (declaration == state_slots.end() || !declaration->second->permissions.contains(access))
+            throw DiagnosticError({ErrorCode::invalid_reference, "/frame/state_slots", "undeclared or unauthorized template state access"});
+    };
+    for (std::size_t index = 0; index < definition.kv_accesses.size(); ++index) {
+        const auto & binding = bindings.state.kv[index];
+        require_access(binding.pool, "kv:" + std::to_string(binding.layer), definition.kv_accesses[index].access);
+    }
+    for (std::size_t index = 0; index < definition.slot_accesses.size(); ++index)
+        require_access(bindings.state.slots[index], "slot:" + definition.slot_accesses[index].field, definition.slot_accesses[index].access);
     if (bindings.state_input && bindings.state_input->empty()) throw std::invalid_argument("template state input has no name");
     for (const auto & binding : bindings.state.kv) {
         if (binding.pool.empty() || binding.layer < 0) throw std::invalid_argument("template KV binding requires a pool and nonnegative layer");
@@ -166,6 +185,7 @@ void TemplateDefinition::validate() const {
     }
 
     for (const auto & piece : definition.work) {
+        require_repeat(piece.repeat_count);
         definition.resources.at(piece.resource);
         if (piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary) throw std::invalid_argument("template charges a wait or pure boundary");
         if (piece.copy) {

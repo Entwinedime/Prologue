@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 
+from prologue.verification.core.graph_ids import by_id, trace_event_ids
 from prologue.verification.engine import FindingLedger
 
 
@@ -25,7 +26,7 @@ class StreamSynchronization:
 
         # Trace submission edges name acceptance, not completion or mere insertion of a future command.
         for target, parents in incoming.items():
-            resource = body["resources"][body["events"][target]["resource"]]
+            resource = by_id(body["resources"], by_id(body["events"], target)["resource"])
             if resource["kind"] != "stream":
                 continue
 
@@ -58,7 +59,7 @@ class StreamSynchronization:
                 if "wait" not in port:
                     continue
                 wait = port["wait"]
-                resource = body["resources"][wait["resource"]]
+                resource = by_id(body["resources"], wait["resource"])
                 begin, finish = events[wait["begin"]], events[port["event"]]
                 self.waits[begin].append(((resource["rank"], resource["identity"]), finish))
                 self.declared.add(begin)
@@ -89,7 +90,7 @@ class StreamSynchronization:
     def observe(self, record):
         kind = record["kind"]
         if kind == "graph":
-            self.graph(record["graph"], record["event_ids"])
+            self.graph(record["graph"], trace_event_ids(record))
         elif kind == "activation":
             self.activate(record["event"])
         elif kind == "completion":

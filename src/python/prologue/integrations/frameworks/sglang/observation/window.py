@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.common.observation import ProfileWindow
 from prologue.integrations.bindings import device_runtime
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
@@ -103,7 +102,7 @@ class ObservationWindow:
     def ready(cls, directory: Path, ranks: Iterable[int], phase: str, state: str) -> bool:
         markers = [cls.marker(directory, rank) for rank in ranks]
         return all(
-            path.is_file() and json.loads(path.read_text()) == {"phase": phase, "state": state} for path in markers
+            path.is_file() and read_json(path) == {"phase": phase, "state": state} for path in markers
         )
 
     @classmethod
@@ -138,7 +137,7 @@ class NativeProfiles:
             plans = [directory / "instances" / str(index) / "role-plan.json" for index in range(instances)]
             while not all(path.is_file() for path in plans):
                 time.sleep(0.05)
-            observed = [rank for path in plans for rank in json.loads(path.read_bytes())["observed_roles"]]
+            observed = [rank for path in plans for rank in read_json(path)["observed_roles"]]
         return [ProfileWindow((rank,), replay=True) for rank in observed]
 
     @staticmethod

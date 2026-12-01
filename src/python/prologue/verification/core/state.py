@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from prologue.verification.core.action_identity import ActionIdentity
+from prologue.verification.core.graph_ids import by_id, root_scope
 from prologue.verification.core.state_lifetime import NativePoolHistory, StateLifetimes
 from prologue.verification.engine import FindingLedger
 
@@ -35,19 +36,20 @@ class BindingComparison:
     def observations(self, contents, raw, group):
         graph = contents.graph
         for binding in self.pools[group].history["bindings"]:
-            scope = graph["scopes"][contents.source_ids[binding["scope"]]]
+            scope = by_id(graph["scopes"], contents.source_ids[binding["scope"]])
             events = {port["name"]: port["event"] for port in scope["ports"]}
             window = tuple(
-                graph["evidence"]["events"][events[name]]["time_ns"] for name in ("call.enter", "call.return")
+                contents.event_evidence[events[name]]["time_ns"] for name in ("call.enter", "call.return")
             )
             yield binding, group, window
 
-        for index, scope in enumerate(raw["scopes"]):
+        for scope in raw["scopes"]:
+            index = scope["id"]
             transfer = scope.get("native_transfer")
             if not transfer or transfer["kind"] != "kv":
                 continue
 
-            member, = raw["scopes"][scope["submitted_by"]]["work"]["members"]
+            member, = by_id(raw["scopes"], scope["submitted_by"])["work"]["members"]
             executions = scope["service"]["executions"]
             if not executions:
                 continue
@@ -72,32 +74,31 @@ class BindingComparison:
         self.findings.add("binding_evidence", identity, {"pool": pool, "request": request, "reason": reason})
 
     def observed(self, contents, raw, group, action_identities):
-        graph = contents.graph
         accesses, identities, seen = defaultdict(list), {}, set()
-        for owner, scope in enumerate(graph["scopes"]):
-            if not ActionIdentity.selected(owner, scope):
+        for owner, scope in contents.scope_by_id.items():
+            if not ActionIdentity.selected(scope, contents.root):
                 continue
             identity = action_identities[owner]
             key = (group, owner)
             identities[key] = identity
 
             for index in contents.paths(owner):
-                for access in graph["scopes"][index]["kv_accesses"]:
+                for access in contents.scope_by_id[index]["kv_accesses"]:
                     pool = contents.pool(access["pool"], group)
                     for region in access["regions"]:
                         accesses[key, pool, region["request"]].append((region["begin"], region["end"]))
 
         for binding, pool, window in self.observations(contents, raw, group):
             owner = contents.source_ids[binding["scope"]]
-            while not ActionIdentity.selected(owner, graph["scopes"][owner]):
-                owner = graph["scopes"][owner]["parent"]
+            while not ActionIdentity.selected(contents.scope_by_id[owner], contents.root):
+                owner = contents.scope_by_id[owner]["parent"]
                 if owner is None:
                     raise ValueError("native physical binding has no independently identified action")
 
             identity = action_identities[owner]
             key = (group, owner), pool, binding["request"]
             seen.add(key)
-            resolved = self.pools[pool].resolve(binding, window, graph["evidence"]["clock"])
+            resolved = self.pools[pool].resolve(binding, window, contents.graph["evidence"]["clock"])
 
             if resolved is None:
                 self.binding_gap(identity, pool, binding["request"],
@@ -147,7 +148,7 @@ class BindingComparison:
                 epochs[group, value] += 1
 
     def invocation(self, graph, identity, events, key):
-        entered = next(port["event"] for port in graph["scopes"][0]["ports"] if port["name"] == "call.enter")
+        entered = next(port["event"] for port in root_scope(graph)["ports"] if port["name"] == "call.enter")
         self.invocations[events[entered]] = key, identity
         self.lifetimes.invocation(graph, identity, events, events[entered])
 

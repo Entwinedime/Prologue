@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from prologue.common.cost import cost_identity
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 
 
 def asset_path(directory, name):
@@ -57,10 +57,9 @@ class TemplateCatalog:
         references = []
 
         for position, definition in enumerate(template["definitions"]):
-            key = content_id(definition)
+            key = content_id(DigestDomain.TEMPLATE, definition)
             path = directory / "definitions" / (key + ".json")
-            if not path.exists():
-                write_json(path, definition, replace=False)
+            write_json(path, definition, replace=False)
 
             references.append({"id": position, "object": key})
 
@@ -80,7 +79,7 @@ class TemplateCatalog:
                 key = definition["object"]
                 path = asset_path(self.directory / "definitions", key + ".json")
                 value = read_json(path)
-                if content_id(value) != key:
+                if content_id(DigestDomain.TEMPLATE, value) != key:
                     raise ValueError(f"published template definition differs from its content address: {key}")
                 body["definitions"][position] = value | {"id": definition["id"]}
         return body
@@ -197,8 +196,11 @@ class LibraryRelease:
     def cost_identities(self):
         if self.costs is None:
             return {}
-        return {content_id(group["domain"]): content_id([group["definitions"], group["models"]])
-                for group in read_json(self.costs)["domains"]}
+        return {
+            content_id(DigestDomain.WORK, group["domain"]):
+            content_id(DigestDomain.BUILD_STEP, [group["definitions"], group["models"]])
+            for group in read_json(self.costs)["domains"]
+        }
 
     def summarize(self) -> dict:
         """Describe the templates a reader can select and the ranges of the published cost models."""
@@ -212,7 +214,7 @@ class LibraryRelease:
             for path in selected.paths:
                 for definition in read_json(path)["definitions"]:
                     key = definition.get("object")
-                    active.add(key if key is not None else content_id(definition))
+                    active.add(key if key is not None else content_id(DigestDomain.TEMPLATE, definition))
 
             definitions.update(active)
 

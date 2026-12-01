@@ -1,3 +1,7 @@
+#include "core/legacy/json_io.hpp"
+
+#include "core/serving/action.hpp"
+
 #include "adapters/sglang/actions.hpp"
 #include "adapters/sglang/templates.hpp"
 

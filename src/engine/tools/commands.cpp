@@ -1,3 +1,5 @@
+#include "core/contracts/checked_duration.hpp"
+
 #include "tools/commands.hpp"
 
 #include <algorithm>
@@ -21,7 +23,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 #include "core/contracts/serving.hpp"
 #include "adapters/registry.hpp"
 #include "tools/execution_trace.hpp"
@@ -43,16 +45,21 @@ namespace {
 using namespace prologue;
 using Json = nlohmann::json;
 
+JsonDocument read_document(const std::filesystem::path & path) {
+    auto document = JsonDocument::read(path);
+    if (!document) throw DiagnosticError(document.error());
+    return std::move(*document);
+}
+
 struct ObservedSource {
-    explicit ObservedSource(const std::filesystem::path & path) : ObservedSource(JsonFile(path).root()) {}
+    explicit ObservedSource(const char * path) : ObservedSource(read_document(path)) {}
+    explicit ObservedSource(const JsonDocument & file) : ObservedSource(root_view(file)) {}
+    explicit ObservedSource(const StructuredValue & input) : ObservedSource(CoarseGraph::read(input), input) {}
 
-    explicit ObservedSource(JsonValue input) : ObservedSource(CoarseGraph::read(input), input) {}
-
-    explicit ObservedSource(CoarseGraph graph, JsonValue input)
+    ObservedSource(CoarseGraph graph, const StructuredValue & input)
         : adapter(framework(*graph.environment)), declarations(adapter.describe(std::move(graph))) {
-        if (input.contains("evidence")) {
-            const auto evidence = input.at("evidence");
-            if (evidence.contains("window_ns")) window = evidence.at("window_ns").materialize();
+        if (const auto * evidence = input.find("evidence")) {
+            if (const auto * time = evidence->find("window_ns")) window = legacy_json(*time);
         }
     }
 
@@ -109,9 +116,7 @@ nlohmann::json replay(const nlohmann::json & plan, const nlohmann::json & scenar
         if (!values.is_array() || values.size() != work.size()) throw std::invalid_argument("fixed replay needs one service value per declared work interval");
         for (std::size_t index = 0; index < work.size(); ++index) {
             const auto service = prologue::read_nonnegative_integer(values[index], "service duration");
-            if (service > std::numeric_limits<std::int64_t>::max() - fixed_delays[index])
-                throw std::overflow_error("fixed work delay exceeds int64 nanoseconds");
-            work[index].delay_ns = fixed_delays[index] + service;
+            work[index].delay_ns = prologue::checked_add(fixed_delays[index], service, "/work/delay_ns");
         }
         times[name] = prologue::Timeline::replay(releases, edges);
     }
@@ -119,6 +124,7 @@ nlohmann::json replay(const nlohmann::json & plan, const nlohmann::json & scenar
 }
 
 nlohmann::json execute(const prologue::CoarseGraph & graph, const nlohmann::json & timing, prologue::ExecutionObserver * observer) {
+    prologue::require_fields(timing.get_ref<const nlohmann::json::object_t &>(), {"initial_inputs", "work_ns", "boundaries"}, "");
     std::vector<prologue::ServiceDuration> work_ns;
     for (const auto & value : timing.at("work_ns").get_ref<const nlohmann::json::array_t &>()) {
         if (value.is_null()) work_ns.push_back(std::nullopt);
@@ -130,7 +136,7 @@ nlohmann::json execute(const prologue::CoarseGraph & graph, const nlohmann::json
             const auto fields = prologue::read_parameters(value);
             if (fields.size() != 3 || fields.at("event") < 0)
                 throw std::invalid_argument("completion condition requires event, begin_ns and end_ns");
-            boundaries.push_back({ static_cast<std::size_t>(fields.at("event")), prologue::TimeWindow{ fields.at("begin_ns"), fields.at("end_ns") } });
+            boundaries.push_back({ graph.input_event_index(fields.at("event")), prologue::TimeWindow{ fields.at("begin_ns"), fields.at("end_ns") } });
         }
     }
 
@@ -164,17 +170,23 @@ struct Arguments {
     std::map<std::string_view, const char *> options;
 };
 
-using Result = std::optional<Json>;
+using CommandResult = std::optional<Json>;
 
-Result project(const Arguments & args) {
-    auto projected = prologue::CoarseProjection::project(prologue::NativeObservation::read(JsonFile(args.files[0]).root()), args.options.contains("--evidence"));
+TemplateLibrary read_template_library(const std::filesystem::path & path) {
+    const JsonFile file(path);
+    return TemplateLibrary::read(root_view(file));
+}
+
+CommandResult project(const Arguments & args) {
+    const auto file = read_document(args.files[0]);
+    auto projected = prologue::CoarseProjection::project(prologue::NativeObservation::read(root_view(file)), args.options.contains("--evidence"));
     Publication(args.files.back()).encode([&](std::ostream & output) {
         projected.graph.write(output, projected.evidence ? &*projected.evidence : nullptr);
     });
     return std::nullopt;
 }
 
-Result templates_command(const Arguments & args) {
+CommandResult templates_command(const Arguments & args) {
     ObservedSource source(args.files[0]);
     if (const auto root = args.options.find("--root-site"); root != args.options.end()) {
         auto & [graph, entries] = source.declarations;
@@ -184,42 +196,75 @@ Result templates_command(const Arguments & args) {
     return source.adapter.compile(source.declarations).document();
 }
 
-Result identities_command(const Arguments & args) {
+CommandResult identities_command(const Arguments & args) {
     const ObservedSource source(args.files[0]);
     if (source.window.is_null()) throw std::invalid_argument("work identities require an observation window");
     return work_identities(source, source.window);
 }
 
-Result costs_command(const Arguments & args) {
-    return work_costs(ObservedSource(args.files[0]), JsonFile(args.files[1]).root(), args.options.contains("--bindings"));
+CommandResult costs_command(const Arguments & args) {
+    const JsonFile asset(args.files[1]);
+    return work_costs(ObservedSource(args.files[0]), root_view(asset), args.options.contains("--bindings"));
 }
 
-Result points_command(const Arguments & args) {
-    return WorkCosts::evaluate(JsonFile(args.files[0]).root(), JsonFile(args.files[1]).root(), args.options.contains("--bindings"));
+CommandResult points_command(const Arguments & args) {
+    const JsonFile points(args.files[0]), asset(args.files[1]);
+    return WorkCosts::evaluate(root_view(points), root_view(asset), args.options.contains("--bindings"));
 }
 
-Result action_layouts(const Arguments & args) {
+CommandResult action_layouts(const Arguments & args) {
     const ObservedSource observed(args.files[0]);
     const auto & source = observed.declarations;
-    const prologue::EntryExtraction extraction(source.graph);
+    std::vector<std::size_t> action_roots;
+    for (const auto & entry : source.entries) action_roots.push_back(entry.scope);
+    const prologue::EntryExtraction extraction(source.graph, action_roots);
+    const auto bindings_for = [&](const auto & layout, const auto & origins) {
+        auto bindings = Json::array();
+        for (const auto & binding : layout.event_bindings)
+            bindings.push_back({{"event_slot", binding.event_slot}, {"event_id", source.graph.input_event_id(origins[binding.event_id])}});
+        return bindings;
+    };
     auto output = Json::object();
+    std::map<std::tuple<std::optional<std::size_t>, std::string, std::string>, std::size_t> occurrences;
     for (const auto & entry : source.entries) {
         std::vector<std::size_t> origins;
         const auto action = extraction.extract(entry.scope, &origins);
         auto layout = action.action_layout();
-        for (auto & event : layout.events) event = origins[event];
+        auto bindings = bindings_for(layout, origins);
         auto tails = nlohmann::json::array();
         for (auto & tail : action.action_host_tails())
-            tails.push_back({{"identity", std::move(tail.identity)}, {"event", origins[tail.event]}});
-        output[std::to_string(entry.scope)] = {{"identity", std::move(layout.identity)},
-            {"events", std::move(layout.events)}, {"host_tails", std::move(tails)}};
+            tails.push_back({{"identity", std::move(tail.identity)}, {"event", source.graph.input_event_id(origins[tail.event])}});
+        const auto layout_id = content_id(DigestDomain::layout, layout.identity);
+        if (!layout_id) throw DiagnosticError(layout_id.error());
+        const auto & root = source.graph.scopes[entry.scope].info;
+        auto members = legacy_json(root.work->get_or("members", StructuredValue::array()));
+        for (auto & member : members) member.erase("slot");
+        const auto occurrence = occurrences[{root.parent, root.site, entry.action}]++;
+        const auto action_id = content_id(DigestDomain::action, Json{
+            {"namespace", source.graph.environment->at("framework")}, {"profile_site", root.site},
+            {"role", entry.action}, {"member_progress_vector", std::move(members)},
+            {"parent_slot", root.parent ? Json(*root.parent) : Json(nullptr)}, {"occurrence", occurrence},
+        });
+        auto & published = output[std::to_string(source.graph.input_scope_id(entry.scope))];
+        published = {{"identity", std::move(layout.identity)}, {"layout_id", *layout_id},
+            {"action_id", action_id}, {"action_kind", root.role},
+            {"event_bindings", std::move(bindings)}, {"host_tails", std::move(tails)}};
+        if (extraction.has_nested_actions(entry.scope)) {
+            std::vector<std::size_t> nested_actions;
+            origins.clear();
+            auto combined = extraction.extract(entry.scope, &origins, &nested_actions).action_layout(nested_actions);
+            const auto combined_id = content_id(DigestDomain::layout, combined.identity);
+            if (!combined_id) throw DiagnosticError(combined_id.error());
+            published["nested_layout"] = {{"layout_id", *combined_id}, {"identity", std::move(combined.identity)},
+                                          {"event_bindings", bindings_for(combined, origins)}};
+        }
     }
     return output;
 }
 
-Result link_templates(const Arguments & args) {
+CommandResult link_templates(const Arguments & args) {
     std::vector<prologue::TemplateLibrary> libraries;
-    for (const auto & path : read_json(args.files[0])) libraries.push_back(prologue::TemplateLibrary::read(JsonFile(path.get<std::string>()).root()));
+    for (const auto & path : read_json(args.files[0])) libraries.push_back(read_template_library(path.get<std::string>()));
     if (libraries.empty()) throw std::invalid_argument("template linking requires a source library set");
     std::vector<prologue::TemplateLibrary *> sources;
     for (auto & library : libraries) sources.push_back(&library);
@@ -240,30 +285,30 @@ Result link_templates(const Arguments & args) {
     return std::nullopt;
 }
 
-Result query_template(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
+CommandResult query_template(const Arguments & args) {
+    const auto library = read_template_library(args.files[0]);
     return TemplateSelection(library).query(read_json(args.files[1]));
 }
 
-Result template_evidence(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    const auto observed = TemplateLibrary::read(JsonFile(args.files[1]).root());
+CommandResult template_evidence(const Arguments & args) {
+    const auto library = read_template_library(args.files[0]);
+    const auto observed = read_template_library(args.files[1]);
     return observed.evidence(read_json(args.files[2]), library);
 }
 
-Result join_observation(const Arguments & args) {
-    auto worker = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    worker.join_observation(TemplateLibrary::read(JsonFile(args.files[1]).root()));
+CommandResult join_observation(const Arguments & args) {
+    auto worker = read_template_library(args.files[0]);
+    worker.join_observation(read_template_library(args.files[1]));
     return worker.document();
 }
 
-Result supplement_template(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
+CommandResult supplement_template(const Arguments & args) {
+    const auto library = read_template_library(args.files[0]);
     return library.supplement(read_json(args.files[1]), read_json(args.files[2])).document();
 }
 
-Result instantiate(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
+CommandResult instantiate(const Arguments & args) {
+    const auto library = read_template_library(args.files[0]);
     const auto source = read_json(args.files[1]);
     const auto environment = std::make_shared<const Json>(source.at("environment"));
     const auto domain = framework(*environment).domain(*environment);
@@ -288,14 +333,15 @@ Result instantiate(const Arguments & args) {
     return library.instantiate(selection.select(action, source.at("condition"), parameters, call.state_inputs, *call.work), call).document();
 }
 
-Result replay_command(const Arguments & args) {
+CommandResult replay_command(const Arguments & args) {
     return replay(read_json(args.files[0]), read_json(args.files[1]));
 }
 
-Result execute_command(const Arguments & args) {
+CommandResult execute_command(const Arguments & args) {
     std::unique_ptr<ExecutionTrace> trace;
     if (args.options.contains("--trace")) trace = std::make_unique<ExecutionTrace>(args.options.at("--trace"));
-    auto output = execute(CoarseGraph::read(JsonFile(args.files[0]).root()), read_json(args.files[1]), trace.get());
+    const auto file = read_document(args.files[0]);
+    auto output = execute(CoarseGraph::read(root_view(file)), read_json(args.files[1]), trace.get());
     if (trace) trace->finish();
     return output;
 }
@@ -305,14 +351,14 @@ std::filesystem::path option_path(const Arguments & arguments, std::string_view 
     return found == arguments.options.end() ? std::filesystem::path{} : std::filesystem::path(found->second);
 }
 
-Result serve_command(const Arguments & args) {
+CommandResult serve_command(const Arguments & args) {
     return serve_one(args.files[0], args.files[1], args.files[2], {
         option_path(args, "--execution-inputs"), option_path(args, "--costs"),
         option_path(args, "--trace"), option_path(args, "--control-socket")
     });
 }
 
-Result serve_batch_command(const Arguments & args) {
+CommandResult serve_batch_command(const Arguments & args) {
     serve_batch(args.files[0], args.files[1], args.files[2], option_path(args, "--costs"), option_path(args, "--control-socket"));
     return std::nullopt;
 }
@@ -330,7 +376,7 @@ struct Command {
     std::string_view name;
     std::string_view synopsis;
     std::size_t files;
-    Result (*run)(const Arguments &);
+    CommandResult (*run)(const Arguments &);
     std::span<const Option> options{};
 };
 

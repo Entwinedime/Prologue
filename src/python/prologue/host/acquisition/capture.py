@@ -1,15 +1,14 @@
 """Capture one native job with cumulative accounting and explicit invocation-by-invocation retries."""
 
-import json
 import math
 import subprocess
 from pathlib import Path
 from uuid import uuid4
 
 from prologue.common.interfaces import Deployment
-from prologue.common.io import read_json, write_json
+from prologue.common.io import decode_json, read_json, write_json
 from prologue.host.acquisition.options import CaptureOptions
-from prologue.host.runtime.docker import OwnedContainers
+from prologue.host.runtime.docker import COMMAND_TIMEOUT, STARTUP_TIMEOUT, TERM_GRACE, OwnedContainers, run_container
 from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage
 from prologue.host.runtime.workspace import TaskWorkspace, file_lock
 
@@ -75,9 +74,9 @@ class NativeAttempt:
         attempt = state["attempts"][-1]
         owned = OwnedContainers([attempt["container"]])
         if attempt["exit_code"] is None and owned.remaining():
-            status = json.loads(subprocess.check_output([
+            status = decode_json(subprocess.check_output([
                 "docker", "inspect", attempt["container"], "--format", "{{json .State}}",
-            ], text=True))
+            ], text=True, timeout=COMMAND_TIMEOUT))
 
             if status["Status"] == "exited":
                 attempt["exit_code"] = status["ExitCode"]
@@ -103,12 +102,13 @@ class NativeAttempt:
         output = self.output / "attempts" / str(number)
         container = f"prologue-capture-{uuid4().hex}"
         command = [
-            "docker", "run", "--init", "--name", container, *self.options,
+            "docker", "create", "--init", "--name", container, *self.options,
             "--workdir", str(Path.cwd()), "--entrypoint", "/usr/bin/timeout",
             *self.mounts,
             "--mount", f"type=bind,src={self.output / 'input.json'},dst=/input.json,readonly",
             "--mount", f"type=bind,src={output},dst=/capture",
-            self.inputs["image"], "--signal=KILL", f"{allowance_ns / 1_000_000_000}s", self.entrypoint,
+            self.inputs["image"], f"--kill-after={TERM_GRACE:g}s", "--signal=TERM", f"{allowance_ns / 1_000_000_000}s",
+            self.entrypoint,
             "--input", "/input.json", "--output", "/capture/source",
             *self.worker_options,
         ]
@@ -124,7 +124,10 @@ class NativeAttempt:
             try:
                 output.mkdir(parents=True)
                 with (output / "capture.log").open("x") as log:
-                    attempt["exit_code"] = self.operation_limit.run(command, log, allowance_ns / 1_000_000_000)
+                    subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=STARTUP_TIMEOUT)
+                    attempt["exit_code"] = run_container(
+                        container, self.operation_limit, log, allowance_ns / 1_000_000_000,
+                    )
 
                 self.save()
                 if attempt["exit_code"]:

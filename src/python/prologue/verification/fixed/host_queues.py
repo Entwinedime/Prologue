@@ -6,6 +6,7 @@ from itertools import chain, pairwise
 
 from prologue.common.observation import ThreadService
 from prologue.verification.core.adapters import platform_evidence
+from prologue.verification.core.graph_ids import by_id, id_index
 
 
 class HostQueueEvidence:
@@ -157,7 +158,7 @@ class HostQueueEvidence:
             counts["dequeue_mark_before_wait"] += finish < read.begin
             released = wake.raw_ns if wake is not None else write.begin
             notifications.append({
-                "scope": scope, "site": self.source.native["scopes"][scope]["site"],
+                "scope": scope, "site": by_id(self.source.native["scopes"], scope)["site"],
                 "descriptor": read.thread, "consumer": reader, "producer": producer,
                 "sdk_correlation": correlation, "dequeue_order": take.end,
                 "dequeue_started_ns": self.stamp(take, "begin"),
@@ -185,7 +186,7 @@ class HostQueueEvidence:
         delays, counts = {}, Counter()
         edges = {(edge["source"], edge["target"]) for edge in graph["edges"] if edge["kind"] == "submission"}
         targets = {target for _, target in edges}
-        events = graph["events"]
+        events = id_index(graph["events"])
         ordered = ((edge["source"], edge["target"]) for edge in graph["edges"] if edge["kind"] == "order")
         work = ((interval["start"], interval["finish"]) for interval in graph["work"])
         serial_predecessors = {target for source, target in chain(ordered, work)

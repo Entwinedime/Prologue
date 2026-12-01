@@ -7,7 +7,8 @@ from prologue.common.io import read_json
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.rules import EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
-from prologue.host.runtime.docker import DockerImage, ModelingProcess
+from prologue.host.runtime.docker import DockerImage
+from prologue.host.runtime.native import NativeEngineRunner
 from prologue.integrations.bindings import RuleName, device_runtime, platform_backend, platform_domain, route
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     CaptureInput,
@@ -236,8 +237,7 @@ class LocalRule:
 
     def compiler(self, seconds):
         options = self.arguments
-        return ModelingProcess(self.binary(), options.modeling_image,
-                               options.timeout if seconds is None else min(options.timeout, seconds))
+        return NativeEngineRunner(self.binary(), options.timeout if seconds is None else min(options.timeout, seconds))
 
 
 scheduler_batch_rule = RuleName("scheduler_batch")

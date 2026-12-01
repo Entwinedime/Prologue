@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import json
 import subprocess
 import sys
 import time
@@ -11,13 +10,13 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from itertools import islice
 from pathlib import Path
-from shutil import copy2
 
 from azure_workload import convert, trace_time
 from benchmark_stage2 import ResidentBenchmark
 from holdout import digest
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, decode_json, read_json, write_json
 from prologue.host.libraries.release import LibraryRelease
+from prologue.host.runtime.native import NativeEngineRunner, configure_binary
 from prologue.verification.autonomous.seal import PredictionSeal
 
 
@@ -34,20 +33,22 @@ class Case:
     blind: dict
 
     @classmethod
-    def frozen(cls, root, stage):
+    def frozen(cls, root, stage, binary=None):
         freeze = root / "freeze" / stage
         matrix = read_json(freeze / "matrix.json")
-        images = read_json(freeze / "environment.json")["images"]
+        environment = read_json(freeze / "environment.json")
+        images = environment["images"]
+        engine = configure_binary(binary or environment.get("binary")).absolute()
         blind = read_json(root / "results" / stage / "blind.json")
 
         for domain in matrix["domains"]:
             for target in domain["targets"]:
                 seal = blind[target["id"]]
-                yield cls(domain["id"], root, domain, target, images, freeze / "prologue",
+                yield cls(domain["id"], root, domain, target, images, engine,
                           root / target["prediction_input"], Path(seal["libraries"]), seal)
 
     def model_arguments(self):
-        return ("--binary", self.binary, "--modeling-image", self.images["modeling"])
+        return ("--binary", self.binary)
 
     def prediction_arguments(self):
         return (*self.model_arguments(), "--control-image", self.images["control"], "--timeout", 1800)
@@ -61,16 +62,16 @@ class Benchmark:
         self.binary, self.images = binary, images or {}
         holdout = repository / "data/multi-config-prediction/holdout"
         self.cases = {case.name: self.with_runtime(case)
-                      for name in ("m1", "m2", "m2-pd") for case in Case.frozen(holdout / name, name)}
+                      for name in ("m1", "m2", "m2-pd") for case in Case.frozen(holdout / name, name, binary)}
 
     def with_runtime(self, case):
         return replace(case, binary=self.binary or case.binary, images=case.images | self.images)
 
     @staticmethod
-    def timed(path, *command):
+    def timed(path, *command, engine=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         receipt = path.with_suffix(".wall.json")
-        argv = [str(argument) for argument in command]
+        argv = list(map(str, command if engine is None else (engine, *command)))
         if receipt.is_file():
             previous = read_json(receipt)
             if previous["command"] != argv:
@@ -80,9 +81,14 @@ class Benchmark:
         start = time.perf_counter_ns()
         wall_start = time.time_ns()
         with path.with_suffix(".log").open("x") as log:
-            result = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False)
+            if engine is None:
+                code = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+            else:
+                runner = NativeEngineRunner(engine, 6600)
+                with runner.start(*command, stdout=log, stderr=subprocess.STDOUT) as process:
+                    code = process.wait(timeout=runner.remaining())
 
-        elapsed = {"command": argv, "exit_code": result.returncode, "wall_ns": time.perf_counter_ns() - start,
+        elapsed = {"command": argv, "exit_code": code, "wall_ns": time.perf_counter_ns() - start,
                    "started_ns": wall_start, "finished_ns": time.time_ns()}
         write_json(receipt, elapsed, replace=False)
         return elapsed
@@ -93,7 +99,8 @@ class Benchmark:
 
     @staticmethod
     def semantic_prediction(result):
-        return content_id({key: value for key, value in result.items() if key != "cost_query_ns"})
+        payload = {key: value for key, value in result.items() if key != "cost_query_ns"}
+        return content_id(DigestDomain.BUILD_STEP, payload)
 
     @staticmethod
     def container_times(output, wall):
@@ -108,7 +115,7 @@ class Benchmark:
         command = ["docker", "events", "--since", since, "--until", until, *filters, "--format", "{{json .}}"]
         events = subprocess.check_output(command, text=True).splitlines()
         timestamps = {(row["Actor"]["Attributes"]["name"], row["Action"]): row["timeNano"]
-                      for event in events if (row := json.loads(event))["Action"] in {"start", "die"}}
+                      for event in events if (row := decode_json(event))["Action"] in {"start", "die"}}
 
         return {name.rsplit("-", 1)[-1]: {action + "_offset_ns": timestamps[name, action] - wall["started_ns"]
                                         for action in ("start", "die") if (name, action) in timestamps}
@@ -160,7 +167,7 @@ class Benchmark:
 
     def tp1(self):
         root = self.repository / "data/large-scale-validation/holdout/rounds/s05-r6"
-        case = next(case for case in Case.frozen(root, "s05") if case.target["id"] == "small-pool-32")
+        case = next(case for case in Case.frozen(root, "s05", self.binary) if case.target["id"] == "small-pool-32")
         return self.with_runtime(case)
 
     def azure_job(self, case, name, count):
@@ -274,14 +281,15 @@ class Benchmark:
             write_json(matrix, {"id": "sources", "status": "frozen", "domains": domains}, replace=False)
             budget = {"card_seconds": 0, "native_attempts": 0, "processing_seconds": 60000,
                       "operation_seconds": 6600, "task_seconds": 1800, "retained_bytes": 4 << 30}
-            write_json(directory / "environment.json", {"images": case.images, "validation_budget": budget})
-            copy2(case.binary, directory / "prologue")
+            write_json(directory / "environment.json", {"images": case.images, "validation_budget": budget,
+                                                                  "binary": str(case.binary)})
         return matrix
 
     def sources(self, case):
         python = self.repository / "src/python/prologue"
         driver = Path(__file__).with_name("matrix.py")
-        fingerprint = content_id([digest(path) for path in [driver, *sorted(python.rglob("*.py"))]])
+        sources = [driver, *sorted(python.rglob("*.py"))]
+        fingerprint = content_id(DigestDomain.BUILD_STEP, [digest(path) for path in sources])
         directory = self.output / "source-checks" / fingerprint[:16]
         matrix = self.source_matrix(directory, case)
         arguments = (sys.executable, driver, "--root", directory, "--matrix", matrix, "--phase", "sources")
@@ -345,10 +353,7 @@ class Benchmark:
         facts = production / "work/0-facts.json"
         output = self.output / "project"
         output.mkdir(parents=True, exist_ok=True)
-        wall = self.timed(output, "docker", "run", "--rm", "--runtime", "runc", "--network", "none",
-                          "-v", f"{case.binary}:/app/prologue:ro", "-v", f"{facts}:/inputs/facts.json:ro",
-                          "-v", f"{output}:/output", "--entrypoint", "/app/prologue", case.images["modeling"],
-                          "project", "/inputs/facts.json", "/output/graph.json", "--evidence")
+        wall = self.timed(output, "project", facts, output / "graph.json", "--evidence", engine=case.binary)
         return {"wall_ns": wall["wall_ns"], "exit_code": wall["exit_code"], "facts_sha256": digest(facts),
                 "graph_sha256": digest(output / "graph.json") if not wall["exit_code"] else None}
 
@@ -462,7 +467,7 @@ def main():
     parser.add_argument("--azure", type=Path, help="CSV input (Stage 2 can replay archived workloads)")
     parser.add_argument("--first-row", type=int, default=1)
     parser.add_argument("--binary", type=Path)
-    for role in ("source", "control", "modeling"):
+    for role in ("source", "control"):
         parser.add_argument(f"--{role}-image")
     args = parser.parse_args()
     if args.first_row <= 0:
@@ -470,12 +475,12 @@ def main():
     if args.azure is None and args.stage != "stage2":
         parser.error("--azure is required for fresh trace selection")
 
-    images = {role: getattr(args, role + "_image") for role in ("source", "control", "modeling")
+    images = {role: getattr(args, role + "_image") for role in ("source", "control")
               if getattr(args, role + "_image")}
-    if args.stage not in ("baseline", "stage0") and (args.binary is None or len(images) != 3):
-        parser.error("optimized stages require the rebuilt binary and source, control and modeling image identities")
+    if args.stage not in ("baseline", "stage0") and (args.binary is None or len(images) != 2):
+        parser.error("optimized stages require the rebuilt binary and source and control image identities")
 
-    binary = args.binary.resolve(strict=True) if args.binary else None
+    binary = args.binary.absolute() if args.binary else None
     azure = args.azure.resolve(strict=True) if args.azure else None
     benchmark = Benchmark(repository, args.output.resolve(), azure,
                           args.first_row, args.stage, binary=binary, images=images)

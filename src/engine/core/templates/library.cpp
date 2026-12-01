@@ -1,4 +1,6 @@
-#include "core/contracts/json_io.hpp"
+#include "core/contracts/checked_duration.hpp"
+
+#include "core/legacy/json_io.hpp"
 #include "core/templates/library.hpp"
 
 #include <map>
@@ -51,13 +53,13 @@ nlohmann::json ObservedArguments::work() const {
 
 nlohmann::json TemplateGuard::document() const {
     auto rules = nlohmann::json::array();
-    for (const auto & rule : branches) rules.push_back(rule.document());
-    return { { "branches", std::move(rules) }, { "extents", extents.document() } };
+    for (const auto & rule : branches) rules.push_back(legacy_json(rule.document()));
+    return { { "branches", std::move(rules) }, { "extents", legacy_json(extents.document()) } };
 }
 
 TemplateGuard TemplateGuard::read(const nlohmann::json & source) {
-    TemplateGuard result{ {}, Expression::read(source.at("extents")) };
-    for (const auto & rule : source.at("branches").get_ref<const nlohmann::json::array_t &>()) result.branches.push_back(Expression::read(rule));
+    TemplateGuard result{ {}, read_expression(source.at("extents")) };
+    for (const auto & rule : source.at("branches").get_ref<const nlohmann::json::array_t &>()) result.branches.push_back(read_expression(rule));
     return result;
 }
 
@@ -95,7 +97,7 @@ nlohmann::json TemplatePort::operand(const std::map<std::string, Expression> & a
         { "direction", direction_name(direction) },
         {       "use",        port_use_name(use) },
         {  "relation",   relation_name(relation) },
-        {    "tensor", tensor ? tensor->document(arguments) : nlohmann::json(nullptr) }
+        {    "tensor", tensor ? legacy_json(tensor->document(arguments)) : nlohmann::json(nullptr) }
     };
 }
 
@@ -146,6 +148,9 @@ nlohmann::json TemplateInterface::document() const {
 }
 
 TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
+    require_fields(source.get_ref<const nlohmann::json::object_t &>(),
+                   {"role", "implementation", "parameters", "fixed", "events", "imports", "exports", "slot_accesses",
+                    "kv_accesses", "resources", "work", "edges", "ports", "children"}, "/definitions");
     TemplateDefinition result;
     result.role = source.at("role").get<std::string>();
     result.implementation = source.at("implementation").get<std::string>();
@@ -169,11 +174,16 @@ TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
     for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>())
         result.resources.push_back(ResourceClass::read(resource));
 
-    for (const auto & piece : source.at("work").get_ref<const nlohmann::json::array_t &>())
+    for (const auto & piece : source.at("work").get_ref<const nlohmann::json::array_t &>()) {
+        require_fields(piece.get_ref<const nlohmann::json::object_t &>(),
+                       {"resource", "kind", "start", "finish", "copy", "repeat_count"}, "/definitions/work");
         result.work.push_back({ index(piece.at("resource")),
                                 work_kind(piece.at("kind").get<std::string>()),
                                 TemplateReference::read(piece.at("start")),
-                                TemplateReference::read(piece.at("finish")), TensorCopy::read(piece) });
+                                TemplateReference::read(piece.at("finish")), TensorCopy::read(piece),
+                                piece.contains("repeat_count")
+                                    ? require_repeat(JsonValue(piece.at("repeat_count")).integer()) : 1 });
+    }
     for (const auto & edge : source.at("edges").get_ref<const nlohmann::json::array_t &>())
         result.edges.push_back(
             { TemplateReference::read(edge.at("source")), TemplateReference::read(edge.at("target")), relation_kind(edge.at("kind").get<std::string>()) });
@@ -194,7 +204,7 @@ TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
         TemplateCall call{ TemplateInterface::read(child.at("contract")), {}, {} };
         if (child.contains("row_call")) call.row = std::make_shared<RowCall>(RowCall::read(child.at("row_call")));
         const auto & arguments = child.at("arguments").get_ref<const nlohmann::json::object_t &>();
-        for (const auto & [name, expression] : arguments) call.arguments.emplace(name, Expression::read(expression));
+        for (const auto & [name, expression] : arguments) call.arguments.emplace(name, read_expression(expression));
         for (const auto & imported : child.at("imports").get_ref<const nlohmann::json::array_t &>()) call.imports.push_back(TemplateReference::read(imported));
         result.children.push_back(std::move(call));
     }
@@ -246,6 +256,7 @@ nlohmann::json TemplateDefinition::document() const {
             {   "finish", piece.finish.document() }
         });
 
+        if (piece.repeat_count != 1) result["work"].back()["repeat_count"] = piece.repeat_count;
         if (piece.copy) result["work"].back()["copy"] = piece.copy->document();
     }
     for (const auto & edge : edges)
@@ -258,7 +269,7 @@ nlohmann::json TemplateDefinition::document() const {
     for (const auto & port : ports) result["ports"].push_back(port.document());
     for (const auto & child : children) {
         nlohmann::json arguments = nlohmann::json::object();
-        for (const auto & [name, expression] : child.arguments) arguments[name] = expression.document();
+        for (const auto & [name, expression] : child.arguments) arguments[name] = legacy_json(expression.document());
         auto imports_json = nlohmann::json::array();
         for (const auto & imported : child.imports) imports_json.push_back(imported.document());
         result["children"].push_back({
@@ -292,6 +303,10 @@ TemplateFrame read_frame(const nlohmann::json & source, const std::map<std::size
     if (const auto owned = source.find("allocations"); owned != source.end())
         result.allocations = owned->get<std::set<std::string>>();
     result.state = StateBindings::read(source.at("state"));
+    if (source.contains("state_slots")) {
+        for (const auto & slot : source.at("state_slots").get_ref<const nlohmann::json::array_t &>())
+            result.state_slots.push_back(StateSlot::read(structured_json(slot)));
+    }
 
     if (!source.at("state_input").is_null()) result.state_input = source.at("state_input").get<std::string>();
     for (const auto & tensor : source.at("tensors").get_ref<const nlohmann::json::array_t &>()) {
@@ -335,6 +350,11 @@ nlohmann::json TemplateFrame::local_document() const {
         {      "state",        state.document() },
         { "state_input", state_input ? nlohmann::json(*state_input) : nlohmann::json(nullptr) }
     };
+    if (!state_slots.empty()) {
+        auto slots = nlohmann::json::array();
+        for (const auto & slot : state_slots) slots.push_back(legacy_json(slot.document()));
+        result["state_slots"] = std::move(slots);
+    }
     for (const auto & tensor : tensors) result["tensors"].push_back(tensor ? tensor->document() : nlohmann::json(nullptr));
     if (!allocations.empty()) result["allocations"] = allocations;
     if (communication) result["communication"] = communication->document();

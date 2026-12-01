@@ -1,4 +1,4 @@
-#include "core/contracts/serving.hpp"
+#include "core/serving/action.hpp"
 #include "core/serving/execution_inputs.hpp"
 #include "core/serving/execution/observer.hpp"
 
@@ -9,7 +9,8 @@
 #include <utility>
 #include <vector>
 
-#include "core/contracts/context_values.hpp"
+#include "core/legacy/context_values.hpp"
+#include "core/legacy/json_io.hpp"
 #include "core/graph/graph.hpp"
 #include "core/serving/observer.hpp"
 
@@ -32,6 +33,39 @@ ServiceDuration service(const nlohmann::json & record) {
     return result;
 }
 
+void validate_layout(const nlohmann::json & envelope) {
+    const auto & layout = envelope.at("identity");
+    if (envelope.size() != 2 || envelope.at("layout_id") != content_id(DigestDomain::layout, layout))
+        throw DiagnosticError({ErrorCode::conflict, "/layouts/layout_id", "action layout digest differs"});
+    if (layout.at("schema_version") != "prologue.action_layout.v2")
+        throw std::invalid_argument("unsupported action layout version");
+    using Slot = std::tuple<std::size_t, std::string, std::string>;
+    const auto identity = [&](const auto & slot) -> Slot {
+        const auto scope = slot.at("owner_scope").template get<std::size_t>();
+        const auto domain = slot.at("state_domain").template get<std::string>();
+        const auto name = slot.at("slot_name").template get<std::string>();
+        if (scope >= layout.at("scopes").size() || domain.empty() || name.empty())
+            throw std::invalid_argument("invalid action layout state slot identity");
+        return {scope, domain, name};
+    };
+    std::map<Slot, std::set<StateAccess>> declared;
+    for (const auto & slot : layout.at("state_slots").get_ref<const nlohmann::json::array_t &>()) {
+        auto [where, inserted] = declared.try_emplace(identity(slot));
+        if (!inserted) throw std::invalid_argument("duplicate action layout state slot");
+        for (const auto & permission : slot.at("permissions").get_ref<const nlohmann::json::array_t &>()) {
+            if (!where->second.insert(state_access(permission.get<std::string>())).second)
+                throw std::invalid_argument("duplicate action layout state permission");
+        }
+    }
+    for (const auto & access : layout.at("state_accesses").get_ref<const nlohmann::json::array_t &>()) {
+        const auto found = declared.find(identity(access.at("state_slot")));
+        const auto kind = state_access(access.at("kind").get<std::string>());
+        if (found == declared.end() || access.at("permission") != state_access_name(kind) || !found->second.contains(kind))
+            throw DiagnosticError({ErrorCode::invalid_reference, "/layouts/state_accesses",
+                                   "undeclared or unauthorized action layout state access"});
+    }
+}
+
 } // namespace
 
 ExecutionInputs::ExecutionInputs(const nlohmann::json & source, ControlObserver * observer)
@@ -44,6 +78,9 @@ ExecutionInputs::ExecutionInputs(const nlohmann::json & source, ControlObserver 
     }
     if (layouts_ && (!layouts_->is_array() || layouts_->empty()))
         throw std::invalid_argument("measured action layouts require a nonempty array");
+    if (layouts_) {
+        for (const auto & layout : *layouts_) validate_layout(layout);
+    }
     for (const auto & [group, record] : source.at("actors").items()) {
         const auto & steps = record.at("steps");
         if (group.empty() || !steps.is_array() || record.size() != 1)
@@ -53,6 +90,13 @@ ExecutionInputs::ExecutionInputs(const nlohmann::json & source, ControlObserver 
             if ((operation != "action" && operation != "cpu" && operation != "input") || !step.at("identity").is_object()
                 || !step.at("source").is_object() || step.at("source").empty())
                 throw std::invalid_argument("execution input requires an operation, logical identity and source reference");
+            ContextValues::visit(step.at("identity"), [&](const auto & reference) {
+                if (!reference.is_object() || reference.size() != 1 || !reference.contains("context_ref")
+                    || !reference.at("context_ref").is_number_unsigned()
+                    || reference.at("context_ref").template get<std::size_t>() >= context_values_.size())
+                    throw DiagnosticError({ErrorCode::invalid_reference, "/actors/steps/identity",
+                                           "execution input refers to an undefined context value"});
+            });
             if (operation == "action") {
                 const bool ports = step.contains("boundaries");
 
@@ -187,7 +231,7 @@ std::optional<std::size_t> boundary(const CoarseGraph & graph, const nlohmann::j
 
 GraphTiming measured_timing(const CoarseGraph & graph, const ActionLayout & layout, const nlohmann::json & record) {
     const auto & endpoints = record.at("endpoints").get_ref<const nlohmann::json::array_t &>();
-    if (endpoints.size() != layout.events.size()) throw std::invalid_argument("measured action layout has an incomplete endpoint list");
+    if (endpoints.size() != layout.event_bindings.size()) throw std::invalid_argument("measured action layout has an incomplete endpoint list");
 
     // Timed endpoints pin a boundary; a pure order witness supplies only its original identity.
     GraphTiming result{ std::vector<ServiceDuration>(graph.work.size()), {} };
@@ -208,7 +252,7 @@ GraphTiming measured_timing(const CoarseGraph & graph, const ActionLayout & layo
             const auto time = selected.get<std::int64_t>();
             observed = TimeWindow{ time, time };
         }
-        result.boundaries.push_back({ layout.events[index], observed, source });
+        result.boundaries.push_back({ layout.event_bindings[index].event_id, observed, source });
     }
     std::map<std::pair<std::size_t, std::size_t>, std::int64_t> services;
     for (const auto & interval : record.at("services").get_ref<const nlohmann::json::array_t &>()) {
@@ -235,8 +279,8 @@ void bind_host_tails(const CoarseGraph & graph, const nlohmann::json & observed,
     for (const auto & tail : candidates) {
         if (std::ranges::count(candidates, tail.identity, &HostTail::identity) != 1) continue;
         const auto identity = [](const auto & row) -> const nlohmann::json & { return row.at("identity"); };
-        if (std::ranges::count(observed, tail.identity, identity) != 1) continue;
-        const auto & match = *std::ranges::find(observed, tail.identity, identity);
+        if (std::ranges::count(observed, legacy_json(tail.identity), identity) != 1) continue;
+        const auto & match = *std::ranges::find(observed, legacy_json(tail.identity), identity);
         const auto time = window(match.at("window"));
         if (time.begin_ns != time.end_ns || !match.at("event").is_number_unsigned())
             throw std::invalid_argument("matched host tail requires a measured source event and time");
@@ -249,7 +293,7 @@ void bind_host_tails(const CoarseGraph & graph, const nlohmann::json & observed,
 GraphTiming InvocationInput::timing(const CoarseGraph & graph, ExecutionObserver * observer) const {
     if (layouts) {
         const auto layout = graph.action_layout();
-        if (layout.identity == layouts->at(record.at("layout").get<std::size_t>())) return measured_timing(graph, layout, record);
+        if (layout.identity == layouts->at(record.at("layout").get<std::size_t>()).at("identity")) return measured_timing(graph, layout, record);
         if (!record.contains("boundaries")) {
             if (observer) observer->rejected_layout(graph, position.group, position.step);
             throw std::invalid_argument("first measured action layout divergence at " + position.group + " step " + std::to_string(position.step)

@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from holdout import digest
-from prologue.common.io import content_id, read_json
+from prologue.common.io import DigestDomain, content_id, read_json
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.workflow.latency import RequestLatency, percentile95
 from prologue.verification.core import compare_request_metrics
@@ -212,7 +212,7 @@ class Acceptance:
             return None
 
         workload = {k: v for k, v in source["workload"].items() if k != "id"}
-        cohort = content_id([source["model"], workload])
+        cohort = content_id(DigestDomain.WORK, [source["model"], workload])
         native = {key: evidence[key] for key in ("p95_ttft_ns", "tokens_per_second")}
         if tpots := [row["tpot_ns"] for row in evidence["requests"] if row.get("tpot_ns") is not None]:
             native["mean_tpot_ns"] = mean(tpots)

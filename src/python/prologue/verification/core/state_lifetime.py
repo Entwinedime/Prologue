@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from prologue.verification.core.graph_ids import by_id, root_scope
 from prologue.verification.engine import FindingLedger
 
 
@@ -45,10 +46,11 @@ class StateLifetimes:
         self.close_bindings()
         self.entered = entered
         self.identities[entered] = identity
-        exposed = {port["tensor"]["storage"] for port in graph["scopes"][0]["ports"]
+        exposed = {port["tensor"]["storage"] for port in root_scope(graph)["ports"]
                    if port["use"] == "data" and port["direction"] == "output"}
 
-        for index, scope in enumerate(graph["scopes"]):
+        for scope in graph["scopes"]:
+            index = scope["id"]
             for port in scope["ports"]:
                 if port["use"] != "data":
                     continue
@@ -56,7 +58,7 @@ class StateLifetimes:
 
                 if 0 in tensor["shape"] or (tensor["allocation"] is not None and tensor["storage"] not in exposed):
                     continue
-                resource = graph["events"][port["event"]]["resource"]
+                resource = by_id(graph["events"], port["event"])["resource"]
                 intervals = []
 
                 if port["direction"] == "input":
@@ -103,21 +105,21 @@ class StateLifetimes:
 
     @staticmethod
     def tensor_interval(graph, scope, resource):
-        owner = graph["scopes"][scope]
+        owner = by_id(graph["scopes"], scope)
         if owner.get("communication"):
             completion, = [port for port in owner["ports"] if "rendezvous" in port]
             boundaries = completion["rendezvous"], completion["event"]
-            if any(graph["events"][event]["resource"] == resource for event in boundaries):
+            if any(by_id(graph["events"], event)["resource"] == resource for event in boundaries):
                 return boundaries
 
-        prefix = "device" if graph["resources"][resource]["kind"] == "stream" else "call"
+        prefix = "device" if by_id(graph["resources"], resource)["kind"] == "stream" else "call"
         boundaries = {port["name"]: port["event"] for port in owner["ports"]}
         start, finish = (
             boundaries[prefix + ".enter"],
             boundaries[prefix + (".complete" if prefix == "device" else ".return")],
         )
 
-        if any(graph["events"][event]["resource"] != resource for event in (start, finish)):
+        if any(by_id(graph["events"], event)["resource"] != resource for event in (start, finish)):
             raise ValueError("tensor access has no lifetime on its declared resource")
         return start, finish
 

@@ -1,10 +1,12 @@
+#include "core/contracts/checked_duration.hpp"
+
 #include "core/performance/work_costs.hpp"
 
 #include <algorithm>
 #include <ranges>
 #include <utility>
 
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 #include "core/graph/graph.hpp"
 #include "core/performance/work_features.hpp"
 #include "core/templates/library.hpp"
@@ -12,6 +14,22 @@
 namespace prologue {
 
 namespace {
+
+void validate_cost_definition(const nlohmann::json & definition) {
+    if (definition.contains("external")) {
+        require_fields(definition.get_ref<const nlohmann::json::object_t &>(), {"external", "work"}, "/definitions");
+    } else {
+        require_fields(definition.get_ref<const nlohmann::json::object_t &>(),
+                       {"role", "implementation", "parameters", "fixed", "events", "imports", "exports", "slot_accesses",
+                        "kv_accesses", "resources", "work", "edges", "ports", "children"}, "/definitions");
+    }
+    for (const auto & item : definition.at("work").get_ref<const nlohmann::json::array_t &>()) {
+        require_fields(item.get_ref<const nlohmann::json::object_t &>(),
+                       {"resource", "kind", "start", "finish", "copy", "repeat_count", "operation"}, "/definitions/work");
+        (void)work_kind(item.at("kind").get<std::string>());
+        if (item.contains("repeat_count")) require_repeat(JsonValue(item.at("repeat_count")).integer());
+    }
+}
 
 class RecordedFeatures final : public FeatureValues {
 public:
@@ -77,6 +95,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
     : domain_(std::move(domain)), model_indices_(definitions.size()) {
     std::optional<JsonValue> selected;
     for (const auto candidate : asset.at("domains").array()) {
+        for (const auto definition : candidate.at("definitions").array()) validate_cost_definition(definition.materialize());
         if (candidate.at("domain").materialize() != domain_) continue;
         if (selected) throw std::invalid_argument("cost asset repeats the selected implementation domain");
         selected = candidate;
@@ -234,7 +253,8 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
             *first_gap = missing.details();
             (*first_gap)["work_index"] = index;
         }
-        result.work_ns.push_back(cost.service_ns);
+        result.work_ns.push_back(cost.service_ns
+            ? ServiceDuration(repeated_duration(work.repeat_count, *cost.service_ns)) : std::nullopt);
         if (record_bindings) result.model_bindings.push_back(cost.model ? std::optional(cost.model->binding) : std::nullopt);
     }
     return result;
@@ -254,6 +274,7 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
     for (const auto group : groups.array()) {
         const auto document = group.at("definitions").materialize();
         const auto & definitions = document.get_ref<const nlohmann::json::array_t &>();
+        for (const auto & definition : definitions) validate_cost_definition(definition);
         const WorkCosts costs(group.at("domain").materialize(), asset, definitions);
         auto estimates = nlohmann::json::array();
         for (const auto point : group.at("points").array()) {
@@ -267,7 +288,12 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
             const auto service = declared.find("external");
             const auto estimate = costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(row[2]),
                                                       service == declared.end() ? nullptr : &*service);
-            auto result = nlohmann::json::array({estimate.status(), estimate.service_ns ? nlohmann::json(*estimate.service_ns) : nullptr});
+            const auto & work_item = declared.at("work").at(interval);
+            const auto count = work_item.contains("repeat_count")
+                ? require_repeat(JsonValue(work_item.at("repeat_count")).integer()) : 1;
+            const auto duration = estimate.service_ns
+                ? nlohmann::json(repeated_duration(count, *estimate.service_ns)) : nlohmann::json(nullptr);
+            auto result = nlohmann::json::array({estimate.status(), duration});
             if (bindings) result.push_back(estimate.model ? nlohmann::json(estimate.model->binding) : nullptr);
             estimates.push_back(std::move(result));
         }

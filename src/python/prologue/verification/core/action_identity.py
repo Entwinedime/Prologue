@@ -3,6 +3,8 @@
 import json
 from collections import Counter, defaultdict
 
+from prologue.verification.core.graph_ids import by_id, root_scope, trace_event_ids
+
 
 class QueryResults:
     """Check reads against this execution's producers, without pairing native polling counts."""
@@ -106,9 +108,10 @@ class QueryResults:
 
     def observe_graph(self, record):
         graph = record["graph"]
-        scope = graph["scopes"][0]
+        event_ids = trace_event_ids(record)
+        scope = root_scope(graph)
         ports = {port["name"]: port["event"] for port in scope["ports"]}
-        rank = graph["resources"][graph["events"][ports["call.return"]]["resource"]]["rank"]
+        rank = by_id(graph["resources"], by_id(graph["events"], ports["call.return"])["resource"])["rank"]
         group = self.groups[rank]
 
         if group in self.caller_returns.values() or any(query["group"] == group for query in self.pending.values()):
@@ -118,17 +121,17 @@ class QueryResults:
 
         for port in scope["ports"]:
             if port["use"] == "signal" and port["direction"] == "output":
-                event = record["event_ids"][port["event"]]
+                event = event_ids[port["event"]]
                 self.signals[port["signal"]] = event
                 self.signal_completions[event] = None
 
         if scope["role"] != "query":
             return
         event, entered = ports["call.return"], ports["call.enter"]
-        self.caller_returns[record["event_ids"][ports["caller.return"]]] = group
-        self.pending[record["event_ids"][event]] = {
+        self.caller_returns[event_ids[ports["caller.return"]]] = group
+        self.pending[event_ids[event]] = {
             "kind": scope["work"]["context"]["query"], "group": group,
-            "returned_ns": None, "entered": record["event_ids"][entered], "reads": 0, "last_read": None,
+            "returned_ns": None, "entered": event_ids[entered], "reads": 0, "last_read": None,
             "work": scope["work"],
         }
 
@@ -196,9 +199,9 @@ class ActionIdentity:
         return record["action"] != "query" and cls.request_work(record)
 
     @staticmethod
-    def selected(index, scope):
-        return bool(index) and (scope["role"] == "segment" or scope["bindings"].get("action", False)
-                                or (scope["parent"] == 0 and scope["role"] != "invocation"))
+    def selected(scope, root):
+        return scope["id"] != root and (scope["role"] == "segment" or scope["bindings"].get("action", False)
+                                       or (scope["parent"] == root and scope["role"] != "invocation"))
 
     @staticmethod
     def work_identity(work):
@@ -263,8 +266,8 @@ class ActionIdentity:
 
     @staticmethod
     def group(graph, instance):
-        port = next(port for port in graph["scopes"][0]["ports"] if port["name"] == "call.enter")
-        resource = graph["resources"][graph["events"][port["event"]]["resource"]]
+        port = next(port for port in root_scope(graph)["ports"] if port["name"] == "call.enter")
+        resource = by_id(graph["resources"], by_id(graph["events"], port["event"])["resource"])
         return f"{instance}/{resource['rank']}"
 
     @staticmethod

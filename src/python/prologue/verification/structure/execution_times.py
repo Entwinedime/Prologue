@@ -2,6 +2,8 @@
 
 from collections import Counter, defaultdict
 
+from prologue.verification.core.graph_ids import trace_event_ids
+
 
 class ExecutionTimes:
     def __init__(self):
@@ -20,10 +22,11 @@ class ExecutionTimes:
             self.now_ns = record["time_ns"]
 
         if kind == "graph":
+            event_ids = trace_event_ids(record)
             for work, service in zip(record["graph"]["work"], record["work_ns"], strict=True):
                 if service is not None and (type(service) is not int or service < 0):
                     raise ValueError("work needs a nonnegative service duration or an explicit unknown value")
-                start, finish = (record["event_ids"][work[name]] for name in ("start", "finish"))
+                start, finish = (event_ids[work[name]] for name in ("start", "finish"))
                 self.starts[start].append((finish, service))
                 self.expected[finish] += 1
                 self.counts["conditioned_work" if service is None else "given_services"] += 1

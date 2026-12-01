@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import multiprocessing
 import os
 import signal
@@ -15,7 +14,7 @@ from multiprocessing.connection import wait
 from pathlib import Path
 from typing import Any
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.integrations.bindings import device_runtime, platform_domain, route
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 from prologue.integrations.frameworks.sglang.observation.window import (
@@ -113,7 +112,7 @@ class NativeServingInstance:
             kind = "host_samples" if self.options.host_timing else "attention_samples"
             return {kind: {rank: str(path.relative_to(self.output)) for rank, path in records.items()}}
 
-        measurements = [json.loads(path.read_text()) for path in records.values()]
+        measurements = [read_json(path) for path in records.values()]
         requests = {request["id"]: {"id": request["id"]} for request in self.workload["requests"]}
         for record in measurements:
             for row in record["requests"]:
@@ -153,7 +152,7 @@ class NativeServingInstance:
             try:
                 ObservationWindow.wait(self.output, self.roles, "profiler", "complete")
                 if windows is None:
-                    plan = json.loads((self.directory / "role-plan.json").read_text())
+                    plan = read_json(self.directory / "role-plan.json")
                     windows = NativeProfiles.windows(
                         self.output, plan["observed_roles"], self.local_shards, self.instance_count
                     )

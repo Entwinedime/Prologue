@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <queue>
 #include <numeric>
 #include <span>
 #include <utility>
@@ -56,6 +57,27 @@ std::vector<std::size_t> dependency_order(const Adjacency & successors) {
         }
     }
     return ready;
+}
+
+template <class Adjacency, class Later>
+std::vector<std::size_t> dependency_order(const Adjacency & successors, Later later) {
+    std::vector<std::size_t> incoming(successors.size());
+    for (std::size_t source = 0; source < successors.size(); ++source)
+        for (const auto target : successors[source]) ++incoming[target];
+
+    std::priority_queue<std::size_t, std::vector<std::size_t>, Later> ready(later);
+    for (std::size_t event = 0; event < incoming.size(); ++event)
+        if (incoming[event] == 0) ready.push(event);
+    std::vector<std::size_t> result;
+    result.reserve(incoming.size());
+    while (!ready.empty()) {
+        const auto source = ready.top();
+        ready.pop();
+        result.push_back(source);
+        for (const auto target : successors[source])
+            if (--incoming[target] == 0) ready.push(target);
+    }
+    return result;
 }
 
 } // namespace prologue

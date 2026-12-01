@@ -1,7 +1,6 @@
 """Coordinate durable host task inputs, single writers and cumulative time reservations."""
 
 import fcntl
-import shutil
 import time
 from contextlib import contextmanager
 from hashlib import sha256
@@ -26,21 +25,6 @@ def file_digest(path: Path) -> str:
         while block := stream.read(1 << 20):
             checksum.update(block)
     return checksum.hexdigest()
-
-
-class BinarySnapshot:
-    def __init__(self, source: Path):
-        self.source = source.resolve(strict=True)
-        self.digest = file_digest(self.source)
-
-    def check(self, snapshot: Path):
-        if file_digest(snapshot) != self.digest:
-            raise ValueError(f"task executable differs from the requested binary: {snapshot}")
-
-    def copy_to(self, snapshot: Path):
-        shutil.copyfile(self.source, snapshot)
-        self.check(snapshot)
-        snapshot.chmod(0o500)
 
 
 class TaskWorkspace:

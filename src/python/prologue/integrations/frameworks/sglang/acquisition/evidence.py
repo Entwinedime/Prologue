@@ -222,18 +222,19 @@ class CostSamples:
     def local_samples(catalog, services):
         samples, absent = ServiceSamples(catalog.domain, catalog.definitions), Counter()
         for piece, definition, interval, features in catalog:
-            duration, copy, collective = services.service(piece)
-            if duration is None:
-                absent[piece["kind"]] += 1
-            elif collective is not None and "transport" not in features:
-                absent["undeclared_peer_operand"] += 1
-            elif "copy" in piece:
-                if copy != [features["axes"]["transfer.bytes"], piece["copy"]["direction"]]:
-                    raise ValueError("native copy size or direction differs from its bound tensor operand")
+            for bounds in catalog.service_ranges(piece):
+                duration, copy, collective = services.service(piece, bounds)
+                if duration is None:
+                    absent[piece["kind"]] += 1
+                elif collective is not None and "transport" not in features:
+                    absent["undeclared_peer_operand"] += 1
+                elif "copy" in piece:
+                    if copy != [features["axes"]["transfer.bytes"], piece["copy"]["direction"]]:
+                        raise ValueError("native copy size or direction differs from its bound tensor operand")
 
-                # Operand-ready timing comes from the isolated copy probe.
-                absent["requires_ready_operand_timing"] += 1
-            else:
-                samples.add(definition, interval, features, duration, copy, collective)
+                    # Operand-ready timing comes from the isolated copy probe.
+                    absent["requires_ready_operand_timing"] += 1
+                else:
+                    samples.add(definition, interval, features, duration, copy, collective)
 
         return samples, absent

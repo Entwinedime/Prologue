@@ -10,7 +10,7 @@ from prologue.host.cli.arguments import command, modeling, native, options, path
 from prologue.host.libraries.increment import LocalLibraryIncrement
 from prologue.host.libraries.release import LibraryRelease
 from prologue.host.libraries.store import LibraryStore
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 
 
 def register(group):
@@ -69,7 +69,7 @@ def acquire_local(args):
 
 def publish_session(args):
     adapters = args.adapters
-    model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
+    model = NativeEngineRunner(args.binary, args.timeout)
     acquisition = adapters.native.local_acquisition(None, options(QualificationOptions, args))
     increment = LocalLibraryIncrement(
         SessionCapture(args.from_session),

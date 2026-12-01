@@ -5,6 +5,7 @@ from itertools import pairwise
 
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.action_order import ActionBoundaries
+from prologue.verification.core.graph_ids import by_id, root_scope, trace_event_ids
 from prologue.verification.core.source_clock import ClockRealization
 
 
@@ -48,10 +49,10 @@ class ConsumedInputs:
 
                 if bindings := source.invocation_bindings(index, group):
                     self.bindings[group, index] = bindings
-                origins = source.graph["scopes"][index]["bindings"]["source_scopes"]
+                origins = source.scope_by_id[index]["bindings"]["source_scopes"]
                 begin = min(
-                    raw["scopes"][origin]["host_interval"]["begin_raw_ns"]
-                    if "service" in raw["scopes"][origin]
+                    by_id(raw["scopes"], origin)["host_interval"]["begin_raw_ns"]
+                    if "service" in by_id(raw["scopes"], origin)
                     else host[origin]
                     for origin in origins
                 )
@@ -224,30 +225,31 @@ class ConsumedInputs:
     def graph(self, group, row, contents):
         if self.expected is None:
             return None
-        root = row["graph"]["scopes"][0]
+        root = root_scope(row["graph"])
         record = self.matched_invocation(group, root)
         del self.pending[group]
-        ports = {(port["name"], port["direction"]): row["event_ids"][port["event"]] for port in root["ports"]}
+        event_ids = trace_event_ids(row)
+        ports = {(port["name"], port["direction"]): event_ids[port["event"]] for port in root["ports"]}
 
         if record["operation"] == "action":
             scope = record["source"]["scope"]
             bindings = self.bindings.get((group, scope), {})
-            if root["work"]["bindings"] != bindings or contents.invocation_bindings(0, group) != bindings:
+            if root["work"]["bindings"] != bindings or contents.invocation_bindings(contents.root, group) != bindings:
                 raise ValueError("instantiated graph changes its native invocation binding")
 
             self.counts["bound_invocations"] += bool(bindings)
             self.counts["action_graphs"] += 1
             for boundary in self.ports[group, scope]:
-                target = contents.boundary_event(0, boundary["at"])
+                target = contents.boundary_event(contents.root, boundary["at"])
                 if target is None:
                     raise ValueError(
                         f"required native resource tail is absent at {group}, scope {scope}: {boundary['at']}"
                     )
 
-                event = row["event_ids"][target]
+                event = event_ids[target]
                 self.boundaries[event][self.ranks[group], boundary["event"]] = None
 
-            self.measured_graph = (self.ranks[group], scope, contents, row["event_ids"], {}, row["work_ns"])
+            self.measured_graph = (self.ranks[group], scope, contents, event_ids, {}, row["work_ns"])
             return scope
 
         self.check_cpu_graph(group, row, root, record, ports)
@@ -266,7 +268,7 @@ class ConsumedInputs:
             raise ValueError("CPU service ports differ from the original call boundaries")
 
         events = {ports[port]: point[1] for port, point in points.items()}
-        event_ids = row["event_ids"]
+        event_ids = trace_event_ids(row)
         measured = Counter((begin, end) for begin, end, _ in call.services())
         actual = Counter(
             (events[event_ids[work["start"]]], events[event_ids[work["finish"]]]) for work in row["graph"]["work"]
@@ -282,7 +284,7 @@ class ConsumedInputs:
     def check_host_tails(self, rank, root, target, event_ids, matches):
         source, _, _ = self.case.sources[rank]
         native = source.host_tails(root)
-        predicted = {event_ids[event]: identity for event, identity in target.host_tails(0).items()}
+        predicted = {event_ids[event]: identity for event, identity in target.host_tails(target.root).items()}
         native_counts = Counter(native.values())
         predicted_counts = Counter(predicted.values())
 
@@ -302,7 +304,7 @@ class ConsumedInputs:
     def check_measured_graph(self, rank, root, target, event_ids, matches, durations):
         source, raw, _ = self.case.sources[rank]
         native = ActionBoundaries(source, root)
-        predicted = ActionBoundaries(target, 0, event_ids)
+        predicted = ActionBoundaries(target, target.root, event_ids)
         identities = {event: source_event for event, (source_event, _) in matches.items()}
         mapped_events = set(identities.values())
 

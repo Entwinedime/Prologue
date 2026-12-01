@@ -1,10 +1,10 @@
 """Resolve host activity, measured transfers and collective service costs."""
 
-import json
 from bisect import bisect_left
 from collections import Counter, defaultdict
 
 from prologue.common.cost import ServiceSamples, cost_features, cost_identity
+from prologue.common.io import read_json
 from prologue.integrations.platforms.ascend.analysis.trace import SynchronousCopy
 
 
@@ -51,10 +51,12 @@ class ObservedServices:
             raise ValueError("CPU service prefixes reverse work order")
         return end - begin
 
-    def service(self, piece):
+    def service(self, piece, bounds=None):
         lane = piece["resource"]
         evidence = self.graph["evidence"]["events"]
-        begin, end = (evidence[piece[side]]["order"] for side in ("start", "finish"))
+        begin, end = bounds if bounds is not None else (
+            evidence[piece[side]]["order"] for side in ("start", "finish")
+        )
 
         if piece["kind"] == "collective":
             duration, payload = self.collectives.get((lane, begin, end), (None, None))
@@ -90,6 +92,8 @@ class ObservedServices:
         first = bisect_left(positions, begin)
         last = bisect_left(positions, end, lo=first)
         if first == last or (first and payload[first - 1][1] > begin) or payload[last - 1][1] > end:
+            if piece.get("repeat_count", 1) > 1:
+                return self.services.get((lane, begin, end)), None, None
             raise ValueError("device work does not enclose complete native payload")
 
         durations = [self.services.get((lane, start, finish)) for start, finish in payload[first:last]]
@@ -110,7 +114,7 @@ class AscendTransportProfile:
         for actor in peers:
             device, = (worker_sources[actor] / "native" / f"rank-{actor}").glob("*/PROF_*/device_*")
             number = int(device.name.removeprefix("device_"))
-            info = json.loads((device / f"info.json.{number}").read_text())
+            info = read_json(device / f"info.json.{number}")
             placement[str(actor)] = {"host": info["hostname"], "device": number, "driver": info["drvVersion"]}
 
         if len({(p["host"], p["device"]) for p in placement.values()}) != len(peers):
@@ -122,7 +126,7 @@ class AscendTransportProfile:
 
         # SDK link ranks are communicator-local. Keep the observed link types separate from the physical rank map.
         links = set()
-        for event in json.loads(trace.read_text()):
+        for event in read_json(trace):
             args = event.get("args", {})
             link = args.get("link type")
             if link and link not in {"ON_CHIP", "INVALID_TYPE"}:

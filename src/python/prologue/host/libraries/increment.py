@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.libraries.release import asset_path
 from prologue.host.libraries.templates import TemplatePublication
 from prologue.host.performance.fitting import FittedCosts
@@ -59,7 +59,7 @@ class LocalLibraryIncrement:
         self.support = defaultdict(set)
 
         for query in queries:
-            key = content_id(query)
+            key = content_id(DigestDomain.WORK, query)
             if key in acquired:
                 answer = acquired[key]
                 if answer["status"] != "qualified":
@@ -84,7 +84,8 @@ class LocalLibraryIncrement:
             raise ValueError("local publication requires an original query")
 
         self.identities = {
-            name: content_id([recording.attempt_id, name]) for name in self.questions.keys() | self.support.keys()
+            name: content_id(DigestDomain.BUILD_STEP, [recording.attempt_id, name])
+            for name in self.questions.keys() | self.support.keys()
         }
 
     def applied(self, receipts):
@@ -98,7 +99,7 @@ class LocalLibraryIncrement:
             if "assets" in self.receipt:
                 for name in sorted(self.identities.keys() - self.derived):
                     product = read_json(asset_path(self.session, name))
-                    if content_id(product) != self.receipt["assets"][name]:
+                    if content_id(DigestDomain.BUILD_STEP, product) != self.receipt["assets"][name]:
                         raise ValueError(f"local product changed after qualification: {name}")
 
                     products[name] = product
@@ -167,7 +168,7 @@ class LocalLibraryIncrement:
         previous = read_json(directory / "costs.json")
         sources = dict.fromkeys(previous["sources"])
         measured_tables = {
-            content_id(read_json(directory / path))
+            content_id(DigestDomain.BUILD_STEP, read_json(directory / path))
             for path, origins in zip(sources, previous["sample_recordings"], strict=True)
             if self.recording.attempt_id in origins
         }
@@ -187,7 +188,7 @@ class LocalLibraryIncrement:
                 demand.gap(identity, query)
 
             # One physical measurement can answer an original query and later requests for the same worker.
-            digest = content_id(product)
+            digest = content_id(DigestDomain.BUILD_STEP, product)
             if identity not in receipts and digest not in measured_tables:
                 path = f"samples/{digest}.json"
                 write_json(directory / path, product, replace=False)

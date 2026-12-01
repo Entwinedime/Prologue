@@ -1,23 +1,13 @@
 """Identify normalized work and associate measured services with its intervals."""
 
-import json
 from dataclasses import dataclass
+from itertools import groupby
 
-
-def _identity_value(value):
-    if isinstance(value, dict):
-        return {key: _identity_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_identity_value(item) for item in value]
-
-    # The engine compares integer and floating-point JSON numbers by value.
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
+from prologue.common.io import canonical_utf8, read_json
 
 
 def cost_identity(value):
-    return json.dumps(_identity_value(value), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return canonical_utf8(value).decode("utf-8")
 
 
 def cost_features(axes, *, phase="", transport=None):
@@ -47,13 +37,34 @@ class RendezvousService:
         return (self.lower_ns + self.upper_ns) // 2
 
 
+def whole_span_ranges(ranges, count):
+    """Validate and return one measured interval per distinct whole native span."""
+    spans, intervals = set(), []
+    for span, group in groupby(ranges, key=lambda row: row["span"]):
+        pieces = list(group)
+        begin, end = pieces[0]["begin"], pieces[-1]["end"]
+        same_bounds = all((piece.get("span_begin"), piece.get("span_end")) == (begin, end)
+                          and piece["begin"] < piece["end"] for piece in pieces)
+        contiguous = all(left["end"] == right["begin"] for left, right in zip(pieces, pieces[1:], strict=False))
+        if span in spans or not same_bounds or not contiguous or (intervals and intervals[-1][1] != begin):
+            raise ValueError("repeated work requires distinct contiguous whole native spans")
+        spans.add(span)
+        intervals.append((begin, end))
+    if len(intervals) != count:
+        raise ValueError("repeated work has incomplete native measurements")
+    return intervals
+
+
 class WorkCatalog:
     def __init__(self, graph_path, identities_path):
-        self.graph = json.loads(graph_path.read_text())
-        identities = json.loads(identities_path.read_text())
+        self.graph = read_json(graph_path)
+        identities = read_json(identities_path)
         self.domain, self.definitions = identities["domain"], identities["definitions"]
         self.features = identities["features"]
-        self.window = self.graph["evidence"]["window_ns"]
+        evidence = self.graph["evidence"]
+        self.window = evidence["window_ns"]
+        self.events = {point["event_id"]: point for point in evidence["events"]}
+        self.work_proofs = {proof["work_id"]: proof for proof in evidence["work"]}
 
         if self.window != identities["window_ns"]:
             raise ValueError("work identities and coarse graph come from different native observations")
@@ -70,9 +81,25 @@ class WorkCatalog:
     def __iter__(self):
         for piece in self.graph["work"]:
             definition, interval, point = self.positions[piece["start"], piece["finish"]]
-            if self.definitions[definition]["work"][interval]["kind"] != piece["kind"]:
-                raise ValueError("normalized work identity changes the measured interval kind")
+            declared = self.definitions[definition]["work"][interval]
+            if (declared["kind"] != piece["kind"]
+                    or declared.get("repeat_count", 1) != piece.get("repeat_count", 1)):
+                raise ValueError("normalized work identity changes the measured primitive or its repeat count")
             yield piece, definition, interval, self.features[point]
+
+
+    def service_ranges(self, work):
+        """Read independently measurable primitive intervals for a projected work item."""
+        count = work.get("repeat_count", 1)
+        if type(count) is not int or count < 1:
+            raise ValueError("work repeat count must be a positive int64")
+        if count == 1:
+            yield tuple(self.events[work[side]]["order"] for side in ("start", "finish"))
+            return
+        proof = self.work_proofs[work["id"]]
+        if proof["work_id"] != work["id"] or proof["repeat_count"] != count:
+            raise ValueError("repeated work has incomplete native measurements")
+        yield from whole_span_ranges(proof["ranges"], count)
 
 
 class ServiceSamples:

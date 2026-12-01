@@ -1,9 +1,10 @@
 """Bind measured work to a fit and publish the mathematical form used by the simulator."""
 
-import json
 from dataclasses import dataclass
 from importlib.metadata import distribution
 from pathlib import Path
+
+from prologue.common.io import read_json
 
 from .backends import BoundedCurve, LinearRegression
 from .models import ModelChoice, ServiceMeasurements, bounds
@@ -122,7 +123,7 @@ class ModelBindingRegistry:
             if not catalog.is_file():
                 catalog = next(item.locate() for item in installed.files if item.parts[-3:] == asset.parts)
 
-        families = json.loads(catalog.read_bytes())
+        families = read_json(catalog)
         registry = cls(ModelBackendRegistry(BoundedCurve()))
         registry.published[registry.default] = families[registry.default.family]
         for family, spec in families.items():

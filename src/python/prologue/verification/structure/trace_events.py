@@ -4,6 +4,7 @@ from collections import Counter
 
 from prologue.verification.core.action_identity import QueryResults
 from prologue.verification.core.graph_contents import GraphContents
+from prologue.verification.core.graph_ids import by_id, root_scope
 from prologue.verification.core.ingress import IngressEvidence
 from prologue.verification.core.pd_polling import PdPollingEvidence
 from prologue.verification.core.pd_prediction import PdPredictionEvidence
@@ -77,7 +78,7 @@ class PredictionEvents:
         self.execution_times.observe(row)
         self.stream_synchronization.observe(row)
         self.case.cpu.observe(row)
-        cpu_service = row["kind"] == "graph" and row["graph"]["scopes"][0]["role"] == "cpu_service"
+        cpu_service = row["kind"] == "graph" and root_scope(row["graph"])["role"] == "cpu_service"
 
         if not cpu_service:
             self.ingress.observe(row)
@@ -136,9 +137,9 @@ class PredictionEvents:
 
     def graph(self, row, cpu_service):
         graph = row["graph"]
-        root = graph["scopes"][0]
+        root = root_scope(graph)
         port = next(port for port in root["ports"] if port["name"] == "call.enter")
-        rank = graph["resources"][graph["events"][port["event"]]["resource"]]["rank"]
+        rank = by_id(graph["resources"], by_id(graph["events"], port["event"])["resource"])["rank"]
 
         if any(resource["rank"] != rank for resource in graph["resources"]):
             raise ValueError("action contains resources owned by another rank")

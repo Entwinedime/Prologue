@@ -10,7 +10,8 @@ from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from prologue.common.io import content_id, read_json
+from prologue.common.cost import whole_span_ranges
+from prologue.common.io import DigestDomain, canonical_utf8, content_id, read_json
 from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.libraries.release import asset_path
 from prologue.host.libraries.templates import TemplatePublication
@@ -18,21 +19,13 @@ from prologue.integrations.bindings import route, use_route
 from prologue.verification.core import RawCaseSource
 from prologue.verification.core.actions import ActionScopes
 from prologue.verification.core.adapters import device_effects, stream_declarations
+from prologue.verification.core.graph_ids import id_index
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.engine import FindingLedger, ReportBuilder
 
-try:
-    from orjson import loads as load_graph_json
-except ImportError:
-    load_graph_json = json.loads
-
 
 def read_graph(path):
-    data = path.read_bytes()
-    try:
-        return load_graph_json(data)
-    except json.JSONDecodeError:
-        return json.loads(data)
+    return read_json(path)
 
 
 class SourceEvidence:
@@ -40,12 +33,18 @@ class SourceEvidence:
 
     def __init__(self, facts, graph, clock, logical, details=False):
         self.facts, self.graph = facts, graph
+        self.spans = id_index(facts["spans"])
+        self.facts_resources = id_index(facts["resources"])
+        self.graph_resources = id_index(graph["resources"])
         self.evidence = graph["evidence"]
         self.counts = Counter()
         self.findings = FindingLedger(None if details else 3)
-        external = {event for event, point in enumerate(self.evidence["events"])
-                    if point["time_ns"] is None and "protocol_operand" in facts["spans"][point["span"]]
-                    and graph["resources"][graph["events"][event]["resource"]]["kind"] == "service"}
+        self.events = id_index(graph["events"])
+        self.event_evidence = id_index(self.evidence["events"], "event_id")
+        external = {event for event, point in self.event_evidence.items()
+                    if event in self.events and point["time_ns"] is None
+                    and "protocol_operand" in self.spans[point["span"]]
+                    and self.graph_resources[self.events[event]["resource"]]["kind"] == "service"}
         self.unmeasured_boundaries = logical | external
         self.maximum_inversion_ns = 0
         self.coverage = {}
@@ -57,24 +56,25 @@ class SourceEvidence:
             raise ValueError(message)
 
     def coordinate(self, anchor):
-        span = self.facts["spans"][anchor["span"]]
+        span = self.spans[anchor["span"]]
         if not span["begin"] <= anchor["order"] <= span["end"]:
             raise ValueError(f"anchor outside span: {anchor}")
         resource = span["resource"]
 
         # Serial boundaries can be shared by adjacent spans; concurrent services retain their own span identity.
-        return resource, anchor["order"], None if self.facts["resources"][resource]["serial"] else anchor["span"]
+        return resource, anchor["order"], None if self.facts_resources[resource]["serial"] else anchor["span"]
 
     def validate_mapping(self):
         facts, graph, evidence = self.facts, self.graph, self.evidence
-        self.require(len(graph["events"]) == len(evidence["events"]), "event evidence count differs")
-        self.require(len(graph["work"]) == len(evidence["work_spans"]), "work evidence count differs")
+        self.require(len(graph["events"]) == len(evidence["events"]) == len(self.events) == len(self.event_evidence)
+                     and self.events.keys() == self.event_evidence.keys(), "event evidence identities differ")
+        self.require(len(graph["work"]) == len(evidence["work"]), "work evidence count differs")
         self.require(len(graph["scopes"]) == len(facts["scopes"]), "source scope count differs")
         self.require(graph["environment"] == facts["environment"], "source environment differs")
-        self.require(graph["resources"] == [
-            {key: value for key, value in resource.items() if key not in {"observed", "payload"}}
-            for resource in facts["resources"]
-        ], "source resource descriptors differ")
+        self.require(self.graph_resources == {
+            index: {key: value for key, value in resource.items() if key not in {"observed", "payload"}}
+            for index, resource in self.facts_resources.items()
+        }, "source resource descriptors differ")
         measurements = facts["measurements"]
         self.require(
             all(evidence[key] == measurements[key] for key in ("clock", "window_ns")),
@@ -83,8 +83,15 @@ class SourceEvidence:
         times = {(item["resource"], item["order"]): item["time_ns"] for item in measurements["coordinates"]}
         coordinates = {}
 
-        for index, (event, anchor) in enumerate(zip(graph["events"], evidence["events"], strict=True)):
+        for index, event in self.events.items():
+            anchor = self.event_evidence[index]
             key = self.coordinate(anchor)
+            witness = {"span": anchor["span"], "order": anchor["order"]}
+            witnesses = {(point["span"], point["order"]) for point in anchor["anchors"]}
+            self.require(len(witnesses) == len(anchor["anchors"]) and (witness["span"], witness["order"]) in witnesses,
+                         f"event {index} has duplicate or missing anchors")
+            self.require(all(self.coordinate(point) == key for point in anchor["anchors"]),
+                         f"event {index} has inconsistent native anchors")
             if key in coordinates:
                 raise ValueError(f"duplicate projected coordinate: {key}")
             coordinates[key] = index
@@ -101,9 +108,12 @@ class SourceEvidence:
             return coordinates[coordinate]
 
         # Source endpoints are coordinates; after resolving them both declarations share one comparison.
-        for index, (native, projected) in enumerate(zip(facts["scopes"], graph["scopes"], strict=True)):
+        source_scopes = id_index(facts["scopes"])
+        projected_scopes = id_index(graph["scopes"])
+        self.require(source_scopes.keys() == projected_scopes.keys(), "source scope identities differ")
+        for index, native in source_scopes.items():
             expected = self.scope_contract(native, resolve)
-            actual = self.scope_contract(projected)
+            actual = self.scope_contract(projected_scopes[index])
             if expected != actual:
                 changed = sorted(key for key in expected.keys() | actual.keys()
                                  if key not in expected or key not in actual or expected[key] != actual[key])
@@ -111,12 +121,19 @@ class SourceEvidence:
 
         edges = {(edge["source"], edge["target"], edge["kind"]) for edge in graph["edges"]}
         native_edges = set()
+        omitted_submissions = defaultdict(set)
         for edge in facts["dependencies"]:
-            source, target = resolve(edge["source"]), resolve(edge["target"])
+            source = resolve(edge["source"])
+            target_coordinate = self.coordinate(edge["target"])
+            if target_coordinate not in coordinates and edge["kind"] == "submission":
+                required.add(target_coordinate)
+                omitted_submissions[target_coordinate].add(self.coordinate(edge["source"]))
+                continue
+            target = resolve(edge["target"])
             if source != target:
                 native_edges.add((source, target, edge["kind"]))
 
-        orders = self.validate_coverage(coordinates, required)
+        orders = self.validate_coverage(coordinates, required, omitted_submissions)
         self.require(edges == native_edges | orders, "projected dependencies omit or add source/serial relations")
         self.require(len(edges) == len(graph["edges"]), "projected dependencies repeat")
 
@@ -141,6 +158,7 @@ class SourceEvidence:
             ports.append(port)
 
         declaration["ports"] = ports
+        declaration["state_slots"] = scope.get("state_slots", [])
         for field in ("kv_accesses", "slot_accesses"):
             values = []
             for access in scope[field]:
@@ -154,17 +172,21 @@ class SourceEvidence:
 
         return declaration
 
-    def validate_coverage(self, coordinates, required):
-        parents = []
-        for index, scope in enumerate(self.facts["scopes"]):
-            parent = scope["parent"]
-            self.require((parent is None and index == 0) or (parent is not None and 0 <= parent < index),
-                         f"scope {index} has an invalid source parent")
-            parents.append(parent)
+    def validate_coverage(self, coordinates, required, omitted_submissions):
+        parents = {scope["id"]: scope["parent"] for scope in self.facts["scopes"]}
+        self.require(sum(parent is None for parent in parents.values()) == 1, "source scopes require one root")
+        depth = {}
+        for scope in parents:
+            chain, owner = set(), scope
+            while owner is not None and owner not in depth:
+                self.require(owner in parents and owner not in chain, f"scope {scope} has an invalid source parent")
+                chain.add(owner)
+                owner = parents[owner]
+            depth[scope] = len(chain) + (0 if owner is None else depth[owner])
 
         spans, boundaries, touching = defaultdict(list), defaultdict(list), defaultdict(set)
-        for index, span in enumerate(self.facts["spans"]):
-            resource = self.facts["resources"][span["resource"]]
+        for index, span in self.spans.items():
+            resource = self.facts_resources[span["resource"]]
             owner = None if resource["serial"] else index
             spans[span["resource"], owner].append((index, span))
 
@@ -172,6 +194,7 @@ class SourceEvidence:
                 required.add((span["resource"], position, owner))
                 touching[span["resource"], position, owner].add(span["scope"])
 
+        actual, removed = self.work_provenance(coordinates, omitted_submissions)
         self.require(required == coordinates.keys(), "projected boundaries omit or add source coordinates")
 
         for (resource, position, owner), event in coordinates.items():
@@ -179,12 +202,10 @@ class SourceEvidence:
 
         expected, orders = Counter(), set()
         for key, points in boundaries.items():
-            self.partition_lane(key, points, spans[key], touching, parents, expected, orders)
+            self.partition_lane(key, points, spans[key], touching, parents, depth, expected, orders, removed)
 
-        # Compare the whole partition, not just the pieces that survived projection.
-        actual = Counter((span, work["scope"], work["resource"], work["kind"], work["start"], work["finish"],
-                          json.dumps(work["copy"], sort_keys=True) if "copy" in work else None)
-                         for span, work in zip(self.evidence["work_spans"], self.graph["work"], strict=True))
+        self.require(all(source not in removed and target not in removed for source, target, _ in orders),
+                     "coarsening omitted a zero-cost order gap")
         self.require(
             actual == expected,
             f"source work coverage differs: {sum((expected - actual).values())} missing, "
@@ -195,23 +216,123 @@ class SourceEvidence:
 
         return orders
 
+    def work_provenance(self, coordinates, omitted_submissions):
+        actual, removed = Counter(), {}
+        retained = set(coordinates)
+        first_removed = max(self.events, default=-1) + 1
+        native_submissions = defaultdict(set)
+        for edge in self.facts["dependencies"]:
+            if edge["kind"] == "submission":
+                native_submissions[self.coordinate(edge["target"])].add(self.coordinate(edge["source"]))
+
+        works = id_index(self.graph["work"])
+        proofs = id_index(self.evidence["work"], "work_id")
+        self.require(works.keys() == proofs.keys(), "work evidence identities differ")
+        for index, work in works.items():
+            proof = proofs[index]
+            repeat = work.get("repeat_count", 1)
+            rule, sources = proof["rule"], proof["submission_sources"]
+            self.require(type(repeat) is int and repeat >= 1 and type(proof["repeat_count"]) is int
+                         and proof["repeat_count"] == repeat,
+                         "work evidence repeat count differs")
+            ranges = proof["ranges"]
+            spans = [item["span"] for item in ranges]
+            lane = self.graph_resources[work["resource"]]
+            host = lane["serial"] and lane["kind"] == "thread" and work["kind"] == "host"
+            stream = lane["serial"] and lane["kind"] == "stream" and work["kind"] == "device"
+            rules = {"atomic"} | ({"host_primitive", "host_repeat"} if host else set())
+            rules |= {"stream_primitive", "stream_repeat"} if stream else set()
+            self.require(rule in rules and bool(ranges), "work evidence uses an unsupported rule")
+            if rule == "atomic":
+                self.require(len(ranges) == repeat == 1 and not sources, "atomic work carries multiple native ranges")
+            elif rule.endswith("_primitive"):
+                self.require(repeat == 1 and len(set(spans)) == 1 and len(ranges) > 1,
+                             "a physical primitive crosses its original span")
+            else:
+                self.require(repeat > 1, "repeated work does not identify each distinct primitive")
+                whole_span_ranges(ranges, repeat)
+                points = set()
+                for span in set(spans):
+                    point = self.spans[span].get("work_point")
+                    self.require(isinstance(point, dict) and {"operation", "dtype", "shape"} <= point.keys()
+                                 and point.keys() <= {"operation", "dtype", "shape", "attributes"}
+                                 and all(isinstance(point[field], str) and point[field]
+                                         for field in ("operation", "dtype"))
+                                 and isinstance(point["shape"], list)
+                                 and all(type(n) is int and n >= 0 for n in point["shape"])
+                                 and isinstance(point.get("attributes", {}), dict),
+                                 "invalid or missing native work point")
+                    points.add(canonical_utf8({"attributes": {}} | point))
+                self.require(len(points) == 1, "repeated work changes its native work point")
+
+            def coordinate(item, side):
+                return self.coordinate({"span": item["span"], "order": item[side]})
+
+            start = coordinate(ranges[0], "begin")
+            finish = coordinate(ranges[-1], "end")
+            self.require(coordinates.get(start) == work["start"] and coordinates.get(finish) == work["finish"],
+                         "native work provenance changes its terminal boundaries")
+            if rule != "atomic":
+                self.require("copy" not in work, "coarsening changed a typed transfer operand")
+                for left, right in zip(ranges, ranges[1:], strict=False):
+                    seam = coordinate(left, "end")
+                    self.require(seam == coordinate(right, "begin"), "coarsening crossed a native order gap")
+                    self.require(seam in {start, finish} or seam not in retained,
+                                 "coarsening crossed a retained native coordinate")
+            if rule == "stream_repeat":
+                witnesses = {self.coordinate(source) for source in sources}
+                self.require(bool(sources) and witnesses == native_submissions[start],
+                             "stream coarsening lacks its independently observed submission source")
+                for prior, interval in zip(ranges, ranges[1:], strict=False):
+                    junction = coordinate(interval, "begin")
+                    secondary = native_submissions.get(junction)
+                    if secondary:
+                        self.require(prior["span"] != interval["span"] and secondary == witnesses
+                                     and omitted_submissions.pop(junction, None) == witnesses,
+                                     "stream coarsening changed its secondary release")
+                        for original in sources:
+                            self.require(self.spans[original["span"]]["scope"] == work["scope"],
+                                         "stream coarsening removed cross-scope submission")
+            else:
+                self.require(not sources, "non-stream rule claims a submission source")
+
+            for item in ranges:
+                span = self.spans[item["span"]]
+                self.require(span["scope"] == work["scope"] and span["kind"] == work["kind"]
+                             and span["resource"] == work["resource"], "work evidence changes its primitive")
+                self.require(item["begin"] < item["end"], "native work range is not increasing")
+                self.require((item.get("span_begin"), item.get("span_end")) == (span["begin"], span["end"]),
+                             "native work evidence changes the observed whole span")
+                endpoints = []
+                for side in ("begin", "end"):
+                    key = coordinate(item, side)
+                    if key not in coordinates:
+                        event = first_removed + len(removed)
+                        coordinates[key] = event
+                        removed[event] = work["scope"]
+                    endpoints.append(coordinates[key])
+                copy = json.dumps(work["copy"], sort_keys=True) if "copy" in work else None
+                identity = (item["span"], work["scope"], work["resource"], work["kind"], *endpoints, copy)
+                actual[identity] += 1
+        self.require(not omitted_submissions, "coarsening removed an unverified submission")
+        return actual, removed
+
     @staticmethod
-    def scope_owner(parents, owners):
+    def scope_owner(parents, depth, owners):
         pending = iter(owners)
         owner = next(pending)
         for other in pending:
-            # Parents always precede their children, so the larger index can advance safely to its parent.
             while owner != other:
-                if owner > other:
+                if depth[owner] >= depth[other]:
                     owner = parents[owner]
                 else:
                     other = parents[other]
         return owner
 
-    def partition_lane(self, key, points, spans, touching, parents, expected, orders):
+    def partition_lane(self, key, points, spans, touching, parents, depth, expected, orders, removed):
         """Rebuild the native partition and check every shared boundary's semantic owner."""
 
-        resource = self.facts["resources"][key[0]]
+        resource = self.facts_resources[key[0]]
         payload = resource["payload"]
         payload_ends = [end for _, end in payload]
         pending = iter(sorted(spans, key=lambda item: item[1]["begin"]))
@@ -231,7 +352,7 @@ class SourceEvidence:
             while active and active[0][0] <= begin:
                 heappop(active)
             index = -active[0][-1] if active else None
-            span = self.facts["spans"][index] if index is not None else None
+            span = self.spans[index] if index is not None else None
 
             # A shared boundary belongs to the common ancestor of both sides and all touching spans.
             owners = touching[key[0], begin, key[1]].copy()
@@ -243,7 +364,8 @@ class SourceEvidence:
             if not owners:
                 raise ValueError(f"event {start} has no source semantic owner")
             self.require(
-                self.graph["events"][start]["scope"] == self.scope_owner(parents, owners),
+                (removed[start] if start in removed else self.events[start]["scope"])
+                == self.scope_owner(parents, depth, owners),
                 f"event {start} changes source semantic owner",
             )
             preceding = span["scope"] if span is not None else None
@@ -269,8 +391,8 @@ class SourceEvidence:
 
 
     def timing(self, kind, index, source, target):
-        begin = self.evidence["events"][source]["time_ns"]
-        end = self.evidence["events"][target]["time_ns"]
+        begin = self.event_evidence[source]["time_ns"]
+        end = self.event_evidence[target]["time_ns"]
         if begin is None or end is None:
             missing = {event for event, time in ((source, begin), (target, end)) if time is None}
             if missing <= self.logical:
@@ -346,11 +468,12 @@ class LocalTemplateEvidence:
         needed = {shard["product"].partition("-")[0] for shard in shards}
         products = {}
         for name, digest in recording.receipt["assets"].items():
-            identity = content_id([recording.attempt_id, name])
+            identity = content_id(DigestDomain.BUILD_STEP, [recording.attempt_id, name])
             if identity not in needed:
                 continue
             product = read_json(asset_path(recording.session, name))
-            if (content_id(product) != digest or recording.attempt_id not in product["native_recordings"]
+            if (content_id(DigestDomain.BUILD_STEP, product) != digest
+                    or recording.attempt_id not in product["native_recordings"]
                     or product["acquisition_rule"] != recording.receipt["rule"]):
                 raise ValueError(f"qualified local product changed: {name}")
 

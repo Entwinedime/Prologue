@@ -1,3 +1,7 @@
+#include "core/contracts/checked_duration.hpp"
+
+#include "core/legacy/json_io.hpp"
+
 #include "core/performance/work_features.hpp"
 
 #include <algorithm>
@@ -19,8 +23,7 @@ nlohmann::json WorkFeatures::transport_operand(const GraphScope & scope) {
         const auto axis = "collective." + direction + "." + port.name + ".elements";
         std::int64_t elements = 1;
         for (const auto extent : port.tensor->shape) {
-            if (__builtin_mul_overflow(elements, extent, &elements))
-                throw std::overflow_error("collective operand element count exceeds the supported range");
+            elements = checked_mul(elements, extent, "/collective/elements");
         }
         axes_.emplace(axis, elements);
         ports[direction][port.name] = {
@@ -36,7 +39,7 @@ nlohmann::json WorkFeatures::transport_operand(const GraphScope & scope) {
         { "rank", group.rank }, { "implementation", scope.info.implementation }, { "ports", std::move(ports) },
     };
     const auto local = scope.info.bindings.find("local_implementation");
-    if (local != scope.info.bindings.end()) identity["local_implementation"] = *local;
+    if (local != nullptr) identity["local_implementation"] = *local;
     if (group.peer_rows) {
         auto names = nlohmann::json::array();
         for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
@@ -85,15 +88,15 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     // Inherited values enter the cost coordinate only when the work's own ports or guards use them.
     for (const auto & name : geometry) axes_.emplace(std::string(parameter_prefix_) + name, info.parameters.at(name));
     const auto batch = info.work->find("members");
-    if (batch == info.work->end()) return;
-    if (const auto phase = info.work->find("phase"); phase != info.work->end()) phase_ = phase->get_ref<const std::string &>();
+    if (batch == nullptr) return;
+    if (const auto phase = info.work->find("phase"); phase != nullptr) phase_ = std::get<std::string>(phase->value);
 
     // A local KV read gives the work an independent context-length and attention coordinate.
     const bool reads_kv = std::ranges::any_of(scope.kv_accesses, [](const auto & access) {
         return access.value.access == StateAccess::Read;
     });
     batch_axis_count_ = reads_kv ? BatchAxisCount : ContextTokens;
-    for (const auto & member : batch->get_ref<const nlohmann::json::array_t &>()) {
+    for (const auto & member : batch->elements()) {
         const auto query = member.at("new_tokens").get<double>();
         const auto context = member.at("context_tokens").get<double>();
         if (query < 0 || context < 0) throw std::invalid_argument("cost geometry has negative token lengths");

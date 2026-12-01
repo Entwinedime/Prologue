@@ -1,6 +1,7 @@
 """Measure fixed-graph service and identify the intervals eligible for modeled replacement."""
 
 from prologue.verification.core.adapters import framework_evidence, platform_evidence
+from prologue.verification.core.graph_ids import by_id, id_index
 
 from .fixed_timeline import CpuTransportInterval, ServiceInterval
 
@@ -33,7 +34,7 @@ class FixedServices:
                 elif piece["kind"] == "collective":
                     window = self.collective_window(rank, graph, piece, captured_collectives)
                     duration = window[1] - window[0] if window is not None else None
-                    resource = graph["resources"][piece["resource"]]
+                    resource = by_id(graph["resources"], piece["resource"])
                     basis = "observed_host_collective" if resource["kind"] == "thread" else "observed_device_collective"
 
                     if duration is None:
@@ -74,8 +75,8 @@ class FixedServices:
 
         posts = self.peers[destination] | {(rank, start)}
         lane = piece["resource"]
-        if graph["resources"][lane]["kind"] == "thread":
-            ports = {port["name"]: port["event"] for port in graph["scopes"][piece["scope"]]["ports"]}
+        if by_id(graph["resources"], lane)["kind"] == "thread":
+            ports = {port["name"]: port["event"] for port in by_id(graph["scopes"], piece["scope"])["ports"]}
             if (ports.get("call.enter"), ports.get("call.return")) != (start, finish):
                 return None
 
@@ -83,7 +84,7 @@ class FixedServices:
             if any(type(self.clock.point(*event)) is not int for event in posts | {destination}):
                 return None
         else:
-            events = graph["evidence"]["events"]
+            events = id_index(graph["evidence"]["events"], "event_id")
             if (lane, events[start]["order"], events[finish]["order"]) not in captured:
                 return None
 
@@ -115,7 +116,7 @@ class FixedServices:
 
         graph = self.case.sources[interval.rank][0].graph
         piece = graph["work"][interval.index]
-        scope = graph["scopes"][piece["scope"]]
+        scope = by_id(graph["scopes"], piece["scope"])
         copy = piece.get("copy", {})
         return {
             "kind": interval.kind,

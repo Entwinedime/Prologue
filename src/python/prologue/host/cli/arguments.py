@@ -4,6 +4,8 @@ from argparse import SUPPRESS
 from dataclasses import fields
 from pathlib import Path
 
+from prologue.host.runtime.native import configure_binary
+
 
 def routing(parser):
     for name, help_text in (("framework", "installed inference framework"), ("platform", "installed device platform"),
@@ -27,8 +29,12 @@ def paths(parser, *names):
 
 
 def modeling(parser, *, required=True):
-    parser.add_argument("--binary", type=Path, required=required, help="Docker-built C++ simulation engine")
-    parser.add_argument("--modeling-image", default="prologue-modeling:ubuntu24.04")
+    try:
+        default = configure_binary()
+    except ValueError:
+        default = None
+    parser.add_argument("--binary", type=Path, default=default, required=required and default is None,
+                        help="read-only portable C++ engine")
 
 
 def control(parser):

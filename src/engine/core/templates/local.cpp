@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/library.hpp"
 
 #include <algorithm>

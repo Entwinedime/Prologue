@@ -3,6 +3,8 @@
 from collections import Counter, defaultdict
 from itertools import chain
 
+from prologue.verification.core.graph_ids import by_id
+
 
 def readiness_parents(target, predecessors, joins):
     pending = list(predecessors[target])
@@ -102,7 +104,7 @@ class FixedBoundaries:
                 scope = (
                     {"cpu_protocol": call.source()}
                     if call
-                    else self.case.sources[rank][0].graph["events"][event]["scope"]
+                    else self.case.sources[rank][0].event_by_id[event]["scope"]
                 )
                 first = {
                     "rank": rank,
@@ -173,7 +175,7 @@ class FixedBoundaries:
                 role = "cpu_protocol"
             else:
                 graph = self.case.sources[rank][0].graph
-                resource = graph["resources"][graph["events"][event]["resource"]]
+                resource = by_id(graph["resources"], by_id(graph["events"], event)["resource"])
                 role = "observer_join" if (rank, event) in self.observer_joins else resource["role"]
 
             group = groups.setdefault(role, {"count": 0, "max_lower_ns": 0})

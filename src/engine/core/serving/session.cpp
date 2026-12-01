@@ -1,3 +1,7 @@
+#include "core/legacy/json_io.hpp"
+
+#include "core/serving/action.hpp"
+
 #include "core/serving/session.hpp"
 
 #include "core/serving/execution/communication.hpp"

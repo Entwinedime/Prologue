@@ -1,6 +1,5 @@
 """Collect the same work coordinates from projected graphs and prediction gaps."""
 
-import json
 from collections import ChainMap, Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -8,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from prologue.common.cost import cost_features, cost_identity
-from prologue.common.io import write_json
+from prologue.common.io import decode_json, read_json, write_json
 from prologue.host.performance.fitting import FittedCosts
 from prologue.host.performance.registry import service_models
 
@@ -34,7 +33,7 @@ class WorkPoint:
         return cls(domain, definition, interval, features["phase"], tuple(sorted(features["axes"].items())), transport)
 
     def features(self):
-        transport = json.loads(self.transport) if self.transport is not None else None
+        transport = decode_json(self.transport) if self.transport is not None else None
         return cost_features(dict(self.axes), phase=self.phase, transport=transport)
 
 
@@ -130,7 +129,7 @@ class CostRequirements:
 
             model.run_model("cost-points", result_path, points_path, asset_path)
             with accounting():
-                estimates = json.loads(result_path.read_text())
+                estimates = read_json(result_path)
                 return {point: estimate for points, results in zip(groups.values(), estimates, strict=True)
                         for point, estimate in zip(points, results, strict=True)}
 

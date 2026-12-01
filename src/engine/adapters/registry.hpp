@@ -36,6 +36,7 @@ struct Framework {
 };
 
 const Framework & framework(const nlohmann::json & environment);
+const Framework & framework(const StructuredValue & environment);
 const Framework & framework(const std::map<std::size_t, TemplateLibrary> & libraries);
 
 } // namespace prologue

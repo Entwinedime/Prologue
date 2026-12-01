@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from prologue.common.io import read_json, write_json
 from prologue.host.performance.requirements import CostRequirements
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 from prologue.verification.core import compare_request_metrics
 from prologue.verification.core.source import ProductionEvidence
 from prologue.verification.runner import VerificationRun
@@ -329,8 +329,8 @@ class FixedPerformance(VerificationRun):
             self.report["post_graph_host_wakes"] = reference.post_graph_host_wakes
         self.report["fixed_host_fences"] = reference.fence_evidence
         self.report["fixed_device_dispatch"] = reference.device_dispatch
-        model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
-        self.report["modeling_image"] = model.image
+        model = NativeEngineRunner(args.binary, args.timeout)
+        self.report["engine_sha256"] = model.sha256
 
         with TemporaryDirectory(prefix=".fixed-", dir=self.output) as scratch:
             scratch = Path(scratch)

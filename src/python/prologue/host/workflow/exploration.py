@@ -11,7 +11,8 @@ from prologue.common.io import read_json, write_json
 from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.docker import DockerImage
 from prologue.host.runtime.limits import OperationLimit, Usage, retained_bytes
-from prologue.host.runtime.workspace import BinarySnapshot, TaskWorkspace, file_lock
+from prologue.host.runtime.native import NativeEngineRunner, configure_binary
+from prologue.host.runtime.workspace import TaskWorkspace, file_lock
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
 from prologue.host.workflow.report import ExplorationReport
@@ -24,7 +25,7 @@ class ExplorationTask:
         self.root = (args.output or Path("data") / f"{stamp}_exploration").resolve()
         self.release = LibraryRelease(args.libraries)
         self.adapter = adapter
-        self.binary = args.binary.resolve(strict=True)
+        self.binary = configure_binary(args.binary).absolute()
         self.source = source
 
         if (
@@ -53,11 +54,10 @@ class ExplorationTask:
         )
         self.runtime = {
             "control_image": DockerImage.id(args.control_image),
-            "modeling_image": DockerImage.id(args.modeling_image),
         }
         self.run_options = PredictionOptions(
             output=self.root,
-            binary=self.root / "inputs/prologue",
+            binary=self.binary,
             timeout=args.timeout,
             execution_trace=args.details,
             **self.runtime,
@@ -75,9 +75,9 @@ class ExplorationTask:
     def prepare(self, acquisition):
         directory = self.root / "inputs"
         manifest = directory / "task.json"
-        snapshot = BinarySnapshot(self.binary)
+        engine = NativeEngineRunner(self.binary, self.run_options.timeout)
         identity = {"input": self.source, "libraries": str(self.release.directory), "release_id": self.release.identity,
-                    "images": self.runtime, "binary": snapshot.digest, "details": self.run_options.execution_trace}
+                    "images": self.runtime, "binary": engine.sha256, "details": self.run_options.execution_trace}
 
         if acquisition:
             identity.update(
@@ -91,14 +91,12 @@ class ExplorationTask:
             if draft is not None:
                 inputs = draft / directory.name
                 inputs.mkdir()
-                snapshot.copy_to(inputs / "prologue")
                 write_json(inputs / manifest.name, identity, indent=2)
 
                 return
 
         if read_json(manifest) != identity:
             raise ValueError("exploration input, release or runtime changed; use a new output directory")
-        snapshot.check(directory / "prologue")
 
     def explore(self, acquisition):
         targets = []

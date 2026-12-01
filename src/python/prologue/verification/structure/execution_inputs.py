@@ -3,7 +3,7 @@
 import json
 from collections import Counter, defaultdict
 
-from prologue.common.io import read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.verification.core.ingress import IngressEvidence
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.core.source_clock import ClockRealization
@@ -43,20 +43,26 @@ class NativeInputs:
         layouts = None if self.layouts is None else read_json(self.layouts / f"{rank}-layouts.json")
         if layouts is not None and set(layouts) != {str(index) for index in identities}:
             raise ValueError("timing layouts and independently observed action scopes differ")
-        if layouts is not None and sum(len(layout["identity"][-1]) for layout in layouts.values()) != len(
-            graph["work"]
-        ):
-            raise ValueError(f"rank {rank} action cuts omit or repeat native work")
+        if layouts is not None:
+            expected = Counter((source.action_owner(work["scope"], identities), work["start"], work["finish"])
+                               for work in graph["work"])
+            observed = Counter()
+            for scope, layout in layouts.items():
+                events = self.layout_events(layout)
+                observed.update((int(scope), events[work["start_event_slot"]], events[work["finish_event_slot"]])
+                                for work in layout["identity"]["work"])
+            if observed != expected:
+                raise ValueError(f"rank {rank} action cuts omit, repeat or change the owner of native work")
 
         services = case.measured_service_pairs(rank, graph, raw) if layouts is not None else set()
         self.counts["unmeasured_work_finishes"] += sum(
-            evidence["events"][work["finish"]]["time_ns"] is None for work in graph["work"]
+            source.event_evidence[work["finish"]]["time_ns"] is None for work in graph["work"]
         )
 
         for index, identity in identities.items():
-            scope = graph["scopes"][index]
+            scope = source.scope_by_id[index]
             entered = next(port["event"] for port in scope["ports"] if port["name"] == "call.enter")
-            begin = evidence["events"][entered]["time_ns"]
+            begin = source.event_evidence[entered]["time_ns"]
 
             if begin is None:
                 raise ValueError(f"rank {rank} action {index} event {entered} has no measured entry")
@@ -80,20 +86,38 @@ class NativeInputs:
 
             self.steps[group].append((begin, record, None))
 
+    @staticmethod
+    def layout_events(layout):
+        events = []
+        for slot, binding in enumerate(layout["event_bindings"]):
+            if binding.keys() != {"event_slot", "event_id"} or binding["event_slot"] != slot:
+                raise ValueError("action layout event bindings must be dense and ordered")
+            events.append(binding["event_id"])
+        if len(set(events)) != len(events):
+            raise ValueError("action layout repeats a native event")
+        return events
+
     def layout_conditions(self, record, layout, case, rank, index, realization, origin, services):
         clock = case.clocks[rank]
-        record["layout"] = self.layout_values.intern(layout["identity"])
+        identity = layout["identity"]
+        if content_id(DigestDomain.LAYOUT, identity) != layout["layout_id"]:
+            raise ValueError("action layout digest differs")
+        if layout["action_kind"] != identity["actions"][0]["action_kind"]:
+            raise ValueError("action layout changes its candidate action kind")
+        record["layout"] = self.layout_values.intern({"layout_id": layout["layout_id"], "identity": identity})
 
         # The full work signature selects the graph. Timing consumes only its two event coordinates.
-        work_endpoints = (interval[2:4] for interval in layout["identity"][-1])
+        events = self.layout_events(layout)
+        work_endpoints = ((interval["start_event_slot"], interval["finish_event_slot"])
+                          for interval in layout["identity"]["work"])
         record["services"] = [
             [start, finish]
             for start, finish in work_endpoints
-            if (layout["events"][start], layout["events"][finish]) in services
+            if (events[start], events[finish]) in services
         ]
         record["endpoints"] = []
 
-        for event in layout["events"]:
+        for event in events:
             measured = clock.window(event)
             if measured is None:
                 if event not in case.logical[rank]:
@@ -111,7 +135,7 @@ class NativeInputs:
 
             record["endpoints"].append([event, time_ns])
 
-        self.counts["measured_work"] += len(layout["identity"][-1])
+        self.counts["measured_work"] += len(layout["identity"]["work"])
         self.counts["isolated_observed_services"] += len(record["services"])
 
     def boundary_conditions(self, record, layout, case, rank, index, realization, origin):

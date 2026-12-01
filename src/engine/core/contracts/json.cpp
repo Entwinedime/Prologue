@@ -1,0 +1,349 @@
+#include "core/contracts/json.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <fstream>
+#include <memory>
+#include <type_traits>
+
+#include <yyjson.h>
+
+#include "core/contracts/sha256.hpp"
+
+namespace prologue {
+namespace {
+
+std::string pointer_child(const std::string & parent, std::string_view key) {
+    std::string result = parent + "/";
+    for (const auto character : key) {
+        if (character == '~') result += "~0";
+        else if (character == '/') result += "~1";
+        else if (character == '\0') result += "\\u0000";
+        else result += character;
+    }
+    return result;
+}
+
+Result<StructuredValue> raw_number(std::string_view token, const std::string & pointer) {
+    if (token.find_first_of(".eE") == token.npos) {
+        std::int64_t value{};
+        const auto result = std::from_chars(token.begin(), token.end(), value);
+        if (result.ec == std::errc{} && result.ptr == token.end()) return StructuredValue{value};
+        return std::unexpected(Diagnostic{ErrorCode::overflow, pointer, "JSON integer outside int64"});
+    }
+    double value{};
+    const auto result = std::from_chars(token.begin(), token.end(), value);
+    const auto significand = token.substr(0, token.find_first_of("eE"));
+    if (result.ec == std::errc{} && result.ptr == token.end() && std::isfinite(value) &&
+            (value != 0 || significand.find_first_of("123456789") == significand.npos))
+        return StructuredValue{value};
+    return std::unexpected(Diagnostic{ErrorCode::overflow, pointer, "JSON number outside finite binary64 range"});
+}
+
+Result<StructuredValue> decode(yyjson_val * node, const std::string & pointer, std::size_t depth, std::size_t & remaining) {
+    if (depth > max_json_depth || remaining == 0)
+        return std::unexpected(Diagnostic{ErrorCode::limit, pointer, "JSON exceeds depth or node budget"});
+    --remaining;
+    if (yyjson_is_null(node)) return StructuredValue{};
+    if (yyjson_is_bool(node)) return StructuredValue{yyjson_get_bool(node)};
+    if (yyjson_is_raw(node)) return raw_number({yyjson_get_raw(node), yyjson_get_len(node)}, pointer);
+    if (yyjson_is_str(node)) {
+        std::string_view value(yyjson_get_str(node), yyjson_get_len(node));
+        if (value.find('\0') != value.npos)
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, pointer, "NUL in JSON string"});
+        return StructuredValue{std::string(value)};
+    }
+    if (yyjson_is_arr(node)) {
+        const auto count = yyjson_arr_size(node);
+        if (count > remaining)
+            return std::unexpected(Diagnostic{ErrorCode::limit, pointer, "JSON exceeds node budget"});
+        StructuredValue::Array array;
+        array.reserve(count);
+        auto iter = yyjson_arr_iter_with(node);
+        while (auto * child = yyjson_arr_iter_next(&iter)) {
+            auto value = decode(child, pointer_child(pointer, std::to_string(array.size())), depth + 1, remaining);
+            if (!value) return value;
+            array.push_back(std::move(*value));
+        }
+        return StructuredValue{std::move(array)};
+    }
+    StructuredValue::SortedObject object;
+    auto iter = yyjson_obj_iter_with(node);
+    while (auto * name = yyjson_obj_iter_next(&iter)) {
+        const std::string_view key(yyjson_get_str(name), yyjson_get_len(name));
+        const auto child_pointer = pointer_child(pointer, key);
+        if (depth >= max_json_depth || remaining == 0)
+            return std::unexpected(Diagnostic{ErrorCode::limit, child_pointer, "JSON exceeds depth or node budget"});
+        --remaining;
+        if (key.find('\0') != key.npos || object.contains(key))
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, child_pointer, "duplicate or NUL JSON key"});
+        auto value = decode(yyjson_obj_iter_get_val(name), child_pointer, depth + 1, remaining);
+        if (!value) return value;
+        object.emplace(key, std::move(*value));
+    }
+    return StructuredValue{std::move(object)};
+}
+
+Result<void> quoted(std::string & out, std::string_view input) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    // Validate UTF-8 at the writer boundary as values can also be constructed in memory.
+    for (std::size_t i = 0; i < input.size();) {
+        const auto lead = static_cast<unsigned char>(input[i++]);
+        if (lead < 0x80) {
+            if (!lead) return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "NUL in JSON string"});
+            continue;
+        }
+        const auto count = lead < 0xe0 ? 1u : lead < 0xf0 ? 2u : 3u;
+        if (lead < 0xc2 || lead > 0xf4 || count > input.size() - i)
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "invalid UTF-8 in JSON string"});
+        const auto second = static_cast<unsigned char>(input[i]);
+        if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+            (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "invalid UTF-8 in JSON string"});
+        for (unsigned j = 0; j < count; ++j) {
+            if ((static_cast<unsigned char>(input[i++]) & 0xc0) != 0x80)
+                return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "invalid UTF-8 in JSON string"});
+        }
+    }
+    out += '"';
+    for (const auto byte : input) {
+        switch (byte) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (const auto code = static_cast<unsigned char>(byte); code < 0x20) {
+                out += "\\u00";
+                out += hex[code >> 4];
+                out += hex[code & 15];
+            } else out += byte;
+        }
+    }
+    out += '"';
+    return {};
+}
+
+void canonical_real(std::string & out, double number) {
+    if (number >= -0x1p63 && number < 0x1p63 && std::trunc(number) == number) {
+        out += std::to_string(static_cast<std::int64_t>(number));
+        return;
+    }
+    if (number < 0) out += '-';
+    char bytes[64];
+    const auto result = std::to_chars(bytes, bytes + sizeof(bytes), std::abs(number), std::chars_format::scientific);
+    const std::string_view shortest(bytes, result.ptr);
+    const auto marker = shortest.find('e');
+    std::string digits(shortest.substr(0, marker));
+    if (const auto dot = digits.find('.'); dot != digits.npos) digits.erase(dot, 1);
+    auto exponent = shortest.substr(marker + 1);
+    if (exponent.front() == '+') exponent.remove_prefix(1);
+    int power{};
+    std::from_chars(exponent.begin(), exponent.end(), power);
+    if (power < -4 || power >= 16) {
+        out += digits[0];
+        if (digits.size() > 1) {
+            out += '.';
+            out += digits.substr(1);
+        }
+        out += 'e';
+        out += std::to_string(power);
+        return;
+    }
+    const int point = power + 1;
+    if (point <= 0) {
+        out += "0.";
+        out.append(static_cast<std::size_t>(-point), '0');
+        out += digits;
+    } else {
+        const auto boundary = static_cast<std::size_t>(point);
+        out += digits.substr(0, boundary);
+        if (boundary < digits.size()) {
+            out += '.';
+            out += digits.substr(boundary);
+        } else {
+            out.append(boundary - digits.size(), '0');
+        }
+    }
+}
+
+Result<void> encode(std::string & out, const StructuredValue & value, bool canonical, std::size_t depth,
+                    std::size_t & remaining) {
+    if (depth > max_json_depth || remaining == 0)
+        return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds depth or node budget"});
+    --remaining;
+    return std::visit([&]<class T>(const T & item) -> Result<void> {
+        if constexpr (std::is_same_v<T, std::nullptr_t>) out += "null";
+        else if constexpr (std::is_same_v<T, bool>) out += item ? "true" : "false";
+        else if constexpr (std::is_same_v<T, std::int64_t>) out += std::to_string(item);
+        else if constexpr (std::is_same_v<T, double>) {
+            if (!std::isfinite(item))
+                return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "nonfinite JSON number"});
+            if (canonical) canonical_real(out, item);
+            else {
+                char bytes[64];
+                const auto result = std::to_chars(bytes, bytes + sizeof(bytes), item, std::chars_format::general);
+                const std::string_view token(bytes, result.ptr);
+                out += token;
+                if (token.find_first_of(".eE") == token.npos) out += ".0";
+            }
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (auto status = quoted(out, item); !status) return status;
+        } else {
+            constexpr bool array = std::is_same_v<T, StructuredValue::Array>;
+            out += array ? '[' : '{';
+            bool first = true;
+            for (const auto & entry : item) {
+                if (!first) out += ',';
+                first = false;
+                if constexpr (array) {
+                    if (auto status = encode(out, entry, canonical, depth + 1, remaining); !status) return status;
+                } else {
+                    if (remaining == 0)
+                        return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds node budget"});
+                    --remaining;
+                    if (auto status = quoted(out, entry.first); !status) return status;
+                    out += ':';
+                    if (auto status = encode(out, entry.second, canonical, depth + 1, remaining); !status) return status;
+                }
+            }
+            out += array ? ']' : '}';
+        }
+        if (out.size() > max_json_bytes)
+            return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds byte budget"});
+        return {};
+    }, value.value);
+}
+
+Result<std::string> serialize(const StructuredValue & value, bool canonical) {
+    std::string output;
+    std::size_t remaining = max_json_nodes;
+    if (auto status = encode(output, value, canonical, 0, remaining); !status)
+        return std::unexpected(std::move(status.error()));
+    return output;
+}
+
+bool digest_shape(std::string_view digest) {
+    return digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == digest.npos;
+}
+
+bool release_preimage(const StructuredValue & value) {
+    constexpr std::string_view digest_fields[] = {"structure_id", "performance_id", "sglang_contract_digest",
+                                                   "cost_families_digest", "engine_binary_digest"};
+    if (!value.is_object() || value.size() != std::size(digest_fields) + 2) return false;
+    const auto * revision = value.find("abi_revision");
+    const auto * captures = value.find("capture_ids");
+    if (!revision || !captures || !captures->is_array()) return false;
+    const auto * text = std::get_if<std::string>(&revision->value);
+    if (!text || text->empty()) return false;
+    for (const auto name : digest_fields) {
+        const auto * field = value.find(name);
+        const auto * digest = field ? std::get_if<std::string>(&field->value) : nullptr;
+        if (!digest || !digest_shape(*digest)) return false;
+    }
+    std::string_view previous;
+    for (const auto & field : captures->elements()) {
+        const auto * digest = std::get_if<std::string>(&field.value);
+        if (!digest || !digest_shape(*digest) || *digest <= previous) return false;
+        previous = *digest;
+    }
+    return true;
+}
+
+} // namespace
+
+StructuredValue::StructuredValue(std::initializer_list<SortedObject::value_type> fields) : value(SortedObject{}) {
+    for (const auto & field : fields) {
+        if (!members().insert(field).second) throw std::invalid_argument("duplicate structured object key");
+    }
+}
+
+const StructuredValue * StructuredValue::find(std::string_view key) const {
+    if (!is_object()) return nullptr;
+    const auto found = members().find(key);
+    return found == members().end() ? nullptr : &found->second;
+}
+
+const StructuredValue & StructuredValue::at(std::string_view key) const {
+    if (const auto * field = find(key)) return *field;
+    throw std::out_of_range("missing structured field: " + std::string(key));
+}
+
+bool StructuredValue::operator<(const StructuredValue & other) const {
+    if (value.index() != other.value.index()) return value.index() < other.value.index();
+    return std::visit([&]<class T>(const T & left) {
+        if constexpr (std::same_as<T, std::nullptr_t>) return false;
+        else return left < std::get<T>(other.value);
+    }, value);
+}
+
+Result<JsonDocument> JsonDocument::parse(std::string_view input) {
+    if (input.size() > max_json_bytes)
+        return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds byte budget"});
+    yyjson_read_err error{};
+    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(
+        yyjson_read_opts(const_cast<char *>(input.data()), input.size(), YYJSON_READ_NUMBER_AS_RAW, nullptr, &error),
+        yyjson_doc_free);
+    if (!document)
+        return std::unexpected(Diagnostic{ErrorCode::invalid_json, "", std::string(error.msg) + " at byte " + std::to_string(error.pos)});
+    std::size_t remaining = max_json_nodes;
+    auto root = decode(yyjson_doc_get_root(document.get()), "", 0, remaining);
+    if (!root) return std::unexpected(std::move(root.error()));
+    return JsonDocument(std::move(*root));
+}
+
+Result<JsonDocument> JsonDocument::read(const std::filesystem::path & path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot open JSON " + path.string()});
+    std::string bytes;
+    char buffer[8192];
+    while (stream.read(buffer, sizeof(buffer)) || stream.gcount()) {
+        bytes.append(buffer, static_cast<std::size_t>(stream.gcount()));
+        if (bytes.size() > max_json_bytes)
+            return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds byte budget: " + path.string()});
+    }
+    if (stream.bad()) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot read JSON " + path.string()});
+    return parse(bytes);
+}
+
+const StructuredValue & root_view(const JsonDocument & document) noexcept { return *document.root_; }
+Result<std::string> wire_json(const StructuredValue & value) { return serialize(value, false); }
+Result<std::string> canonical_utf8(const StructuredValue & value) { return serialize(value, true); }
+
+Result<std::string> content_id(DigestDomain domain, const StructuredValue & value) {
+    constexpr std::string_view names[] = {"template", "template-frame", "interface", "layout", "action", "primitive",
+                                          "work", "manifest", "release", "build-step", "shared"};
+    const auto index = static_cast<std::size_t>(domain);
+    if (index >= std::size(names)) return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "unknown digest domain"});
+    if (domain == DigestDomain::manifest) {
+        const auto * kind = value.find("kind");
+        const auto * name = kind ? std::get_if<std::string>(&kind->value) : nullptr;
+        if (!name || name->empty())
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/kind", "manifest requires a nonempty string kind"});
+    }
+    if (domain == DigestDomain::release && !release_preimage(value))
+        return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/preimage", "invalid release digest preimage"});
+    const auto encoded = canonical_utf8(value);
+    if (!encoded) return std::unexpected(encoded.error());
+    return sha256("prologue." + std::string(names[index]) + ".v2:" + *encoded);
+}
+
+Result<void> validate_release(const StructuredValue & release, std::span<const std::string> capture_ids) {
+    if (!release.is_object() || release.size() != 2 || !release.contains("release_id") || !release.contains("preimage"))
+        return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "release requires release_id and preimage"});
+    const auto & preimage = release.at("preimage");
+    const auto digest = content_id(DigestDomain::release, preimage);
+    if (!digest) return std::unexpected(digest.error());
+    if (release.at("release_id") != StructuredValue(*digest))
+        return std::unexpected(Diagnostic{ErrorCode::conflict, "/release_id", "release digest mismatch"});
+    const auto actual = preimage.at("capture_ids").get<std::vector<std::string>>();
+    if (!std::ranges::equal(actual, capture_ids))
+        return std::unexpected(Diagnostic{ErrorCode::conflict, "/preimage/capture_ids", "release capture closure differs"});
+    return {};
+}
+
+} // namespace prologue

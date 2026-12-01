@@ -6,6 +6,7 @@ from itertools import zip_longest
 from prologue.common.io import write_json
 from prologue.verification.core import ReferenceRecording
 from prologue.verification.core.action_identity import ActionIdentity
+from prologue.verification.core.graph_ids import root_scope, trace_event_ids
 from prologue.verification.core.ingress import IngressEvidence
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.engine import TraceReader
@@ -33,7 +34,7 @@ class ScheduleComparison:
             for index, identity in identities.items():
                 if identity["action"] != "run_batch":
                     continue
-                scope = contents.graph["scopes"][index]
+                scope = contents.scope_by_id[index]
                 ports = {port["name"]: port["event"] for port in scope["ports"]}
                 observed = [clock.window(ports[name]) for name in ("call.enter", "call.return")]
 
@@ -68,7 +69,7 @@ class ScheduleComparison:
             elif kind == "input_read":
                 self.ingress.observe(row)
             elif kind == "graph":
-                scope = row["graph"]["scopes"][0]
+                scope = root_scope(row["graph"])
                 if scope["role"] != "run_batch":
                     continue
 
@@ -76,7 +77,8 @@ class ScheduleComparison:
                 group = self.reference.groups[work["rank"]]
                 stamp = {**self.decision(work, None, None), "submitted_ns": row["time_ns"]}
                 self.predicted[group].append(stamp)
-                ports = {port["name"]: row["event_ids"][port["event"]] for port in scope["ports"]}
+                event_ids = trace_event_ids(row)
+                ports = {port["name"]: event_ids[port["event"]] for port in scope["ports"]}
                 pending[ports["call.enter"]] = stamp, "entered_ns"
                 pending[ports["call.return"]] = stamp, "returned_ns"
             elif kind == "completion" and row["event"] in pending:

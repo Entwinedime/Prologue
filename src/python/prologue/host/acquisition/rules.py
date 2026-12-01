@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Protocol
 
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.options import LocalAcquisitionOptions, QualificationOptions
 from prologue.host.acquisition.recording import LocalSession, PublishedCapture
@@ -75,7 +75,7 @@ class LocalAcquisition:
 
         matches = [rule for rule in self.rules.values() if rule.matches(query)]
         if not matches:
-            raise EvidenceGap("no_matching_rule", query=content_id(query))
+            raise EvidenceGap("no_matching_rule", query=content_id(DigestDomain.WORK, query))
         return matches
 
     @staticmethod
@@ -90,7 +90,7 @@ class LocalAcquisition:
 
     def session_key(self, query, deployment):
         rule = next(self.ranked(self.matching(query, deployment)))
-        return rule.name, content_id(rule.session_key(query, deployment))
+        return rule.name, content_id(DigestDomain.WORK, rule.session_key(query, deployment))
 
     def run(self, arguments, queries, deployment, limit=None, processing=nullcontext, *, available_queries=None):
         if not queries:
@@ -102,7 +102,7 @@ class LocalAcquisition:
             if available_queries is not None and request.is_file():
 
                 # A fit can shrink demand while a claimed native session is still recoverable.
-                available = {content_id(query): query for query in available_queries}
+                available = {content_id(DigestDomain.WORK, query): query for query in available_queries}
                 keys = read_json(request)["queries"]
                 if not available.keys() >= set(keys):
                     raise ValueError("the training source no longer supplies the original local queries")
@@ -195,7 +195,8 @@ class LocalAcquisition:
             status = "qualified" if all(answer["status"] == "qualified" for answer in answers) else "incomplete"
         receipt.update(status=status, answers=answers, native_recording=recording.attempt_id,
                        image=recording.inputs["image"], physical_devices=recording.inputs["physical_devices"],
-                       assets={name: content_id(product) for name, product in products.items()})
+                       assets={name: content_id(DigestDomain.BUILD_STEP, product)
+                               for name, product in products.items()})
         limit.check()
 
         return receipt
@@ -230,7 +231,7 @@ class LocalAcquisition:
         return receipt
 
     def observe(self, arguments, queries, deployment, session, limit, processing):
-        keys = [content_id(query) for query in queries]
+        keys = [content_id(DigestDomain.WORK, query) for query in queries]
         request = {"queries": keys, "deployment": deployment, "source_image": arguments.source_image}
         if self.context.release_id is not None:
             request["release"] = self.context.release_id

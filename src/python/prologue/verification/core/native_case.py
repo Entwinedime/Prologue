@@ -12,6 +12,7 @@ from prologue.verification.core.adapters import device_coordinates
 from prologue.verification.core.connections import Connections
 from prologue.verification.core.cpu_protocol import CpuProtocolEvidence
 from prologue.verification.core.graph_contents import GraphContents
+from prologue.verification.core.graph_ids import by_id, id_index
 from prologue.verification.core.pd_payload import PdPayloadEvidence
 from prologue.verification.core.protocol import PdStateEvidence
 from prologue.verification.core.resource_effects import ResourceEffectComparison
@@ -96,8 +97,8 @@ class NativeCase:
         identities = {}
         controls = defaultdict(set)
         findings = FindingLedger()
-        for index, scope in enumerate(graph["scopes"]):
-            if not ActionIdentity.selected(index, scope):
+        for index, scope in source.scope_by_id.items():
+            if not ActionIdentity.selected(scope, source.root):
                 continue
 
             try:
@@ -120,8 +121,8 @@ class NativeCase:
                 logical_coordinates = device_coordinates(self.capture, self.graphs, rank, raw, graph)
 
             logical = {}
-            for event, point in enumerate(graph["evidence"]["events"]):
-                coordinate = graph["events"][event]["resource"], point["order"]
+            for event, point in source.contents.event_evidence.items():
+                coordinate = source.contents.event_by_id[event]["resource"], point["order"]
                 if point["time_ns"] is None and coordinate in logical_coordinates:
                     logical[event] = logical_coordinates[coordinate]
 
@@ -146,7 +147,7 @@ class NativeCase:
                 raise ValueError(f"elided waits at rank {rank} own measured boundaries: {sorted(invalid)}")
 
         clock = ClockConstraints(graph, raw["device_clock"])
-        measured_events = {event for event, point in enumerate(clock.points) if point is not None}
+        measured_events = {event for event, point in clock.points.items() if point is not None}
 
         # Clock inequalities are transitive, so this check needs no second graph.
         for source_event, target_event in source.dependencies.measured_dependencies(measured_events):
@@ -191,20 +192,24 @@ class NativeCase:
     def measured_service_pairs(self, rank, graph, raw, *, resources=None):
         if resources is None:
             resources = read_json(self.graphs / f"{rank}-facts.json")["resources"]
-        payload = [{tuple(row) for row in lane["payload"]} for lane in resources]
-        queries = {(raw["scopes"][read["scope"]]["thread"], read["begin_counter"], read["end_counter"])
+        def lane_key(lane):
+            return lane["kind"], lane["rank"], lane["identity"]
+
+        payload = {lane_key(lane): {tuple(row) for row in lane["payload"]} for lane in resources}
+        queries = {(by_id(raw["scopes"], read["scope"])["thread"], read["begin_counter"], read["end_counter"])
                    for read in raw["state_queries"]}
-        events = graph["evidence"]["events"]
+        events = id_index(graph["evidence"]["events"], "event_id")
+        lanes = id_index(graph["resources"])
         result = set()
 
         for piece in graph["work"]:
             lane = piece["resource"]
-            resource = graph["resources"][lane]
+            resource = lanes[lane]
             start, finish = piece["start"], piece["finish"]
             bounds = events[start]["order"], events[finish]["order"]
 
             # One actual task/copy, or an independently cut CPU read, has no inter-task gap to charge.
-            if piece["kind"] in {"device", "transfer", "communication"} and bounds in payload[lane]:
+            if piece["kind"] in {"device", "transfer", "communication"} and bounds in payload[lane_key(resource)]:
                 result.add((start, finish))
             elif piece["kind"] == "host" and resource["kind"] == "thread":
                 thread = int(resource["identity"].split("/")[1])

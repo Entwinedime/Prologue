@@ -1,11 +1,12 @@
 """Pair native and simulated invocations from work identities and independently witnessed control decisions."""
 
-import json
 from collections import Counter, defaultdict
 
+from prologue.common.io import decode_json
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.action_order import ActionBoundaries
 from prologue.verification.core.graph_contents import GraphContents
+from prologue.verification.core.graph_ids import root_scope, trace_event_ids
 from prologue.verification.engine import ContextValues
 
 
@@ -61,8 +62,8 @@ class InvocationComparison:
         return not different
 
     def observe(self, row, rank, port, target, conditioned_scope):
-        graph, events = row["graph"], row["event_ids"]
-        root = graph["scopes"][0]
+        graph, events = row["graph"], trace_event_ids(row)
+        root = root_scope(graph)
         group = ActionIdentity.group(graph, self.case.ranks[rank])
 
         try:
@@ -72,7 +73,7 @@ class InvocationComparison:
             self.finding("missing_predicted_identity", identity, {"reason": str(error)})
 
         key = (
-            target.structure_key(0, identity, self.case.controls, self.keys)
+            target.structure_key(target.root, identity, self.case.controls, self.keys)
             if "work" in identity
             else ActionIdentity.structure_key(identity, self.keys)
         )
@@ -91,14 +92,14 @@ class InvocationComparison:
             return
 
         # Equal bodies do not prove when a query ran, what it returned or which communication round it joined.
-        snapshot = target.snapshot(0, group)
+        snapshot = target.snapshot(target.root, group)
         content_match = None
         if key not in self.varied:
             self.content_checks[key] += 1
             content_match = self.compare_contents(identity, self.contents[key], snapshot)
             self.content_matches[key] += content_match
 
-        boundary = ActionBoundaries(target, 0, events)
+        boundary = ActionBoundaries(target, target.root, events)
         self.pending.append((key, full_key, rank, identity, target_key, boundary, content_match,
                              snapshot if key in self.varied else None, conditioned_scope))
 
@@ -111,10 +112,10 @@ class InvocationComparison:
             if not self.full_predicted_counts[key] and any(
                 self.predicted_counts[value] for value in self.native_classes[key]
             ):
-                self.finding("unpaired_native_context", self.keys.decode(json.loads(key)), {"observed_calls": count})
+                self.finding("unpaired_native_context", self.keys.decode(decode_json(key)), {"observed_calls": count})
 
             if count > 1 and not checked_prefix:
-                self.finding("ambiguous_native_identity", self.keys.decode(json.loads(key)), {
+                self.finding("ambiguous_native_identity", self.keys.decode(decode_json(key)), {
                     "observed_calls": count, "predicted_calls": self.full_predicted_counts[key],
                     "reason": "complete logical context repeats; structure is checked independently",
                 })
@@ -122,12 +123,12 @@ class InvocationComparison:
         for key, count in self.full_predicted_counts.items():
             if not self.full_occurrences[key] and self.predicted_classes[key] & self.expected.keys():
                 self.finding(
-                    "unpaired_predicted_context", self.keys.decode(json.loads(key)), {"predicted_calls": count}
+                    "unpaired_predicted_context", self.keys.decode(decode_json(key)), {"predicted_calls": count}
                 )
 
             if count > 1 and self.full_occurrences[key] <= 1 and not checked_prefix:
                 self.finding(
-                    "ambiguous_predicted_identity", self.keys.decode(json.loads(key)), {"predicted_calls": count}
+                    "ambiguous_predicted_identity", self.keys.decode(decode_json(key)), {"predicted_calls": count}
                 )
 
     def pair(self):

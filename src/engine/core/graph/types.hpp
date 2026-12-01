@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/contracts/expression.hpp"
 #include "core/graph/state.hpp"
@@ -51,8 +51,8 @@ struct PeerRows {
     std::vector<std::int64_t> send;
     std::vector<std::int64_t> receive;
 
-    static PeerRows read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static PeerRows read(const StructuredValue & source);
+    StructuredValue document() const;
 };
 
 // Participants declare dependencies and any observed tensor fields that must agree across peers.
@@ -67,8 +67,8 @@ struct CommunicationGroup {
     bool ordered_service = false;
     std::optional<PeerRows> peer_rows{};
 
-    static CommunicationGroup read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static CommunicationGroup read(const StructuredValue & source);
+    StructuredValue document() const;
     void bind_rows(PeerRows rows);
     void validate() const;
 };
@@ -79,8 +79,8 @@ struct ResourceClass {
     bool serial;
 
     bool operator==(const ResourceClass &) const = default;
-    static ResourceClass read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static ResourceClass read(const StructuredValue & source);
+    StructuredValue document() const;
 };
 
 struct Resource : ResourceClass {
@@ -90,8 +90,8 @@ struct Resource : ResourceClass {
 
     bool operator==(const Resource &) const = default;
 
-    static Resource read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static Resource read(const StructuredValue & source);
+    StructuredValue document() const;
 };
 
 // Actual geometry is evidence; a rule is a separate declaration for template construction.
@@ -107,8 +107,8 @@ struct TensorRule {
     std::vector<Expression> shape;
     std::shared_ptr<const RowPacking> packing{};
 
-    static TensorRule read(const nlohmann::json & source);
-    nlohmann::json document(const std::map<std::string, Expression> & arguments = {}) const;
+    static TensorRule read(const StructuredValue & source);
+    StructuredValue document(const std::map<std::string, Expression> & arguments = {}) const;
     TensorLayout evaluate(const Parameters & parameters) const;
 };
 
@@ -121,8 +121,8 @@ struct TensorCopy {
     std::string implementation;
     std::string direction;
 
-    static std::shared_ptr<const TensorCopy> read(const nlohmann::json & work);
-    nlohmann::json document() const;
+    static std::shared_ptr<const TensorCopy> read(const StructuredValue & work);
+    StructuredValue document() const;
     std::int64_t bytes(const Parameters & parameters) const;
 };
 
@@ -139,18 +139,19 @@ struct ScopeInfo {
     Parameters parameters;
     Parameters constants;
     std::map<std::string, Expression> arguments;
-    std::shared_ptr<const nlohmann::json> work;
-    nlohmann::json bindings;
+    std::shared_ptr<const StructuredValue> work;
+    StructuredValue bindings;
     std::vector<Expression> guards{};
     std::shared_ptr<const RowCall> row_call{};
+    std::vector<StateSlot> state_slots{};
 
-    static ScopeInfo read(nlohmann::json source);
-    nlohmann::json document() const;
+    static ScopeInfo read(StructuredValue source);
+    StructuredValue document() const;
 };
 
 struct PackedRows {
     std::shared_ptr<const RowPacking> rule;
-    nlohmann::json slices;
+    StructuredValue slices;
 };
 
 struct TensorObservation {
@@ -170,9 +171,9 @@ struct TensorObservation {
 
     std::shared_ptr<const PackedRows> packing{};
 
-    static TensorObservation read(const nlohmann::json & source, const ScopeInfo & scope);
+    static TensorObservation read(const StructuredValue & source, const ScopeInfo & scope);
     void bind_rows(const std::shared_ptr<const RowPacking> & rule, const ScopeInfo & scope);
-    nlohmann::json document() const;
+    StructuredValue document() const;
 };
 
 } // namespace prologue

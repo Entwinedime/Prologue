@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import get_native_id
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
-from prologue.common.io import write_json
+from prologue.common.io import decode_json, write_json
 from prologue.integrations.platforms.ascend.analysis.trace import SynchronousCopy
 from prologue.integrations.platforms.ascend.trace_store import DeviceTaskIntervals
 
@@ -165,7 +165,7 @@ class TensorCopySamples:
         transfers = defaultdict(list)
         with path.open() as stream:
             for line in stream:
-                record = json.loads(line)
+                record = decode_json(line)
                 if (record["api"] == self.implementation and record["result"] == 0
                         and record["thread"] == get_native_id()):
                     transfers[record["source"], record["bytes"]].append(record)

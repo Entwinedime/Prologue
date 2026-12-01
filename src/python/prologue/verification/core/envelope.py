@@ -3,7 +3,7 @@
 from prologue.common.cost import WorkCatalog
 from prologue.common.io import read_json, write_json
 from prologue.host.performance.requirements import CostRequirements
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 
 
 class EnvelopeVerification:
@@ -43,7 +43,7 @@ class EnvelopeVerification:
         if output.is_relative_to(self.release.root):
             raise ValueError("the envelope report must be outside the candidate library")
         output.parent.mkdir(parents=True, exist_ok=True)
-        model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
+        model = NativeEngineRunner(args.binary, args.timeout)
         counts, missing, _ = self.work.check(model, costs, output.parent)
         for name, flow in selected.items():
             if flow["worker_template"] == "missing":

@@ -1,5 +1,6 @@
 """Check receiver gate, poll and admission results against witnessed state."""
 
+from prologue.verification.core.graph_ids import by_id, root_scope, trace_event_ids
 from prologue.verification.engine import FindingLedger
 
 
@@ -158,9 +159,10 @@ class PdPollingEvidence:
 
     def graph(self, record, groups):
         graph = record["graph"]
-        root = graph["scopes"][0]
+        event_ids = trace_event_ids(record)
+        root = root_scope(graph)
         entered = next(port["event"] for port in root["ports"] if port["name"] == "call.enter")
-        rank = graph["resources"][graph["events"][entered]["resource"]]["rank"]
+        rank = by_id(graph["resources"], by_id(graph["events"], entered)["resource"])["rank"]
         group = groups[rank]
         work = root["work"]
         self.begin(group, work)
@@ -173,7 +175,7 @@ class PdPollingEvidence:
 
             polls = self.operands(group, requests)
             returned = next(port["event"] for port in root["ports"] if port["name"] == "call.return")
-            self.returns[record["event_ids"][returned]] = group, requests, polls
+            self.returns[event_ids[returned]] = group, requests, polls
 
             if self.in_gate(work):
                 communication, members = root["communication"], self.members[group]
@@ -182,7 +184,7 @@ class PdPollingEvidence:
 
                 ready = {request for request, poll in zip(requests, polls, strict=True) if poll == 4}
                 port, = [port for port in root["ports"] if "rendezvous" in port]
-                source, completed = record["event_ids"][port["rendezvous"]], record["event_ids"][port["event"]]
+                source, completed = event_ids[port["rendezvous"]], event_ids[port["event"]]
 
                 # Actual edges join Decode operands; no cross-run ordinal supplies the peers.
                 self.inputs[source] = rank, requests, ready
@@ -211,7 +213,7 @@ class PdPollingEvidence:
             ):
                 raise ValueError(f"Decode commit precedes its complete successful peer gate at {group}/{request}")
 
-        self.commit(group, request, "predicted", record["event_ids"][entered])
+        self.commit(group, request, "predicted", event_ids[entered])
 
     def operand_counts(self):
         return {

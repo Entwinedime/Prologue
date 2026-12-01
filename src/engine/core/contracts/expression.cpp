@@ -1,6 +1,6 @@
-#include "core/contracts/expression.hpp"
+#include "core/contracts/checked_duration.hpp"
 
-#include "core/contracts/serving.hpp"
+#include "core/contracts/expression.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,8 +10,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
-
-#include <nlohmann/json.hpp>
 
 namespace prologue {
 
@@ -30,22 +28,33 @@ namespace {
 
 using Integer = std::int64_t;
 
-std::int64_t add(std::int64_t left, std::int64_t right) {
-    std::int64_t result;
-    if (__builtin_add_overflow(left, right, &result)) throw std::overflow_error("shape addition overflow");
+bool expression_less(const StructuredValue & left, const StructuredValue & right) {
+    const auto rank = [](const StructuredValue & value) {
+        if (std::holds_alternative<StructuredValue::Array>(value.value)) return 0;
+        if (std::holds_alternative<std::string>(value.value)) return 1;
+        return 2;
+    };
+    if (rank(left) != rank(right)) return rank(left) < rank(right);
+    if (const auto * array = std::get_if<StructuredValue::Array>(&left.value))
+        return std::ranges::lexicographical_compare(*array, std::get<StructuredValue::Array>(right.value), expression_less);
+    if (const auto * text = std::get_if<std::string>(&left.value))
+        return *text < std::get<std::string>(right.value);
+    return std::get<Integer>(left.value) < std::get<Integer>(right.value);
+}
 
-    return result;
+std::int64_t add(std::int64_t left, std::int64_t right) {
+    return checked_add(left, right, "/expression/add");
 }
 
 std::int64_t multiply(std::int64_t left, std::int64_t right) {
-    std::int64_t result;
-    if (__builtin_mul_overflow(left, right, &result)) throw std::overflow_error("shape multiplication overflow");
-
-    return result;
+    return checked_mul(left, right, "/expression/mul");
 }
 
 std::int64_t floor_divide(std::int64_t numerator, std::int64_t denominator) {
-    if (denominator == 0 || (numerator == std::numeric_limits<std::int64_t>::min() && denominator == -1)) throw std::domain_error("invalid shape division");
+    if (denominator == 0)
+        throw DiagnosticError({ErrorCode::invalid_value, "/expression/divisor", "division by zero"});
+    if (numerator == std::numeric_limits<std::int64_t>::min() && denominator == -1)
+        throw DiagnosticError({ErrorCode::overflow, "/expression/divisor", "signed division exceeds int64"});
 
     // Python-style shape arithmetic floors negative quotients instead of truncating them.
     auto quotient = numerator / denominator;
@@ -79,37 +88,40 @@ constexpr std::array operations{
 
 } // namespace
 
-Parameters read_parameters(const nlohmann::json & source) {
-    if (!source.is_object()) throw std::invalid_argument("parameters must be an object");
-
+Parameters read_parameters(const StructuredValue & source) {
+    const auto * object = std::get_if<StructuredValue::SortedObject>(&source.value);
+    if (!object) throw DiagnosticError({ErrorCode::invalid_value, "", "parameters must be an object"});
     Parameters result;
-    for (const auto & [name, value] : source.items()) result.emplace(name, read_integer(value, name));
+    for (const auto & [name, value] : *object) {
+        const auto * number = std::get_if<Integer>(&value.value);
+        if (!number) throw DiagnosticError({ErrorCode::invalid_value, "", "parameter requires int64: " + name});
+        result.emplace(name, *number);
+    }
     return result;
 }
 
-Expression Expression::read(const nlohmann::json & value) {
+Expression Expression::read(const StructuredValue & value) {
     Expression result;
-    if (value.is_number_integer()) {
-        if (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-            throw std::out_of_range("expression integer exceeds signed 64-bit range");
-        result.value_ = value.get<std::int64_t>();
-    }
-    else if (value.is_string()) result.value_ = value.get<std::string>();
+    if (const auto * integer = std::get_if<Integer>(&value.value)) result.value_ = *integer;
+    else if (const auto * text = std::get_if<std::string>(&value.value)) result.value_ = *text;
     else {
-        const auto & name = value.at(0).get_ref<const std::string &>();
-        const auto definition = std::ranges::find(operations, name, &ExpressionOperator::name);
-        if (definition == operations.end()) throw std::invalid_argument("unknown expression operator: " + name);
+        const auto * array = std::get_if<StructuredValue::Array>(&value.value);
+        if (!array || array->empty())
+            throw DiagnosticError({ErrorCode::invalid_value, "", "expression requires int64, string or a nonempty operator array"});
+        const auto * name = std::get_if<std::string>(&array->front().value);
+        if (!name) throw DiagnosticError({ErrorCode::invalid_value, "/0", "expression operator requires a name"});
+        const auto definition = std::ranges::find(operations, *name, &ExpressionOperator::name);
+        if (definition == operations.end())
+            throw DiagnosticError({ErrorCode::invalid_value, "/0", "unknown expression operator: " + *name});
 
-        const auto count = value.size() - 1;
+        const auto count = array->size() - 1;
         if (count == 0 || (definition->binary && count != 2))
-            throw std::invalid_argument("invalid expression arity");
-
+            throw DiagnosticError({ErrorCode::invalid_value, "", "invalid expression arity"});
         std::vector<Expression> arguments;
         arguments.reserve(count);
-        for (std::size_t index = 1; index < value.size(); ++index) arguments.push_back(read(value.at(index)));
+        for (std::size_t index = 1; index < array->size(); ++index) arguments.push_back(read((*array)[index]));
         return make_operation(*definition, std::move(arguments));
     }
-
     return result;
 }
 
@@ -121,7 +133,7 @@ Expression Expression::make_operation(const ExpressionOperator & definition, std
             const auto * constant = std::get_if<Integer>(&argument.value_);
             return constant && *constant == *definition.identity;
         });
-        if (arguments.empty()) return read(*definition.identity);
+        if (arguments.empty()) return read(StructuredValue{*definition.identity});
     }
     if (definition.right_identity) {
         const auto * right = std::get_if<Integer>(&arguments[1].value_);
@@ -167,22 +179,22 @@ std::int64_t Expression::evaluate(const Parameters & parameters) const {
     return result;
 }
 
-nlohmann::json Expression::document() const {
-    if (const auto * constant = std::get_if<std::int64_t>(&value_)) return *constant;
-    if (const auto * parameter = std::get_if<std::string>(&value_)) return *parameter;
+StructuredValue Expression::document() const {
+    if (const auto * constant = std::get_if<std::int64_t>(&value_)) return StructuredValue{*constant};
+    if (const auto * parameter = std::get_if<std::string>(&value_)) return StructuredValue{*parameter};
 
     const auto & operation = std::get<Operation>(value_);
-    auto result = nlohmann::json::array({ operation.definition->name });
+    StructuredValue::Array result{StructuredValue{std::string(operation.definition->name)}};
     for (const auto & argument : operation.arguments) result.push_back(argument.document());
 
     // Binary commutation preserves checked arithmetic; reordering longer sums/products can change overflow.
-    if (operation.arguments.size() == 2 && operation.definition->canonical && result[2] < result[1])
+    if (operation.arguments.size() == 2 && operation.definition->canonical && expression_less(result[2], result[1]))
         std::swap(result[1], result[2]);
 
-    return result;
+    return StructuredValue{std::move(result)};
 }
 
-nlohmann::json Expression::document(const std::map<std::string, Expression> & arguments) const {
+StructuredValue Expression::document(const std::map<std::string, Expression> & arguments) const {
     return arguments.empty() ? document() : substitute(arguments).document();
 }
 

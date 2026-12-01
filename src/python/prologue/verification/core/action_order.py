@@ -1,6 +1,7 @@
 """Compare execution order only at qualified corresponding action boundaries."""
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from prologue.verification.core.action_identity import ActionIdentity
@@ -16,13 +17,15 @@ class RankedBoundaries:
 
 class ActionBoundaries:
     def __init__(self, contents, root, event_ids=None):
-        graph = contents.graph
-        event_ids = range(len(graph["events"])) if event_ids is None else event_ids
+        if event_ids is None:
+            event_ids = {event: event for event in contents.event_by_id}
+        elif not isinstance(event_ids, Mapping):
+            event_ids = dict(zip(contents.event_by_id, event_ids, strict=True))
         paths, resources = contents.paths(root), {}
         self.events, self.work, self.resources = {}, [], {}
 
         for scope, path in paths.items():
-            node = graph["scopes"][scope]
+            node = contents.scope_by_id[scope]
             boundaries = {}
             for port in sorted(node["ports"], key=lambda value: (value["name"], value["direction"])):
 
@@ -31,7 +34,7 @@ class ActionBoundaries:
                     continue
                 name = f"{path}/{port['direction']}:{port['name']}"
                 boundaries[name] = event_ids[port["event"]]
-                resource = graph["events"][port["event"]]["resource"]
+                resource = contents.event_by_id[port["event"]]["resource"]
                 resources.setdefault(resource, len(resources))
 
                 if "wait" in port:
@@ -52,7 +55,7 @@ class ActionBoundaries:
                 resource = work["resource"]
                 descriptor = contents.resource(resource)
                 self.resources[resource] = (*descriptor.values(), resources.get(resource))
-                identity = (path, work["kind"], resource)
+                identity = (path, work["kind"], resource, work.get("repeat_count", 1))
                 self.work.append((identity, event_ids[work["start"]], event_ids[work["finish"]]))
 
     def ranked(self, rank):

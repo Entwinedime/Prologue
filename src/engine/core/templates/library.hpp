@@ -41,6 +41,7 @@ struct TemplateWork {
     TemplateReference start;
     TemplateReference finish;
     std::shared_ptr<const TensorCopy> copy{};
+    std::int64_t repeat_count = 1;
 };
 
 struct TemplateInterval {
@@ -214,6 +215,7 @@ struct TemplateFrame {
     std::vector<std::optional<TensorBinding>> tensors;
     std::vector<TemplateFrame> children;
     StateBindings state;
+    std::vector<StateSlot> state_slots;
     std::optional<std::string> state_input;
     std::optional<CommunicationGroup> communication;
     std::set<std::string> allocations{};

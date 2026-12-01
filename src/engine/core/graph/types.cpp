@@ -1,3 +1,5 @@
+#include "core/contracts/checked_duration.hpp"
+
 #include "core/graph/types.hpp"
 
 #include "core/contracts/serving.hpp"
@@ -49,15 +51,15 @@ std::string_view direction_name(Direction direction) { return direction_names.at
 PortUse port_use(std::string_view name) { return read_kind<PortUse>(name, port_use_names); }
 std::string_view port_use_name(PortUse use) { return port_use_names.at(static_cast<std::size_t>(use)); }
 
-ResourceClass ResourceClass::read(const nlohmann::json & source) {
+ResourceClass ResourceClass::read(const StructuredValue & source) {
     return {resource_kind(source.at("kind").get<std::string>()), source.at("role").get<std::string>(), source.at("serial").get<bool>()};
 }
 
-nlohmann::json ResourceClass::document() const {
+StructuredValue ResourceClass::document() const {
     return {{"kind", resource_name(kind)}, {"role", role}, {"serial", serial}};
 }
 
-Resource Resource::read(const nlohmann::json & source) {
+Resource Resource::read(const StructuredValue & source) {
     Resource result{ ResourceClass::read(source), read_integer(source.at("rank"), "rank"), source.at("identity").get<std::string>() };
     if (result.rank < 0 || result.role.empty() || result.identity.empty()) throw std::invalid_argument("invalid graph resource identity");
     if (result.kind != ResourceKind::Service && !result.serial) throw std::invalid_argument("threads and streams require serial order");
@@ -68,7 +70,7 @@ Resource Resource::read(const nlohmann::json & source) {
     return result;
 }
 
-nlohmann::json Resource::document() const {
+StructuredValue Resource::document() const {
     auto result = ResourceClass::document();
     result["rank"] = rank;
     result["identity"] = identity;
@@ -76,19 +78,19 @@ nlohmann::json Resource::document() const {
     return result;
 }
 
-TensorRule TensorRule::read(const nlohmann::json & source) {
+TensorRule TensorRule::read(const StructuredValue & source) {
     TensorRule result{ source.at("dtype").get<std::string>(), {} };
-    for (const auto & dimension : source.at("shape").get_ref<const nlohmann::json::array_t &>())
+    for (const auto & dimension : source.at("shape").elements())
         result.shape.push_back(Expression::read(dimension));
     if (result.dtype.empty()) throw std::invalid_argument("tensor geometry requires a dtype");
     if (source.contains("packing")) result.packing = std::make_shared<const RowPacking>(RowPacking::read(source.at("packing")));
     return result;
 }
 
-nlohmann::json TensorRule::document(const std::map<std::string, Expression> & arguments) const {
-    auto dimensions = nlohmann::json::array();
+StructuredValue TensorRule::document(const std::map<std::string, Expression> & arguments) const {
+    auto dimensions = StructuredValue::array();
     for (const auto & expression : shape) dimensions.push_back(expression.document(arguments));
-    nlohmann::json result{{ "dtype", dtype }, { "shape", std::move(dimensions) }};
+    StructuredValue result{{ "dtype", dtype }, { "shape", std::move(dimensions) }};
     if (packing) result["packing"] = packing->document(arguments);
     return result;
 }
@@ -103,9 +105,9 @@ TensorLayout TensorRule::evaluate(const Parameters & parameters) const {
     return result;
 }
 
-std::shared_ptr<const TensorCopy> TensorCopy::read(const nlohmann::json & work) {
+std::shared_ptr<const TensorCopy> TensorCopy::read(const StructuredValue & work) {
     const auto found = work.find("copy");
-    if (found == work.end()) return {};
+    if (!found) return {};
     const auto & copy = *found;
     TensorCopy result{ copy.at("operand").get<std::string>(), TensorRule::read(copy.at("tensor")),
                        read_integer(copy.at("element_bytes"), "element_bytes"), copy.at("caller").get<std::string>(),
@@ -116,7 +118,7 @@ std::shared_ptr<const TensorCopy> TensorCopy::read(const nlohmann::json & work) 
     return std::make_shared<const TensorCopy>(std::move(result));
 }
 
-nlohmann::json TensorCopy::document() const {
+StructuredValue TensorCopy::document() const {
     return {{ "operand", operand }, { "tensor", tensor.document() }, { "element_bytes", element_bytes },
             { "caller", caller }, { "implementation", implementation }, { "direction", direction }};
 }
@@ -124,19 +126,19 @@ nlohmann::json TensorCopy::document() const {
 std::int64_t TensorCopy::bytes(const Parameters & parameters) const {
     auto size = element_bytes;
     for (const auto extent : tensor.evaluate(parameters).shape) {
-        if (__builtin_mul_overflow(size, extent, &size)) throw std::overflow_error("copy operand byte extent exceeds the supported range");
+        size = checked_mul(size, extent, "/copy/operand_bytes");
     }
     return size;
 }
 
-TensorObservation TensorObservation::read(const nlohmann::json & source, const ScopeInfo & scope) {
+TensorObservation TensorObservation::read(const StructuredValue & source, const ScopeInfo & scope) {
     TensorObservation result{ source.at("value").get<std::string>(),
                               source.at("storage").get<std::string>(),
                               read_integer(source.at("version"), "version"),
                               source.at("dtype").get<std::string>(),
                               {},
                               std::nullopt };
-    for (const auto & dimension : source.at("shape").get_ref<const nlohmann::json::array_t &>()) result.shape.push_back(read_integer(dimension, "shape dimension"));
+    for (const auto & dimension : source.at("shape").elements()) result.shape.push_back(read_integer(dimension, "shape dimension"));
     if (result.value.empty() || result.storage.empty() || result.dtype.empty() || result.version < 0
         || std::ranges::any_of(result.shape, [](auto size) { return size < 0; }))
         throw std::invalid_argument("invalid observed tensor boundary");
@@ -158,7 +160,7 @@ TensorObservation TensorObservation::read(const nlohmann::json & source, const S
         result.allocation = static_cast<std::size_t>(allocation);
     }
     result.buffer = source.at("buffer").get<std::string>();
-    if (const auto found = source.find("packing"); found != source.end()) {
+    if (const auto found = source.find("packing"); found) {
         result.bind_rows(std::make_shared<const RowPacking>(RowPacking::read(*found)), scope);
         if (result.packing->slices != found->at("slices")) throw std::invalid_argument("declared row packing differs from observed writes");
     }
@@ -169,19 +171,19 @@ void TensorObservation::bind_rows(const std::shared_ptr<const RowPacking> & rule
     packing = std::make_shared<const PackedRows>(rule, rule->bind(*scope.work, scope.parameters, shape));
 }
 
-nlohmann::json TensorObservation::document() const {
-    nlohmann::json result{
+StructuredValue TensorObservation::document() const {
+    StructuredValue result{
         {      "value",                                                              value },
         {    "storage",                                                            storage },
         {    "version",                                                            version },
         {      "dtype",                                                              dtype },
         {      "shape",                                                              shape },
-        {     "writer",         writer ? nlohmann::json(*writer) : nlohmann::json(nullptr) },
-        { "allocation", allocation ? nlohmann::json(*allocation) : nlohmann::json(nullptr) },
+        {     "writer",         writer ? StructuredValue(*writer) : StructuredValue(nullptr) },
+        { "allocation", allocation ? StructuredValue(*allocation) : StructuredValue(nullptr) },
         {     "buffer", buffer }
     };
     if (shape_rule) {
-        result["shape_rule"] = nlohmann::json::array();
+        result["shape_rule"] = StructuredValue::array();
         for (const auto & rule : *shape_rule) result["shape_rule"].push_back(rule.document());
     }
     if (packing) {
@@ -191,7 +193,7 @@ nlohmann::json TensorObservation::document() const {
     return result;
 }
 
-ScopeInfo ScopeInfo::read(nlohmann::json source) {
+ScopeInfo ScopeInfo::read(StructuredValue source) {
     ScopeInfo result;
     const auto & parent = source.at("parent");
     if (!parent.is_null()) {
@@ -203,31 +205,33 @@ ScopeInfo ScopeInfo::read(nlohmann::json source) {
     result.site = source.at("site").get<std::string>();
     result.implementation = source.at("implementation").get<std::string>();
     result.parameters = read_parameters(source.at("parameters"));
-    result.constants = read_parameters(source.value("constants", nlohmann::json::object()));
-    result.work = std::make_shared<const nlohmann::json>(std::move(source.at("work")));
+    result.constants = read_parameters(source.get_or("constants", StructuredValue::object()));
+    result.work = std::make_shared<const StructuredValue>(std::move(source.at("work")));
     const auto bindings = source.find("bindings");
-    result.bindings = bindings == source.end() ? nlohmann::json::object() : std::move(*bindings);
+    result.bindings = !bindings ? StructuredValue::object() : std::move(*bindings);
     if (result.role.empty() || !result.work->is_object() || !result.bindings.is_object()) throw std::invalid_argument("invalid scope identity or bindings");
 
     // Fixed implementation facts must agree with the observation, never override it.
     for (const auto & [name, value] : result.constants) {
         if (result.parameters.at(name) != value) throw std::invalid_argument("scope constant differs from observation: " + name);
     }
-    const auto arguments = source.value("arguments", nlohmann::json::object());
+    const auto arguments = source.get_or("arguments", StructuredValue::object());
     if (!arguments.is_object()) throw std::invalid_argument("scope arguments must be an object");
-    for (const auto & [name, value] : arguments.items()) result.arguments.emplace(name, Expression::read(value));
-    for (const auto & guard : source.value("guards", nlohmann::json::array())) result.guards.push_back(Expression::read(guard));
+    for (const auto & [name, value] : arguments.members()) result.arguments.emplace(name, Expression::read(value));
+    for (const auto & guard : source.get_or("guards", StructuredValue::array())) result.guards.push_back(Expression::read(guard));
+    if (const auto * slots = source.find("state_slots"))
+        for (const auto & slot : slots->elements()) result.state_slots.push_back(StateSlot::read(slot));
     if (source.contains("row_call")) result.row_call = std::make_shared<RowCall>(RowCall::read(source.at("row_call")));
     return result;
 }
 
-nlohmann::json ScopeInfo::document() const {
-    nlohmann::json arguments_json = nlohmann::json::object();
+StructuredValue ScopeInfo::document() const {
+    StructuredValue arguments_json = StructuredValue::object();
     for (const auto & [name, expression] : arguments) arguments_json[name] = expression.document();
-    auto conditions = nlohmann::json::array();
+    auto conditions = StructuredValue::array();
     for (const auto & guard : guards) conditions.push_back(guard.document());
-    nlohmann::json result{
-        {         "parent", parent ? nlohmann::json(*parent) : nlohmann::json(nullptr) },
+    StructuredValue result{
+        {         "parent", parent ? StructuredValue(*parent) : StructuredValue(nullptr) },
         {           "role",                                                       role },
         {           "site",                                                       site },
         { "implementation",                                             implementation },
@@ -238,24 +242,29 @@ nlohmann::json ScopeInfo::document() const {
         {       "bindings",                                                   bindings },
         {         "guards",                                      std::move(conditions) }
     };
+    if (!state_slots.empty()) {
+        auto slots = StructuredValue::array();
+        for (const auto & slot : state_slots) slots.push_back(slot.document());
+        result["state_slots"] = std::move(slots);
+    }
     if (row_call) result["row_call"] = row_call->document();
     return result;
 }
 
-PeerRows PeerRows::read(const nlohmann::json & source) {
+PeerRows PeerRows::read(const StructuredValue & source) {
     auto rows = [&](std::string_view name) {
         std::vector<std::int64_t> result;
-        for (const auto & value : source.at(name).get_ref<const nlohmann::json::array_t &>()) result.push_back(read_integer(value, name));
+        for (const auto & value : source.at(name).elements()) result.push_back(read_integer(value, name));
         return result;
     };
     return { rows("send"), rows("receive") };
 }
 
-nlohmann::json PeerRows::document() const {
+StructuredValue PeerRows::document() const {
     return {{ "send", send }, { "receive", receive }};
 }
 
-CommunicationGroup CommunicationGroup::read(const nlohmann::json & source) {
+CommunicationGroup CommunicationGroup::read(const StructuredValue & source) {
     const auto ordinal = read_integer(source.at("order"), "order");
     if (ordinal < 0) throw std::invalid_argument("communication order must be nonnegative");
     CommunicationGroup result{ source.at("channel").get<std::string>(),
@@ -265,18 +274,18 @@ CommunicationGroup CommunicationGroup::read(const nlohmann::json & source) {
                                source.at("rank").get<std::int64_t>(),
                                static_cast<std::size_t>(ordinal) };
     if (source.contains("agreements")) {
-        for (const auto & field : source.at("agreements").get_ref<const nlohmann::json::array_t &>())
+        for (const auto & field : source.at("agreements").elements())
             result.agreements.push_back({ field.at("port").get<std::string>(), direction_kind(field.at("direction").get<std::string>()),
                                           field.at("shape").get<bool>() });
     }
-    result.ordered_service = source.value("ordered_service", false);
-    if (const auto rows = source.find("peer_rows"); rows != source.end()) result.peer_rows = PeerRows::read(*rows);
+    result.ordered_service = source.get_or("ordered_service", false);
+    if (const auto rows = source.find("peer_rows"); rows) result.peer_rows = PeerRows::read(*rows);
     result.validate();
     return result;
 }
 
-nlohmann::json CommunicationGroup::document() const {
-    nlohmann::json result{
+StructuredValue CommunicationGroup::document() const {
+    StructuredValue result{
         {   "channel",   channel },
         { "operation", operation },
         {   "members",   members },
@@ -285,7 +294,7 @@ nlohmann::json CommunicationGroup::document() const {
         {     "order",     order }
     };
     if (!agreements.empty()) {
-        result["agreements"] = nlohmann::json::array();
+        result["agreements"] = StructuredValue::array();
         for (const auto & field : agreements)
             result["agreements"].push_back({ { "port", field.port }, { "direction", direction_name(field.direction) }, { "shape", field.shape } });
     }

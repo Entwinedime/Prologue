@@ -7,6 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from prologue.common.io import decode_json
+
 
 def read_cpu_list(path: Path) -> tuple[int, ...]:
     cpus = []
@@ -88,7 +90,7 @@ class WorkerPlacement:
         encoded = os.environ.get(cls.environment)
         if encoded is None:
             raise RuntimeError("native worker placement is missing; launch capture through the host CLI")
-        worker = cls(**json.loads(encoded)[logical_device])
+        worker = cls(**decode_json(encoded)[logical_device])
 
         # The worker must bind before the native scheduler allocates memory or creates execution threads.
         os.sched_setaffinity(0, worker.cpus)

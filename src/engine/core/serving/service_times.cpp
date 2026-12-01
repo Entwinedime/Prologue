@@ -1,3 +1,7 @@
+#include "core/contracts/checked_duration.hpp"
+
+#include "core/serving/action.hpp"
+
 #include "core/serving/service_times.hpp"
 
 #include <utility>
@@ -11,11 +15,11 @@ namespace prologue {
 ServiceCosts::ServiceCosts(const std::filesystem::path & path) {
     if (path.empty()) return;
     asset_.emplace(path);
-    if (!asset_->root().is_object()) throw std::invalid_argument("cost asset requires an object");
+    if (!root_view(*asset_).is_object()) throw std::invalid_argument("cost asset requires an object");
 }
 
 const WorkCosts & ServiceCosts::bind(std::size_t source, const nlohmann::json & domain, std::span<const SharedTemplateDefinition> definitions) {
-    return models_.try_emplace({source, domain}, domain, definitions, asset_->root()).first->second;
+    return models_.try_emplace({source, domain}, domain, definitions, root_view(*asset_)).first->second;
 }
 
 ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, bool modeled, ExecutionObserver * observer)
@@ -33,7 +37,13 @@ std::optional<InvocationInput> ServiceTimes::action_input(const ServingAction & 
 GraphTiming ServiceTimes::action(const ServingAction & action, const CoarseGraph & graph, std::span<const TemplateInterval> origins,
                                  const std::optional<InvocationInput> & observed) {
     if (observed) return observed->timing(graph, observer_);
-    if (given_) return { std::vector<ServiceDuration>(graph.work.size(), given_), {} };
+    if (given_) {
+        GraphTiming result;
+        result.work_ns.reserve(graph.work.size());
+        for (const auto & work : graph.work)
+            result.work_ns.push_back(repeated_duration(work.repeat_count, *given_));
+        return result;
+    }
 
     const auto began = std::chrono::steady_clock::now();
     GraphTiming result;

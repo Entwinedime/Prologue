@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/serving/action.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -10,7 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 #include "core/performance/work_costs.hpp"
 #include "core/serving/execution/timing.hpp"
 #include "core/serving/execution_inputs.hpp"

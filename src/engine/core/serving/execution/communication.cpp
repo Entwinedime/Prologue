@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/serving/execution/communication.hpp"
 
 #include <algorithm>

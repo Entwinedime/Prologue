@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/library.hpp"
 
 #include <limits>
@@ -47,7 +49,7 @@ public:
             signals.insert(port.name);
         }
         if (signals.size() != invocation.signals.size()) throw std::invalid_argument("invocation has unknown completion signal bindings");
-        graph_.environment = invocation.environment;
+        graph_.environment = std::make_shared<const StructuredValue>(structured_json(*invocation.environment));
         graph_.resources.assign(invocation.resources.begin(), invocation.resources.end());
         scopes_.reserve(size.scopes);
         graph_.scopes.reserve(size.scopes);
@@ -59,7 +61,7 @@ public:
 
     CoarseGraph instantiate() {
         if (origins_) origins_->clear();
-        append(entry_.frame, std::nullopt, 0, invocation_.parameters, {}, invocation_.work);
+        append(entry_.frame, std::nullopt, 0, invocation_.parameters, {}, std::make_shared<const StructuredValue>(structured_json(*invocation_.work)));
 
         // Allocate all local boundaries before resolving cross-scope references; no event is copied or guessed.
         for (std::size_t scope = 0; scope < scopes_.size(); ++scope) {
@@ -70,7 +72,8 @@ public:
             for (std::size_t child = 0; child < definition.children.size(); ++child) {
                 const auto & call = definition.children[child];
                 const auto & parent = graph_.scopes[scope].info;
-                auto bound = call.bind(parent.parameters, admitted_members(*parent.work));
+                const auto parent_work = legacy_json(*parent.work);
+                auto bound = call.bind(parent.parameters, admitted_members(parent_work));
 
                 auto work = parent.work;
 
@@ -78,9 +81,9 @@ public:
                 if (call.row) {
                     nlohmann::json row_work{{ "members", { bound.members.front() } }};
                     for (const auto key : {"phase", "rank"}) {
-                        if (const auto value = work->find(key); value != work->end()) row_work[key] = *value;
+                        if (const auto value = work->find(key); value != nullptr) row_work[key] = *value;
                     }
-                    work = std::make_shared<const nlohmann::json>(std::move(row_work));
+                    work = std::make_shared<const StructuredValue>(structured_json(row_work));
                 }
                 append(bindings->children[child], scope, child, std::move(bound.parameters), call.arguments, std::move(work), call.row);
             }
@@ -113,7 +116,7 @@ private:
     }
 
     void append(const TemplateFrame & frame, std::optional<std::size_t> parent, std::size_t call, Parameters arguments,
-                const std::map<std::string, Expression> & relations, std::shared_ptr<const nlohmann::json> work,
+                const std::map<std::string, Expression> & relations, std::shared_ptr<const StructuredValue> work,
                 std::shared_ptr<const RowCall> row = {}) {
         const auto & definition = *library_.definitions[frame.definition];
         auto parameters = frame.bind(definition, std::move(arguments));
@@ -170,6 +173,29 @@ private:
         const auto & frame = *node.frame;
         const auto & definition = *library_.definitions[frame.definition];
         const auto & state = frame.state_input ? invocation_.state_inputs.at(*frame.state_input) : frame.state;
+        using SlotKey = std::pair<std::string, std::string>;
+        std::map<SlotKey, std::set<SlotKey>> relocations;
+        for (std::size_t index = 0; index < frame.state.slots.size(); ++index) {
+            const auto name = "slot:" + definition.slot_accesses[index].field;
+            relocations[{frame.state.slots[index], name}].emplace(state.slots[index], name);
+        }
+        for (std::size_t index = 0; index < frame.state.kv.size(); ++index) {
+            const auto & original = frame.state.kv[index];
+            const auto & bound = state.kv[index];
+            relocations[{original.pool, "kv:" + std::to_string(original.layer)}].emplace(
+                bound.pool, "kv:" + std::to_string(bound.layer));
+        }
+        auto & declarations = graph_.scopes[scope].info.state_slots;
+        for (const auto & slot : frame.state_slots) {
+            if (slot.owner_scope != 0) throw std::invalid_argument("template state slot must be owned by its local frame");
+            const auto variants = relocations.find({slot.state_domain, slot.slot_name});
+            if (variants == relocations.end()) {
+                declarations.push_back({scope, invocation_.pools.at(slot.state_domain), slot.slot_name, slot.permissions});
+            } else {
+                for (const auto & [pool, name] : variants->second)
+                    declarations.push_back({scope, invocation_.pools.at(pool), name, slot.permissions});
+            }
+        }
         for (std::size_t index = 0; index < definition.slot_accesses.size(); ++index) {
             const auto & access = definition.slot_accesses[index];
             graph_.scopes[scope].slot_accesses.push_back({
@@ -200,7 +226,7 @@ private:
         }
         for (std::size_t interval = 0; interval < definition.work.size(); ++interval) {
             const auto & piece = definition.work[interval];
-            graph_.work.push_back({ scope, frame.resources[piece.resource], piece.kind, event(scope, piece.start), event(scope, piece.finish), piece.copy });
+            graph_.work.push_back({ scope, frame.resources[piece.resource], piece.kind, event(scope, piece.start), event(scope, piece.finish), piece.copy, piece.repeat_count });
             if (origins_) origins_->push_back({ frame.definition, interval });
         }
         for (const auto & edge : definition.edges) graph_.edges.push_back({ event(scope, edge.source), event(scope, edge.target), edge.kind });

@@ -9,14 +9,12 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {
-
-class JsonValue;
 
 using NativeOrder = std::int64_t;
 
@@ -42,6 +40,8 @@ struct NativeSpan {
     WorkKind kind;
     bool supplied_operand;
     std::shared_ptr<const TensorCopy> copy{};
+    std::int64_t id;
+    std::optional<std::string> work_point{};
 };
 
 struct NativeAnchor {
@@ -105,14 +105,14 @@ struct NativeMeasurements {
 
 // The adapter summarizes native payload presence; no kernel graph or operator ownership table is required.
 struct NativeObservation {
-    nlohmann::json environment;
+    StructuredValue environment;
     std::vector<NativeResource> resources;
     std::vector<NativeScope> scopes;
     std::vector<NativeSpan> spans;
     std::vector<NativeDependency> dependencies;
     std::optional<NativeMeasurements> measurements;
 
-    static NativeObservation read(JsonValue source);
+    static NativeObservation read(const StructuredValue & source);
 };
 
 } // namespace prologue

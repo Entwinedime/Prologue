@@ -1,3 +1,5 @@
+#include "core/contracts/checked_duration.hpp"
+
 #include "core/serving/execution/timeline.hpp"
 
 #include "core/graph/dependency_order.hpp"
@@ -37,8 +39,7 @@ private:
 };
 
 std::int64_t after(std::int64_t time_ns, std::int64_t delay_ns) {
-    if (delay_ns > std::numeric_limits<std::int64_t>::max() - time_ns) throw std::overflow_error("execution time exceeds int64 nanoseconds");
-    return time_ns + delay_ns;
+    return checked_add(time_ns, delay_ns, "/event_time_ns");
 }
 
 } // namespace
@@ -151,11 +152,28 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     }
     const auto launch_events = submissions.empty() ? 0 : graph.events.size();
     const EventAdjacency launches(launch_events, std::move(submissions));
+    std::vector<const GraphWork *> stream_works(graph.events.size());
     std::vector<std::optional<std::size_t>> finishes(launch_events);
     for (const auto & work : graph.work) {
-        if (resources_[resources[work.resource]].kind != ResourceKind::Stream) continue;
-        if (launch_events == 0 || launches[work.start].empty()) throw std::invalid_argument("device work has no explicit submission boundary");
-        finishes[work.start] = work.finish;
+        if (resources_[resources[work.resource]].kind == ResourceKind::Stream) stream_works[work.start] = &work;
+    }
+    std::vector<bool> accepted(graph.events.size());
+    for (std::size_t event = 0; event < launch_events; ++event) {
+        const auto * work = stream_works[event];
+        if (!work || launches[event].empty()) continue;
+        accepted[event] = true;
+        while (const auto * continuation = stream_works[work->finish]) {
+            if (!launches[continuation->start].empty() || continuation->resource != work->resource ||
+                continuation->scope != work->scope || continuation->kind != WorkKind::Device ||
+                work->kind != WorkKind::Device) break;
+            accepted[continuation->start] = true;
+            work = continuation;
+        }
+        finishes[event] = work->finish;
+    }
+    for (const auto * work : stream_works) {
+        if (work && !accepted[work->start])
+            throw std::invalid_argument("device work has no explicit submission or continuous accepted command");
     }
 
     // Check execution inputs before publishing boundaries; graph construction already established structural validity.

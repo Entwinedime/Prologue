@@ -7,6 +7,7 @@ from itertools import combinations
 from math import ceil, floor
 
 from prologue.common.observation import DeviceCalibration
+from prologue.verification.core.graph_ids import by_id, id_index
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,9 +80,12 @@ class ClockConstraints(DeviceCalibration):
     def __init__(self, graph, samples):
         super().__init__(samples)
         self.segments = [ClockSegment(self, index) for index in range(len(samples) - 1)]
-        self.device = [graph["resources"][event["resource"]]["kind"] == "stream" for event in graph["events"]]
-        self.points = [self.point(measured["time_ns"], device)
-                       for measured, device in zip(graph["evidence"]["events"], self.device, strict=True)]
+        resources = id_index(graph["resources"])
+        self.device = {event["id"]: resources[event["resource"]]["kind"] == "stream" for event in graph["events"]}
+        evidence = id_index(graph["evidence"]["events"], "event_id")
+        if evidence.keys() != self.device.keys():
+            raise ValueError("clock evidence does not cover the graph event identities")
+        self.points = {event: self.point(evidence[event]["time_ns"], device) for event, device in self.device.items()}
         self.measured = 0
         self.conflict = None
 
@@ -158,15 +162,15 @@ class ClockConstraints(DeviceCalibration):
             context = {"kind": cause["kind"], "index": cause["index"]}
             for side in ("source", "target"):
                 event = cause[side]
-                owner = graph["events"][event]
-                scope = graph["scopes"][owner["scope"]]
+                owner = by_id(graph["events"], event)
+                scope = by_id(graph["scopes"], owner["scope"])
                 context[side] = {
                     "event": event,
                     "scope": owner["scope"],
                     "role": scope["role"],
                     "site": scope["site"],
-                    "resource": graph["resources"][owner["resource"]],
-                    "measurement": graph["evidence"]["events"][event],
+                    "resource": by_id(graph["resources"], owner["resource"]),
+                    "measurement": by_id(graph["evidence"]["events"], event, "event_id"),
                 }
                 point = self.points[event]
 
@@ -266,7 +270,7 @@ class ClockRealization:
                 self.restrict(row, limit)
 
         measured = {(rank, event) for rank, clock in clocks.items()
-                    for event, point in enumerate(clock.points) if point is not None}
+                    for event, point in clock.points.items() if point is not None}
         measured.update(host_protocol)
         for source, target in graph.measured_dependencies(measured):
             self.constrain_order(source, target)

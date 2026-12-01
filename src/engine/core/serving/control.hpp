@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "core/contracts/serving.hpp"
+#include "core/serving/action.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {

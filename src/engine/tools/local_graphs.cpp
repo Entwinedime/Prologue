@@ -1,3 +1,5 @@
+#include "tools/version.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -11,7 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 #include "adapters/registry.hpp"
 #include "core/graph/graph.hpp"
 #include "core/templates/library.hpp"
@@ -58,6 +60,7 @@ private:
         const auto & state = frame.state_input ? call.state_inputs.at(*frame.state_input) : frame.state;
         for (const auto & value : state.kv) call.pools.try_emplace(value.pool, value.pool);
         for (const auto & pool : state.slots) call.pools.try_emplace(pool, pool);
+        for (const auto & slot : frame.state_slots) call.pools.try_emplace(slot.state_domain, slot.state_domain);
         for (const auto & child : frame.children) bind(child, call);
     }
 
@@ -70,9 +73,12 @@ private:
 } // namespace
 
 int main(int argc, char ** argv) {
+    if (prologue::version_requested(argc, argv, "prologue_local_graphs")) return 0;
     try {
         if (argc == 4 && std::string_view(argv[1]) == "actions") {
-            auto observed = prologue::CoarseGraph::read(prologue::JsonFile(argv[2]).root());
+            const auto file = prologue::JsonDocument::read(argv[2]);
+            if (!file) throw prologue::DiagnosticError(file.error());
+            auto observed = prologue::CoarseGraph::read(root_view(*file));
             const auto & adapter = prologue::framework(*observed.environment);
             const auto declarations = adapter.describe(std::move(observed));
             if (declarations.entries.empty()) throw std::invalid_argument("target contains no native actions");
@@ -80,14 +86,14 @@ int main(int argc, char ** argv) {
             for (const auto & action : declarations.entries) {
                 const auto & scope = declarations.graph.scopes[action.scope];
                 const auto & input = scope.info;
-                auto work = *input.work;
+                auto work = prologue::legacy_json(*input.work);
 
                 // Endpoint routes are native call arguments, independently recorded before the transfer executes.
                 if (scope.communication && scope.communication->operation == "transfer") {
                     const auto & communication = *scope.communication;
                     work["transfer"] = { { "channel", communication.channel }, { "members", communication.members } };
                 }
-                actions.push_back({ { "scope", action.scope }, { "action", action.action }, { "condition", action.condition },
+                actions.push_back({ { "scope", declarations.graph.input_scope_id(action.scope) }, { "action", action.action }, { "condition", action.condition },
                                     { "parameters", input.parameters }, { "work", std::move(work) } });
             }
 
@@ -100,7 +106,8 @@ int main(int argc, char ** argv) {
                                         "prologue_local_graphs expand <source-libraries.json> <action-inputs.json> <local-graphs.jsonl>");
         std::map<std::size_t, prologue::TemplateLibrary> libraries;
         for (const auto & path : read_json(argv[2])) {
-            libraries.emplace(libraries.size(), prologue::TemplateLibrary::read(prologue::JsonFile(path.get<std::string>().c_str()).root()));
+            const prologue::JsonFile file(path.get<std::string>());
+            libraries.emplace(libraries.size(), prologue::TemplateLibrary::read(root_view(file)));
         }
         if (libraries.empty()) throw std::invalid_argument("local expansion requires a primary source library");
 
@@ -123,6 +130,9 @@ int main(int argc, char ** argv) {
                 record["graph"] = graphs.build(action, input.at("parameters").get<prologue::Parameters>(), input.at("work")).document(false);
                 ++built;
             }
+            catch (const prologue::DiagnosticError &) {
+                throw;
+            }
             catch (const std::exception & error) {
                 record["error"] = error.what();
             }
@@ -131,8 +141,12 @@ int main(int argc, char ** argv) {
         output.write({{ "kind", "local_summary" }, { "attempted", inputs.at("actions").size() }, { "built", built }});
         return built == inputs.at("actions").size() ? 0 : 1;
     }
+    catch (const prologue::DiagnosticError & error) {
+        std::cerr << prologue::diagnostic_json(error.diagnostic()) << '\n';
+        return 1;
+    }
     catch (const std::exception & error) {
-        std::cerr << error.what() << '\n';
+        std::cerr << prologue::diagnostic_json({prologue::ErrorCode::invalid_value, "", error.what()}) << '\n';
         return 1;
     }
 }

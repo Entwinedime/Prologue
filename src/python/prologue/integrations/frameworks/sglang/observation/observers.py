@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import time
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.integrations.bindings import route
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.registry import symbols
@@ -108,7 +107,7 @@ class SGLangObservation(NativeModelObservation):
 
             workers = {}
             for path in self.kv_pools.glob("*.json"):
-                worker = json.loads(path.read_text())
+                worker = read_json(path)
                 workers[worker["parallel"]["rank"]] = worker
 
             peers = PdPeerBindings(workers)

@@ -11,7 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/contracts/serving.hpp"
+#include "core/serving/action.hpp"
 #include "core/serving/action_graphs.hpp"
 #include "core/serving/control.hpp"
 #include "core/serving/controller/control_peer.hpp"

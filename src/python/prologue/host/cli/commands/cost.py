@@ -12,7 +12,7 @@ from prologue.host.acquisition.options import (
     HostSampleOptions,
 )
 from prologue.host.cli.arguments import command, modeling, options, paths, source_image, timeout
-from prologue.host.runtime.docker import ModelingProcess
+from prologue.host.runtime.native import NativeEngineRunner
 
 
 def register(group):
@@ -75,7 +75,7 @@ def extract_device(args):
 
 
 def extract_batch(args):
-    model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
+    model = NativeEngineRunner(args.binary, args.timeout)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     samples = args.adapters.samples.batch(args.session, model, args.output.parent)
     write_json(args.output, samples, replace=False)

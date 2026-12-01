@@ -4,28 +4,42 @@ Prologue predicts LLM serving performance for one model across a set of configur
 
 ## Build
 
-Run these commands from the checkout on an Ascend host with Docker Compose, Docker BuildKit enabled, the Ascend container runtime, access to `/var/run/docker.sock`, and Python 3.10 or newer. Native observation needs the model files and the physical devices specified by its deployment. The offline example uses the control and modeling images, the compiled executable, and a published Qwen3-8B library release.
+Run these commands from the checkout on an Ascend host with Docker Compose, Docker BuildKit enabled, the Ascend container runtime, access to `/var/run/docker.sock`, and Python 3.10 or newer. Native observation needs the model files and the physical devices specified by its deployment. The offline example uses the native engine executable, the control image, and a published Qwen3-8B library release.
 
 ```bash
 git submodule update --init third_party/sglang
 docker build -t prologue-sglang-env:ubuntu22.04 docker/images/base/sglang
 ./docker/build_inference.sh
-docker compose -f docker/compose/inference.yml build modeling
-mkdir -p build/coarse-graph
+docker compose -f docker/compose/inference.yml --profile build build modeling
+mkdir -p build/clean-stage1
 docker run --rm --runtime runc --network none \
-  -v "$PWD:/repo:ro" -v "$PWD/build/coarse-graph:/build" \
+  -v "$PWD:/workspace/prologue" -w /workspace/prologue \
   prologue-modeling:ubuntu24.04 bash -c \
-  'cmake -S /repo -B /build -DCMAKE_BUILD_TYPE=Release && cmake --build /build --parallel 8'
+  'cmake -S . -B build/clean-stage1 -DCMAKE_BUILD_TYPE=Release && cmake --build build/clean-stage1 --parallel 8'
 ```
 
 You can reuse the base image if it is already available under the specified tag. For a build proxy listening on the host loopback interface, run `PROLOGUE_BUILD_NETWORK=host ./docker/build_inference.sh`.
+
+The build produces two static executables, `prologue` and `prologue_local_graphs`. Run the CPU verification in the same toolchain image. The image build installs SciPy and SymPy so the modeling dependencies can be imported offline.
+
+```bash
+docker run --rm --runtime runc --network none \
+  -v "$PWD:/workspace/prologue" -w /workspace/prologue \
+  -e PYTHONPATH=src/python -e PYTHONDONTWRITEBYTECODE=1 \
+  prologue-modeling:ubuntu24.04 python3 -m prologue self-check --build-dir build/clean-stage1
+```
+
+The command is equivalent to `prologue-cli self-check` in an installed Python environment. For workflows that use the optional modeling dependencies, verify the image with `docker run --rm --runtime runc --network none -e PYTHONDONTWRITEBYTECODE=1 prologue-modeling:ubuntu24.04 python3 -c 'import scipy, sympy'`. Set `--binary` or `PROLOGUE_BINARY` to an explicit path when invoking commands that run the engine.
+
+The native runner trusts the selected read-only executable and the directory that publishes it. Keep both under the build publisher's control. Set `PROLOGUE_BUILD_RECEIPT` to a trusted receipt to verify each tool's SHA-256 and version fingerprint before running it. Use `PROLOGUE_LOCAL_GRAPHS_BINARY` to select the local graph tool explicitly.
 
 ## Run the example
 
 The example evaluates two Qwen3-8B TP1 configurations against two workloads. Supply a published release directory containing `release.json`. You can copy it to another location before running the command.
 
 ```bash
-python3 example/coarse_graph/run.py --libraries /path/to/qwen-release --timeout 180
+python3 example/coarse_graph/run.py --binary build/clean-stage1/prologue \
+  --libraries /path/to/qwen-release --timeout 180
 ```
 
 The command creates `data/<UTC-timestamp>_exploration/`. Open `summary.md` for the comparison and `result.json` for each target's result or first missing requirement. Use `--input` for a different exploration, `--output` to choose the task directory, and `--details` to retain the expanded graphs and event timeline. Predictions use the published model identity and worker state on CPU. An empty library reports the missing worker binding for each target. The host can use that report to select a local acquisition rule, qualify the resulting recording, and publish an incremental release.

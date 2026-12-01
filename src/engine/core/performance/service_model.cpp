@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/performance/service_model.hpp"
 
 #include <algorithm>
@@ -19,7 +21,8 @@ namespace {
 using Json = nlohmann::json;
 
 std::int64_t service_ns(double value) {
-    if (!std::isfinite(value) || value < 0 || value >= 0x1p63) throw std::out_of_range("service exceeds signed nanoseconds");
+    if (!(value >= 0)) throw DiagnosticError({ErrorCode::invalid_value, "/service_ns", "service must be nonnegative"});
+    if (value >= 0x1p63) throw DiagnosticError({ErrorCode::overflow, "/service_ns", "service exceeds signed nanoseconds"});
 
     // Match Python round(): halfway values go to the even integer, independent of the caller's rounding mode.
     const auto whole = static_cast<std::int64_t>(value);
@@ -79,6 +82,7 @@ private:
         const auto right = std::ranges::lower_bound(knots_, coordinate, {}, &Point::coordinate);
         if (right->coordinate == coordinate) return right->ns;
         const auto & left = *std::prev(right);
+        if (left.ns == right->ns) return left.ns;
         const double offset = static_cast<double>(right->ns - left.ns) * (coordinate - left.coordinate) / (right->coordinate - left.coordinate);
         return service_ns(static_cast<double>(left.ns) + offset);
     }
@@ -126,7 +130,7 @@ ServiceModel::ServiceModel(const Json & model, std::size_t ordinal)
 
 const Json & ServiceModelRegistry::encoding(const Json & model) {
     if (model.contains("form")) return model;
-    static const Json catalog = Json::parse(published_family_contracts);
+    static const Json catalog = parse_json(published_family_contracts);
     const auto & family = model.at("family").get_ref<const std::string &>();
     const auto found = catalog.find(family);
     if (found == catalog.end()) throw std::invalid_argument("unknown service cost model family: " + family);

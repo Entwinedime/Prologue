@@ -4,22 +4,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {
-
-class JsonValue;
 
 struct GraphPort {
     std::string name;
@@ -68,6 +68,7 @@ struct GraphWork {
     std::size_t start;
     std::size_t finish;
     std::shared_ptr<const TensorCopy> copy{};
+    std::int64_t repeat_count = 1;
 };
 
 struct GraphEdge {
@@ -78,30 +79,38 @@ struct GraphEdge {
     auto operator<=>(const GraphEdge &) const = default;
 };
 
+struct EventBinding {
+    std::size_t event_slot;
+    std::size_t event_id;
+};
+
 struct ActionLayout {
-    nlohmann::json identity;
-    std::vector<std::size_t> events;
+    StructuredValue identity;
+    std::vector<EventBinding> event_bindings;
 };
 
 struct HostTail {
-    nlohmann::json identity;
+    StructuredValue identity;
     std::size_t event;
 };
 
 class CoarseGraph {
 public:
-    static CoarseGraph read(JsonValue source);
-    nlohmann::json document(bool include_environment = true) const;
-    void write(std::ostream & output, const nlohmann::json * evidence = nullptr) const;
-    ActionLayout action_layout() const;
+    static CoarseGraph read(const StructuredValue & source);
+    StructuredValue document(bool include_environment = true) const;
+    void write(std::ostream & output, const StructuredValue * evidence = nullptr) const;
+    ActionLayout action_layout(std::span<const std::size_t> action_roots = {}) const;
     std::vector<HostTail> action_host_tails() const;
+    std::size_t input_event_index(std::int64_t external_id) const;
+    std::int64_t input_event_id(std::size_t index) const;
+    std::int64_t input_scope_id(std::size_t index) const { return external_scope_ids_.at(index); }
     void validate() const;
 
     // Parent scopes precede their children; shared boundaries belong to their common scope.
     std::size_t common_scope(std::size_t left, std::size_t right) const;
     bool contains(std::size_t scope, std::size_t descendant) const;
 
-    std::shared_ptr<const nlohmann::json> environment;
+    std::shared_ptr<const StructuredValue> environment;
     std::vector<Resource> resources;
     std::vector<GraphScope> scopes;
     std::vector<GraphEvent> events;
@@ -109,6 +118,9 @@ public:
     std::vector<GraphEdge> edges;
 
 private:
+    std::map<std::int64_t, std::size_t> input_event_ids_;
+    std::vector<std::int64_t> external_event_ids_, external_scope_ids_;
+
     using OrderedIntervals = std::set<std::pair<std::size_t, std::size_t>>;
     void validate_resources() const;
     void validate_events() const;

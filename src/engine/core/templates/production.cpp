@@ -1,3 +1,5 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/production.hpp"
 #include "core/templates/entries.hpp"
 
@@ -144,7 +146,8 @@ public:
         }
         const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) { return bool(scope.info.row_call); });
         const auto & root = source_.scopes[0].info;
-        const auto point = ObservedArguments::capture(root.parameters, uses_members ? admitted_members(*root.work) : std::span<const nlohmann::json>{});
+        const auto work = uses_members ? legacy_json(*root.work) : nlohmann::json::object();
+        const auto point = ObservedArguments::capture(root.parameters, admitted_members(work));
         return { entry.action, entry.condition, std::move(scopes_[0].frame), {point} };
     }
 
@@ -255,6 +258,8 @@ private:
             frame.bindings.erase("state_input");
         }
         frame.constants = observed.info.constants;
+        frame.state_slots = observed.info.state_slots;
+        for (auto & slot : frame.state_slots) slot.owner_scope = 0;
         for (const auto & access : observed.slot_accesses) {
             if (observed.info.work->at(access.value.members).get<std::vector<std::string>>() != access.value.requests)
                 throw std::invalid_argument("slot member binding differs from observation at " + frame.site);
@@ -285,7 +290,7 @@ private:
             definition.work.push_back({ resource(piece.resource, definition, frame),
                                         piece.kind,
                                         reference(scope, piece.start, definition, frame),
-                                        reference(scope, piece.finish, definition, frame), piece.copy });
+                                        reference(scope, piece.finish, definition, frame), piece.copy, piece.repeat_count });
         }
         for (const auto edge : compiled.edges) {
             const auto & link = source_.edges[edge];
@@ -310,7 +315,7 @@ private:
                         throw std::invalid_argument("declared boundary shape differs from observation at " + frame.site + ":" + port.name);
 
                     // Empty dimensions can omit work and child calls; resizing cannot invent the missing structure.
-                    if (dimension.parameterized()) predicates.insert(nlohmann::json{ tensor.shape[axis] == 0 ? "eq" : "lt", 0, dimension.document() });
+                    if (dimension.parameterized()) predicates.insert(nlohmann::json{ tensor.shape[axis] == 0 ? "eq" : "lt", 0, legacy_json(dimension.document()) });
                 }
                 binding = tensor_binding(tensor);
             }
@@ -321,14 +326,15 @@ private:
 
         nlohmann::json guard = { "and", 1 };
         for (const auto & predicate : predicates) guard.push_back(predicate);
-        frame.guard.extents = Expression::read(guard);
+        frame.guard.extents = read_expression(guard);
 
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
             const auto & info = source_.scopes[child].info;
             const auto & child_definition = *library_.definitions[result.frame.definition];
             TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
-            auto bound = call.bind(observed.info.parameters, admitted_members(*observed.info.work));
+            const auto work = legacy_json(*observed.info.work);
+            auto bound = call.bind(observed.info.parameters, admitted_members(work));
             if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
                 throw std::invalid_argument("declared call arguments differ from observation at " + info.site);
             for (const auto imported : result.imports) call.imports.push_back(reference(scope, imported, definition, frame));
@@ -366,7 +372,9 @@ TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<
     std::map<nlohmann::json, std::size_t> shared;
     std::map<std::tuple<std::string, nlohmann::json, nlohmann::json>, std::size_t> shared_entries;
     ObservedIntervals evidence;
-    const EntryExtraction extraction(source);
+    std::vector<std::size_t> action_roots;
+    for (const auto & entry : entries) action_roots.push_back(entry.scope);
+    const EntryExtraction extraction(source, action_roots);
     for (const auto & specification : entries) {
         std::vector<std::size_t> original_events;
         const auto cut = extraction.extract(specification.scope, origins ? &original_events : nullptr);

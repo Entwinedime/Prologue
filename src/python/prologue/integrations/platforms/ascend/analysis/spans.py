@@ -88,6 +88,8 @@ class ObservedSpans:
                 if "peer_rows" in scope:
                     info["communication"] = {**info["communication"], "peer_rows": scope["peer_rows"]}
 
+            if scope.get("state_slots"):
+                info["state_slots"] = scope["state_slots"]
             info["ports"] = []
             info["kv_accesses"] = []
             info["slot_accesses"] = []

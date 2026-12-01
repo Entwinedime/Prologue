@@ -7,6 +7,7 @@ from math import prod
 from prologue.common.io import read_json
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.adapters import framework_evidence
+from prologue.verification.core.graph_ids import by_id, id_index, root_scope, trace_event_ids
 from prologue.verification.engine import CausalIndex, FindingLedger
 
 
@@ -77,8 +78,11 @@ class CpuProtocolEvidence:
         return point
 
     def native_graph(self, rank, graph):
-        for event, (node, evidence) in enumerate(zip(graph["events"], graph["evidence"]["events"], strict=True)):
-            resource = graph["resources"][node["resource"]]
+        points = id_index(graph["evidence"]["events"], "event_id")
+        for node in graph["events"]:
+            event = node["id"]
+            evidence = points[event]
+            resource = by_id(graph["resources"], node["resource"])
             if resource["kind"] == "thread":
                 thread = int(resource["identity"].removeprefix("thread/"))
                 positions = self.native_threads[rank, thread]
@@ -262,18 +266,18 @@ class CpuProtocolEvidence:
         }
 
     def observe_graph(self, row):
-        graph, events = row["graph"], row["event_ids"]
+        graph, events = row["graph"], trace_event_ids(row)
         ports = {
             port["name"]: events[port["event"]]
-            for port in graph["scopes"][0]["ports"]
+            for port in root_scope(graph)["ports"]
             if port["name"] in {"call.enter", "call.return", "transport.post"}
         }
-        entered = next(port for port in graph["scopes"][0]["ports"] if port["name"] == "call.enter")
-        rank = graph["resources"][graph["events"][entered["event"]]["resource"]]["rank"]
+        entered = next(port for port in root_scope(graph)["ports"] if port["name"] == "call.enter")
+        rank = by_id(graph["resources"], by_id(graph["events"], entered["event"])["resource"])["rank"]
 
         if rank in self.last_cpu:
             self.edges["predicted"].add((self.last_cpu[rank], (rank, ports["call.enter"])))
-        if graph["scopes"][0]["role"] == "cpu_service":
+        if root_scope(graph)["role"] == "cpu_service":
             self.service(graph, events, rank, ports)
         else:
             self.returns[ports["call.return"]] = rank
@@ -462,7 +466,7 @@ class CpuProtocolEvidence:
         self.counts["predicted_ready_endpoints"] += 1
 
     def service(self, graph, events, rank, ports):
-        root = graph["scopes"][0]
+        root = root_scope(graph)
         binding = root["bindings"]["cpu_protocol"]
         key, descriptor, execution = tuple(binding["key"]), binding["descriptor"], binding["execution"]
         operation = execution["operation"]
@@ -472,24 +476,25 @@ class CpuProtocolEvidence:
         if not posting and operation not in {"isend_wait", "irecv_wait"}:
             raise ValueError("CPU service declares an unobserved protocol operation")
         number = 2 if posting else 1
-        expected_ports = {"call.enter": events[0], "call.return": events[number]}
-
-        if posting:
-            expected_ports["transport.post"] = events[1]
-        work = [
-            {"scope": 0, "resource": 0, "kind": "host", "start": first, "finish": first + 1} for first in range(number)
-        ]
+        names = ("call.enter", "transport.post", "call.return") if posting else ("call.enter", "call.return")
+        local = {port["name"]: port["event"] for port in root["ports"]}
+        lane, = graph["resources"]
+        boundaries = [local[name] for name in names]
+        expected_ports = {name: events[boundary] for name, boundary in zip(names, boundaries, strict=True)}
+        work = [{"scope": root["id"], "resource": lane["id"], "kind": "host", "start": first, "finish": last}
+                for first, last in zip(boundaries, boundaries[1:], strict=False)]
+        observed_work = [{key: part[key] for key in work[0]} for part in graph["work"]]
 
         if (
             len(graph["scopes"]) != 1
             or len(graph["resources"]) != 1
             or len(graph["events"]) != number + 1
             or ports != expected_ports
-            or graph["resources"][0]["kind"] != "thread"
-            or graph["resources"][0]["role"] != "control"
+            or lane["kind"] != "thread"
+            or lane["role"] != "control"
             or not execution["in_flow"]
             or root["work"] != execution["work"]
-            or graph["work"] != work
+            or observed_work != work
             or root["kv_accesses"]
             or root["slot_accesses"]
             or graph["edges"]
@@ -497,8 +502,8 @@ class CpuProtocolEvidence:
             raise ValueError("CPU service changes its host work or protocol boundaries")
 
         if posting:
-            self.services[events[0]] = rank, key, descriptor, execution, events[1]
-            self.posts.add(events[1])
+            self.services[ports["call.enter"]] = rank, key, descriptor, execution, ports["transport.post"]
+            self.posts.add(ports["transport.post"])
 
         if operation not in {"isend", "irecv"} and (key, rank) in self.readiness:
 

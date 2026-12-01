@@ -1,13 +1,14 @@
 """Project independently observed host conditions onto serial steps of a fixed graph."""
 
-import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import pairwise
 
+from prologue.common.io import read_jsonl
 from prologue.common.observation import ThreadService
 from prologue.verification.core.adapters import platform_evidence
+from prologue.verification.core.graph_ids import by_id, id_index
 from prologue.verification.core.ingress import IngressEvidence
 
 from .host_queues import HostQueueEvidence
@@ -268,8 +269,7 @@ class FixedHostContext:
         if activity is not None:
             if activity != f"rank-{rank}-thread-activity.jsonl":
                 raise ValueError("fixed host activity file belongs to a different worker")
-            with (capture / activity).open() as source:
-                rows = [json.loads(line) for line in source]
+            rows = list(read_jsonl(capture / activity))
 
         # Waits triggered by work on other resources still follow their original dependencies.
         replay = evidence.replay_host_intervals()
@@ -336,7 +336,7 @@ class FixedHostContext:
 
             if resumed > end or (source, target) in work:
                 continue
-            scope = graph["scopes"][graph["events"][source]["scope"]]
+            scope = by_id(graph["scopes"], by_id(graph["events"], source)["scope"])
             if not IngressEvidence.idle(scope["work"].get("context")):
                 continue
 
@@ -416,7 +416,7 @@ class FixedHostContext:
 
     def synchronous_calls(self, graph, threads):
         windows = []
-        events = graph["evidence"]["events"]
+        events = id_index(graph["evidence"]["events"], "event_id")
         for piece in graph["work"]:
             lane = piece["resource"]
             thread = threads.get(lane)
@@ -426,12 +426,12 @@ class FixedHostContext:
                     windows.append(platform_evidence().interval(begin, end, thread, piece))
                 continue
 
-            resource = graph["resources"][lane]
+            resource = by_id(graph["resources"], lane)
             if resource["kind"] != "service":
                 continue
-            scope = graph["scopes"][piece["scope"]]
+            scope = by_id(graph["scopes"], piece["scope"])
             origin, = scope["bindings"]["source_scopes"]
-            native = self.native["scopes"][origin]
+            native = by_id(self.native["scopes"], origin)
 
             if "service" in native:
                 interval = native["host_interval"]
@@ -578,12 +578,15 @@ class FixedHostContext:
     def project(self, evidence, graph, host_fences, omitted, details, calls, stamps):
         queues = HostQueueEvidence(evidence, self.active)
         work = {(row["start"], row["finish"]): row["kind"] for row in graph["work"]}
-        threads = {lane: int(resource["identity"].split("/")[1]) for lane, resource in enumerate(graph["resources"])
+        threads = {resource["id"]: int(resource["identity"].split("/")[1]) for resource in graph["resources"]
                    if resource["kind"] == "thread" and resource["serial"]}
         self.call_windows = self.synchronous_calls(graph, threads)
         lanes, positions = defaultdict(list), {}
 
-        for event, (node, point) in enumerate(zip(graph["events"], graph["evidence"]["events"], strict=True)):
+        points = id_index(graph["evidence"]["events"], "event_id")
+        for node in graph["events"]:
+            event = node["id"]
+            point = points[event]
             lane = node["resource"]
             if lane in threads:
                 lanes[lane].append((point["order"], point["time_ns"], event))
@@ -596,7 +599,7 @@ class FixedHostContext:
             notifications[row["consumer"]].append(row)
 
         self.submissions = {
-            thread for lane, thread in threads.items() if graph["resources"][lane]["role"] == "submission"
+            thread for lane, thread in threads.items() if by_id(graph["resources"], lane)["role"] == "submission"
         }
         delays, counts = queues.handoffs(graph, positions, arrivals)
         idle = {}

@@ -1,6 +1,5 @@
 """Run isolated native scheduler, batch or PD receiver cuts."""
 
-import json
 import os
 from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic_ns
@@ -8,7 +7,7 @@ from time import monotonic_ns
 import torch
 import zmq
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.integrations.bindings import device_runtime
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
@@ -536,7 +535,7 @@ class SchedulerRunner(LocalProbe):
         spawn(self.worker, args=inputs, nprocs=world, join=True)
         paths = {str(rank): f"workers/{rank}" for rank in range(world)}
         workers = {rank: path for rank, path in paths.items()
-                   if json.loads((self.output / path / "capture.json").read_bytes())["observed"]}
+                   if read_json(self.output / path / "capture.json")["observed"]}
         self.publish(
             revision, world,
             workers=workers,

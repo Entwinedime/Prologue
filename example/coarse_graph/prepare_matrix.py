@@ -2,11 +2,10 @@
 
 import argparse
 import hashlib
-import json
 from itertools import pairwise
 from pathlib import Path
 
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 from prologue.common.workload import ExpertRoutes, WorkloadContent
 from prologue.host.registry import AdapterRegistry
 
@@ -14,7 +13,7 @@ from prologue.host.registry import AdapterRegistry
 class MatrixInputs:
     def __init__(self, root, specification, stage, seed):
         self.root = root.resolve(strict=True)
-        self.specification = json.loads(specification.read_text())
+        self.specification = read_json(specification)
         self.stage, self.seed = stage, seed
         self.domains = {row["id"]: row for row in self.specification["domains"] if row["stage"] == stage}
         self.cases = [row for row in self.specification["cases"] if row["domain"] in self.domains]
@@ -26,7 +25,7 @@ class MatrixInputs:
         if not path.is_relative_to(self.root):
             raise ValueError("prepared inputs must remain inside their investigation directory")
         if path.exists():
-            if json.loads(path.read_text()) != document:
+            if read_json(path) != document:
                 raise ValueError(f"an already published input would change: {path}")
             return
         write_json(path, document, indent=2, replace=False)

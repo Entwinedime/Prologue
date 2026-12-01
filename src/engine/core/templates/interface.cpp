@@ -1,6 +1,11 @@
+#include "core/legacy/json_io.hpp"
+
 #include "core/templates/library.hpp"
 
 #include <map>
+#include <numeric>
+
+#include "core/graph/reachability.hpp"
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -44,21 +49,11 @@ public:
             }
         }
 
-        // Publish reachability only between public boundaries; internal event counts and paths remain private.
-        for (std::size_t origin = 0; origin < result_.boundaries.size(); ++origin) {
-            std::vector<bool> reached(successors_.size());
-            auto pending = successors_[origin];
-            while (!pending.empty()) {
-                const auto current = pending.back();
-                pending.pop_back();
-                if (reached[current]) continue;
-                reached[current] = true;
-                pending.insert(pending.end(), successors_[current].begin(), successors_[current].end());
-            }
-            for (std::size_t target = 0; target < result_.boundaries.size(); ++target) {
-                if (reached[target]) result_.causality.emplace_back(origin, target);
-            }
-        }
+        std::vector<std::size_t> visible(result_.boundaries.size());
+        std::iota(visible.begin(), visible.end(), 0);
+        auto reachability = visible_reachability(successors_, visible);
+        if (!reachability) throw DiagnosticError(std::move(reachability.error()));
+        result_.causality = std::move(*reachability);
     }
 
     TemplateInterface take() { return std::move(result_); }

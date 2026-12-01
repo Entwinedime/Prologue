@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 
+from prologue.common.io import decode_json
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.engine import FindingLedger
 
@@ -177,7 +178,7 @@ class IngressEvidence:
 
             # Explain incomplete correspondence without treating an unmatched read as a proven control error.
             if reason is not None:
-                self.findings.add("input_read_evidence", json.loads(key), {
+                self.findings.add("input_read_evidence", decode_json(key), {
                     "reason": reason, "native_calls": len(left), "predicted_calls": len(right),
                 })
 

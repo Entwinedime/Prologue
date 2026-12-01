@@ -1,9 +1,11 @@
 """Predict serving behavior, maintain evidence libraries, and verify results."""
 
 import argparse
+from pathlib import Path
 
 from prologue.host.cli.arguments import routing
 from prologue.host.cli.commands import capture, cost, library, predict, verify
+from prologue.host.cli.self_check import self_check
 from prologue.host.registry import AdapterRegistry
 
 
@@ -17,6 +19,10 @@ def main(argv=None):
         group = groups.add_parser(name, help=module.__doc__, description=module.__doc__)
         routing(group)
         module.register(group.add_subparsers(required=True, metavar="COMMAND"))
+
+    check = groups.add_parser("self-check", help="run the Stage 1 CTest gate")
+    check.add_argument("--build-dir", type=Path, required=True)
+    check.set_defaults(run=self_check, portable_library=True)
 
     args, remaining = parser.parse_known_args(argv)
     handler = args.run

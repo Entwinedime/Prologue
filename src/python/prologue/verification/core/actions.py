@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from prologue.verification.core.action_identity import ActionIdentity, QueryResults
 from prologue.verification.core.adapters import observed_scopes
+from prologue.verification.core.graph_ids import by_id, id_index, root_scope
 
 
 class ActionScopes:
@@ -12,15 +13,25 @@ class ActionScopes:
         self.children, self.work = defaultdict(list), defaultdict(list)
         self.events = defaultdict(list)
 
-        for index, scope in enumerate(graph["scopes"]):
+        self.scope_by_id = id_index(graph["scopes"])
+        self.resource_by_id = id_index(graph["resources"])
+        self.root = root_scope(graph)["id"]
+        for index, scope in self.scope_by_id.items():
             self.children[scope["parent"]].append(index)
         for piece in graph["work"]:
             self.work[piece["scope"]].append(piece)
 
         # Repeated action cuts share one event-ownership index over this immutable graph.
-        for index, event in enumerate(graph["events"]):
-            self.events[event["scope"]].append(index)
+        self.event_by_id = id_index(graph["events"])
+        for identity, event in self.event_by_id.items():
+            self.events[event["scope"]].append(identity)
+        self.event_evidence = id_index(graph.get("evidence", {}).get("events", ()), "event_id")
         self.placements = {}
+
+    def action_owner(self, scope, candidates):
+        while scope is not None and scope not in candidates:
+            scope = self.scope_by_id[scope]["parent"]
+        return scope
 
     @staticmethod
     def expression_key(expression):
@@ -90,25 +101,26 @@ class ActionScopes:
             raise ValueError("graph and recording belong to different worker environments")
         raw = {**raw, "scopes": observed_scopes(raw)}
         self.source_ids = {}
+        native_scopes = id_index(raw["scopes"])
 
-        for index, scope in enumerate(self.graph["scopes"]):
+        for index, scope in self.scope_by_id.items():
             origins = scope["bindings"]["source_scopes"]
             if len(origins) != 1:
                 raise ValueError("coarse scope requires one exact native declaration")
 
             (origin,) = origins
-            if type(origin) is not int or not 0 <= origin < len(raw["scopes"]) or origin in self.source_ids:
+            if type(origin) is not int or origin not in native_scopes or origin in self.source_ids:
                 raise ValueError("native scope has an invalid or competing coarse owner")
             self.source_ids[origin] = index
 
-        if self.source_ids.keys() != set(range(len(raw["scopes"]))):
+        if self.source_ids.keys() != native_scopes.keys():
             raise ValueError("coarse scopes omit native observations")
         publications = self.tensor_publications(raw)
 
         # Each interpreted call keeps its native declaration; private CPU suppression belongs to capture.
-        for index, scope in enumerate(self.graph["scopes"]):
+        for index, scope in self.scope_by_id.items():
             origins = scope["bindings"]["source_scopes"]
-            observed = raw["scopes"][origins[0]]
+            observed = native_scopes[origins[0]]
             communication = self.native_communication(raw, observed)
 
             bindings = dict(observed["bindings"])
@@ -158,7 +170,7 @@ class ActionScopes:
             tensors = {
                 port["direction"]: port["tensor"] for port in observed["ports"] if port["name"] == "hidden_states"
             }
-            parent = raw["scopes"][observed["parent"]]
+            parent = by_id(raw["scopes"], observed["parent"])
             (topk,) = [port["tensor"]["shape"][1] for port in parent["ports"] if port["name"] == "topk_ids"]
 
             before, after = (tensors[edge]["shape"][0] for edge in ("input", "output"))
@@ -204,13 +216,13 @@ class ActionScopes:
                 producer, name = publications[tensor["storage"], tensor["version"]]
                 ancestor = producer
                 while ancestor is not None and ancestor != observed["id"]:
-                    ancestor = raw["scopes"][ancestor]["parent"]
+                    ancestor = by_id(raw["scopes"], ancestor)["parent"]
 
                 if producer != observed["id"] and ancestor is not None:
 
                     # Re-exporting a descendant's published version keeps that child's readiness, not the parent's
                     # return.
-                    outputs = self.graph["scopes"][self.source_ids[producer]]["ports"]
+                    outputs = self.scope_by_id[self.source_ids[producer]]["ports"]
                     (ready,) = [
                         value["event"] for value in outputs if value["name"] == name and value["direction"] == "output"
                     ]
@@ -254,13 +266,14 @@ class ActionScopes:
 
         # Each read retains its own observed action and result, even when its logical identity repeats.
         reads = set()
+        native_scopes = id_index(raw["scopes"])
         for query in raw["state_queries"]:
             scope = query["scope"]
-            if type(scope) is not int or not 0 < scope < len(raw["scopes"]) or scope in reads:
+            if type(scope) is not int or scope not in native_scopes or scope in reads:
                 raise ValueError("query requires its own unique observed action")
 
             reads.add(scope)
-            observed = raw["scopes"][scope]
+            observed = native_scopes[scope]
             kind = query["kind"]
             condition = {"query": kind}
 
@@ -286,7 +299,7 @@ class ActionScopes:
             if kind in {"transport", "metadata"} and not observed["work"]["context"]["request"]["id"]:
                 raise ValueError("protocol and metadata queries require a logical request")
 
-        if reads != {index for index, scope in enumerate(raw["scopes"]) if scope["role"] == "query"}:
+        if reads != {index for index, scope in native_scopes.items() if scope["role"] == "query"}:
             raise ValueError("query actions lack observed results")
 
     def validate_state_accesses(self, index, observed, scope, ports):
@@ -311,11 +324,11 @@ class ActionScopes:
                 if interval == "service":
                     for side, endpoint in (("begin", "start"), ("end", "finish")):
                         event = projected[endpoint]
-                        resource = self.graph["resources"][self.graph["events"][event]["resource"]]
+                        resource = self.resource_by_id[self.event_by_id[event]["resource"]]
                         if (
                             resource["kind"] != "service"
                             or resource["identity"] != f"service/{observed['thread']}"
-                            or self.graph["evidence"]["events"][event]["order"]
+                            or self.event_evidence[event]["order"]
                             != observed["host_interval"][side + "_counter"]
                         ):
                             raise ValueError(f"graph scope {index} changes its declared service access interval")
@@ -364,7 +377,7 @@ class ActionScopes:
                     self.placements[self.source_ids[scope["id"]]] = contexts[port["point"]]
 
         # Preparation and actual materialization consume the PP value produced in that native loop position.
-        for index, scope in enumerate(self.graph["scopes"]):
+        for index, scope in self.scope_by_id.items():
             materialization = scope["role"] == "host_read"
             if scope["role"] != "output_prepare" and not materialization:
                 continue
@@ -375,7 +388,7 @@ class ActionScopes:
                 writer = port["tensor"]["writer"]
 
                 while writer is not None:
-                    owner = self.graph["scopes"][writer]
+                    owner = self.scope_by_id[writer]
                     placement = self.placements.get(writer, owner["work"].get("context", {}).get("pipeline"))
                     if placement is not None:
                         self.placements[index] = placement
@@ -386,7 +399,7 @@ class ActionScopes:
                     writer = owner["parent"]
 
     def record(self, index, group):
-        record = ActionIdentity.record(self.graph["scopes"][index], group)
+        record = ActionIdentity.record(self.scope_by_id[index], group)
         if record["work"]["observation_context"] is not None:
             return record
 
@@ -398,6 +411,6 @@ class ActionScopes:
                 record["work"]["observation_context"] = {"pipeline": self.placements[owner]}
                 break
 
-            owner = self.graph["scopes"][owner]["parent"]
+            owner = self.scope_by_id[owner]["parent"]
 
         return record

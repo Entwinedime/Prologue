@@ -187,7 +187,7 @@ class BlindHoldout:
         command = self.matrix.commands.command(
             "predict", "explore", "--input", input_path, "--libraries", library, "--output", output,
             "--binary", binary, "--deployment", deployment, "--control-image", images["control"],
-            "--modeling-image", images["modeling"], "--source-image", images["source"], "--timeout",
+            "--source-image", images["source"], "--timeout",
             limits["timeout_seconds"], "--card-budget-seconds", limits["card_seconds"], "--attempt-limit",
             limits["native_attempts"], "--postprocessing-budget-seconds", limits["processing_seconds"],
             "--storage-bytes", limits["storage_bytes"], model=source["model"]["path"], files=files,

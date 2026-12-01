@@ -12,12 +12,13 @@
 #include <system_error>
 #include <utility>
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include "adapters/registry.hpp"
-#include "core/contracts/json_io.hpp"
+#include "core/legacy/json_io.hpp"
 #include "core/contracts/serving.hpp"
 #include "core/serving/controller/control_peer.hpp"
 #include "core/serving/service_times.hpp"
@@ -45,29 +46,32 @@ public:
         if (::connect(socket, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == -1)
             throw std::system_error(errno, std::generic_category(), "connect native control socket");
 
-        const auto writer = ::dup(socket);
+        const auto writer = ::fcntl(socket, F_DUPFD_CLOEXEC, 0);
         if (writer == -1) throw std::system_error(errno, std::generic_category(), "duplicate native control socket");
         output_ = open(writer, "w");
     }
 
-    ~StreamPeer() override { std::free(line_); }
-
     Json receive() override {
-        const auto count = ::getline(&line_, &capacity_, input_ ? input_.get() : stdin);
-        if (count < 0) throw std::runtime_error("native control endpoint closed");
-        const std::string_view line(line_, static_cast<std::size_t>(count));
-        try {
-            return parse_json(line);
-        } catch (const std::invalid_argument & error) {
-            throw std::runtime_error("invalid native control frame: " + std::string(line.substr(0, 160)) + " (" + error.what() + ")");
+        auto * stream = input_ ? input_.get() : stdin;
+        std::string line;
+        for (int next; (next = std::getc(stream)) != EOF;) {
+            if (next == '\n') return parse_json(line);
+            if (line.size() == max_frame_bytes)
+                throw DiagnosticError({ErrorCode::limit, "", "native control frame exceeds byte budget"});
+            line += static_cast<char>(next);
         }
+        throw DiagnosticError({ErrorCode::io, "", "native control endpoint closed before a complete frame"});
     }
 
     void send(const Json & message) override {
-        const auto frame = message.dump() + '\n';
+        auto encoded = wire_json(structured_json(message));
+        if (!encoded) throw DiagnosticError(std::move(encoded.error()));
+        if (encoded->size() > max_frame_bytes)
+            throw DiagnosticError({ErrorCode::limit, "", "native control frame exceeds byte budget"});
+        *encoded += '\n';
         auto * stream = output_ ? output_.get() : stdout;
-        if (std::fwrite(frame.data(), 1, frame.size(), stream) != frame.size() || std::fflush(stream) != 0)
-            throw std::runtime_error("native control endpoint cannot receive");
+        if (std::fwrite(encoded->data(), 1, encoded->size(), stream) != encoded->size() || std::fflush(stream) != 0)
+            throw DiagnosticError({ErrorCode::io, "", "native control endpoint cannot receive"});
     }
 
     void reset() {
@@ -89,8 +93,7 @@ private:
     }
 
     File input_, output_;
-    char * line_ = nullptr;
-    std::size_t capacity_ = 0;
+    static constexpr std::size_t max_frame_bytes = 8 * 1024 * 1024;
 };
 
 class PublishedTemplates {
@@ -99,7 +102,7 @@ public:
 
     prologue::TemplateLibrary read(std::size_t index, const nlohmann::json & header) {
         const JsonFile body(directory_ / (std::to_string(index) + ".json"));
-        return prologue::TemplateLibrary::read(body.root(), &header, [this](const auto & declaration) {
+        return prologue::TemplateLibrary::read(root_view(body), &header, [this](const auto & declaration) {
             return definition(declaration);
         });
     }
@@ -119,7 +122,7 @@ private:
 
         // Published addresses identify the canonical JSON body, independently of each worker's definition id.
         const auto body = read_json(directory_ / "definitions" / (key + ".json"));
-        const auto digest = prologue::sha256(body.dump(-1, ' ', true));
+        const auto digest = prologue::content_id(prologue::DigestDomain::template_definition, body);
         if (digest != key) throw std::invalid_argument("published template definition differs from its content address: " + key);
         auto parsed = TemplateDefinition::freeze(TemplateDefinition::read(body));
         definitions_.emplace(digest, parsed);
@@ -189,8 +192,10 @@ Json run_job(ServingProgram & program, StreamPeer & peer, const std::filesystem:
     } catch (const TemplateGap & gap) {
         receipt = {{"status", "template_gap"}};
         Publication(directory / "template-gap.json").write(gap.details());
+    } catch (const DiagnosticError & error) {
+        receipt = {{"status", "failed"}, {"error", diagnostic_json(error.diagnostic())}};
     } catch (const std::exception & error) {
-        receipt = {{"status", "failed"}, {"error", error.what()}};
+        receipt = {{"status", "failed"}, {"error", diagnostic_json({ErrorCode::invalid_value, "", error.what()})}};
     }
 
     // The next workload can start only after the native world and its pipes have closed.
@@ -231,14 +236,22 @@ void serve_batch(const std::filesystem::path & templates, const std::filesystem:
     std::size_t next = 0;
 
     std::string line;
-    while (std::getline(std::cin, line)) {
-        const auto identity = read_nonnegative_integer(Json::parse(line), "batch workload identity");
+    char next_byte;
+    while (std::cin.get(next_byte)) {
+        if (next_byte != '\n') {
+            if (line.size() == 128) throw std::invalid_argument("batch request exceeds its byte budget");
+            line += next_byte;
+            continue;
+        }
+        const auto identity = read_nonnegative_integer(parse_json(line), "batch workload identity");
+        line.clear();
         if (static_cast<std::uint64_t>(identity) != next++) throw std::invalid_argument("batch workload identities must increase from zero");
         auto receipt = run_job(program, peer, jobs / std::to_string(identity));
         receipt["run"] = identity;
         std::cout << receipt.dump() << '\n' << std::flush;
         if (!std::cout) throw std::runtime_error("batch command endpoint disconnected");
     }
+    if (!line.empty() || !std::cin.eof()) throw std::invalid_argument("batch request is incomplete");
     peer.send({{"kind", "close"}});
 }
 

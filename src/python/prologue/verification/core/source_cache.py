@@ -4,7 +4,7 @@ from gc import disable, enable, isenabled
 from hashlib import sha256
 from pathlib import Path
 
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.io import DigestDomain, content_id, read_json, write_json
 from prologue.host.libraries.release import asset_path
 from prologue.host.runtime.workspace import file_digest
 from prologue.integrations.bindings import route
@@ -53,7 +53,7 @@ class SourceEvidenceCache:
                 raise ValueError("source evidence cache and report must be outside the checked inputs")
 
             paths.extend(path for path in root.rglob("*") if path.is_file())
-        templates = None if catalog is None else content_id({
+        templates = None if catalog is None else content_id(DigestDomain.BUILD_STEP, {
             str(path.relative_to(catalog.parent)): file_digest(path)
             for path in catalog.parent.rglob("*") if path.is_file()
         })
@@ -61,13 +61,14 @@ class SourceEvidenceCache:
 
         # The three publication digests address the report. File identities also cover raw inputs their manifests
         # do not hash, including changes to contents in place under the same name and size.
-        return content_id([keys, self.identities(paths), self.checker.details, self.implementation()])
+        identity = [keys, self.identities(paths), self.checker.details, self.implementation()]
+        return content_id(DigestDomain.BUILD_STEP, identity)
 
     @staticmethod
     def read(path):
         entry = read_json(path)
         document = entry["report"]
-        if entry["sha256"] != content_id(document):
+        if entry["sha256"] != content_id(DigestDomain.BUILD_STEP, document):
             raise ValueError(f"source evidence cache checksum differs: {path}")
         return document
 
@@ -91,7 +92,8 @@ class SourceEvidenceCache:
             if path.stem != self.key():
                 raise ValueError("source evidence changed during verification")
             try:
-                write_json(path, {"sha256": content_id(document), "report": document}, replace=False)
+                checksum = content_id(DigestDomain.BUILD_STEP, document)
+                write_json(path, {"sha256": checksum, "report": document}, replace=False)
             except FileExistsError:
                 if self.read(path) != document:
                     raise ValueError(f"source evidence disagrees with the existing cache entry: {path}") from None

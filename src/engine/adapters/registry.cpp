@@ -8,8 +8,9 @@
 #include "adapters/sglang/workers.hpp"
 
 namespace prologue {
+namespace {
 
-const Framework & framework(const nlohmann::json & environment) {
+const Framework & framework_named(std::string_view name) {
     static const std::map<std::string_view, Framework> adapters{
         {"sglang", {sglang::NativeTemplates::describe, sglang::NativeTemplates::compile, sglang::NativeTemplates::observed_work,
                     sglang::NativeTemplates::domain, sglang::link_serving_libraries,
@@ -17,10 +18,19 @@ const Framework & framework(const nlohmann::json & environment) {
                         return std::make_unique<sglang::WorkerBindings>(library, target);
                     }, sglang::serve}}
     };
-    const auto & name = environment.at("framework").get_ref<const std::string &>();
     const auto found = adapters.find(name);
-    if (found == adapters.end()) throw std::invalid_argument("unsupported serving framework: " + name);
+    if (found == adapters.end()) throw std::invalid_argument("unsupported serving framework: " + std::string(name));
     return found->second;
+}
+
+} // namespace
+
+const Framework & framework(const nlohmann::json & environment) {
+    return framework_named(environment.at("framework").get_ref<const std::string &>());
+}
+
+const Framework & framework(const StructuredValue & environment) {
+    return framework_named(std::get<std::string>(environment.at("framework").value));
 }
 
 const Framework & framework(const std::map<std::size_t, TemplateLibrary> & libraries) {

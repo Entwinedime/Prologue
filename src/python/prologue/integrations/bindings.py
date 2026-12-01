@@ -1,6 +1,5 @@
 """Bind one installed framework, its ABI revision and a device platform to a job."""
 
-import json
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -9,6 +8,7 @@ from functools import lru_cache
 from importlib import import_module
 
 from prologue.common.interfaces import DeviceRuntime, PlatformBackend, PlatformDomain
+from prologue.common.io import decode_json
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,7 @@ def platform_backend() -> PlatformBackend:
 
 @lru_cache
 def _domain_from_wire(wire):
-    fields = json.loads(wire)
+    fields = decode_json(wire)
     fields["strided_attention"] = tuple(fields["strided_attention"])
     fields["native_symbols"] = tuple(tuple(row) for row in fields["native_symbols"])
     return PlatformDomain(**fields)

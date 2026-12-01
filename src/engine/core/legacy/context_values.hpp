@@ -24,6 +24,20 @@ public:
         }
     }
 
+    template<class Visit>
+    static void visit(const nlohmann::json & frame, const Visit & visitor) {
+        if (!frame.is_object()) return;
+        for (const auto & [name, value] : frame.items()) {
+            if (snapshot(name) && value.is_object()) {
+                for (const auto & field : value) visitor(field);
+            } else if (name == "callers" && value.is_array()) {
+                for (const auto & caller : value) visit(caller, visitor);
+            } else if (nested(name)) {
+                visit(value, visitor);
+            }
+        }
+    }
+
     static bool matches(const nlohmann::json & encoded, const nlohmann::json & actual, const nlohmann::json & values) {
         if (!actual.is_object()) return encoded == actual;
         if (!encoded.is_object() || encoded.size() != actual.size()) return false;
@@ -58,8 +72,9 @@ private:
         if (!encoded.is_object() || encoded.size() != actual.size()) return false;
         for (const auto & [name, field] : actual.items()) {
             const auto reference = encoded.find(name);
-            if (reference == encoded.end() || !reference->is_number_unsigned()) return false;
-            const auto index = reference->get<std::size_t>();
+            if (reference == encoded.end() || !reference->is_object() || reference->size() != 1
+                || !reference->contains("context_ref") || !reference->at("context_ref").is_number_unsigned()) return false;
+            const auto index = reference->at("context_ref").get<std::size_t>();
 
             // Positions only resolve values in this artifact. Identity matching still uses the complete original value.
             if (index >= values.size() || values[index] != field) return false;

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from prologue.common.io import decode_json
 from prologue.common.observation import ThreadService
 from prologue.integrations.platforms.ascend.analysis.trace import (
     AscendTrace,
@@ -85,7 +85,7 @@ class AscendObservation:
             (excluded if observer_owned else dequeues).append(interval)
 
         with self.activity_path.open() as lines:
-            service = ThreadService((json.loads(line) for line in lines), dequeues, excluded)
+            service = ThreadService((decode_json(line) for line in lines), dequeues, excluded)
         positions = defaultdict(list)
         for row in coordinates:
             lane = row["resource"]
@@ -187,5 +187,9 @@ class AscendObservation:
                 result["measurements"]["collective_notifications"] = self.graph.collective_notifications
             result["measurements"]["synchronous_transfers"] = self.graph.transfer_times()
             result["native_effects"] = self.graph.streams.evidence(self.graph.resource_ids)
+
+        for name in ("resources", "scopes", "spans"):
+            for identity, declaration in enumerate(result[name]):
+                declaration["id"] = identity
 
         return result

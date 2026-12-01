@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from prologue.verification.core.graph_ids import by_id
+
 
 class PdStateEvidence:
     """Check native state visibility and transport prerequisites independently of polling counts."""
@@ -58,7 +60,7 @@ class PdStateEvidence:
         for query in raw["state_queries"]:
             if query["kind"] != "transport":
                 continue
-            request = raw["scopes"][query["scope"]]["work"]["context"]["request"]["id"]
+            request = by_id(raw["scopes"], query["scope"])["work"]["context"]["request"]["id"]
             self.queries[group, request].append(query)
 
         for scope in raw["scopes"]:
@@ -83,7 +85,7 @@ class PdStateEvidence:
 
             if "native_transfer" not in scope:
                 continue
-            parent = raw["scopes"][scope["submitted_by"]]
+            parent = by_id(raw["scopes"], scope["submitted_by"])
             member, = parent["work"]["members"]
             key = group, member["id"]
             service = self.services.setdefault(key, {"end_ns": 0, "targets": set(), "metadata": set()})
@@ -121,9 +123,9 @@ class PdStateEvidence:
         for rank, (contents, raw, _) in sources.items():
             group = groups[rank]
             for observed in raw["scopes"]:
-                scope = contents.graph["scopes"][contents.source_ids[observed["id"]]]
+                scope = contents.scope_by_id[contents.source_ids[observed["id"]]]
                 if "native_transfer" in observed:
-                    member, = raw["scopes"][observed["submitted_by"]]["work"]["members"]
+                    member, = by_id(raw["scopes"], observed["submitted_by"])["work"]["members"]
                     (port,) = [
                         port
                         for port in scope["ports"]
@@ -147,9 +149,9 @@ class PdStateEvidence:
             for query in raw["state_queries"]:
                 if query["kind"] != "transport" or query["result"] < 2:
                     continue
-                observed = raw["scopes"][query["scope"]]
+                observed = by_id(raw["scopes"], query["scope"])
                 key = groups[rank], observed["work"]["context"]["request"]["id"]
-                scope = contents.graph["scopes"][contents.source_ids[query["scope"]]]
+                scope = contents.scope_by_id[contents.source_ids[query["scope"]]]
                 (returned,) = [
                     port for port in scope["ports"] if port["name"] == "call.return" and port["direction"] == "output"
                 ]

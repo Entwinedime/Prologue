@@ -3,9 +3,11 @@
 import json
 from collections import Counter
 
+from prologue.common.io import read_jsonl
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.action_order import ActionBoundaries
 from prologue.verification.core.graph_contents import GraphContents
+from prologue.verification.core.graph_ids import root_scope
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.engine import CausalIndex
 
@@ -19,9 +21,9 @@ class LocalActionComparison:
         if self.counts[category] <= 3:
             self.findings.append({"category": category, "rank": rank, "scope": scope, **detail})
 
-    def intrinsic(self, dependencies, graph, paths, retained):
+    def intrinsic(self, dependencies, contents, paths, retained):
         waits = {(port["event"], port["wait"]["resource"])
-                 for scope in paths for port in graph["scopes"][scope]["ports"] if port.get("wait")}
+                 for scope in paths for port in contents.scope_by_id[scope]["ports"] if port.get("wait")}
         signal = 1 << CausalIndex.relations.index("signal")
         local = CausalIndex()
         local.add_events(retained)
@@ -32,15 +34,15 @@ class LocalActionComparison:
                     continue
 
                 # A target invocation supplies its actual stream frontier; all other local relations remain checked.
-                if relations & signal and (target, graph["events"][source]["resource"]) in waits:
+                if relations & signal and (target, contents.event_by_id[source]["resource"]) in waits:
                     relations &= ~signal
                     self.counts["stream_frontier_relations_deferred"] += 1
                 if relations:
                     local.next[source][target] = relations
 
         # Serial resources retain their native order across omitted foreign cuts; no cross-resource order is inferred.
-        ordered = sorted((graph["events"][event]["resource"], graph["evidence"]["events"][event]["order"], event)
-                         for event in retained if graph["resources"][graph["events"][event]["resource"]]["serial"])
+        ordered = sorted((lane, contents.event_evidence[event]["order"], event) for event in retained
+                         if contents.resource_by_id[(lane := contents.event_by_id[event]["resource"])]["serial"])
         previous = {}
         for resource, _, event in ordered:
             if resource in previous:
@@ -55,7 +57,8 @@ class LocalActionComparison:
         group = case.groups[rank]
         target = GraphContents(predicted)
         target.pools = source.pools
-        differences = list(GraphContents.differences(source.snapshot(scope, group), target.snapshot(0, group)))
+        observed, predicted_snapshot = source.snapshot(scope, group), target.snapshot(target.root, group)
+        differences = list(GraphContents.differences(observed, predicted_snapshot))
         self.counts["contents_checked"] += 1
         self.counts["contents_matched"] += not differences
 
@@ -64,11 +67,11 @@ class LocalActionComparison:
 
         paths = source.paths(scope)
         native = ActionBoundaries(source, scope)
-        generated = ActionBoundaries(target, 0)
+        generated = ActionBoundaries(target, target.root)
         retained = {event for scope in paths for event in source.events[scope]}
         retained.update(native.events.values())
         retained.update(event for _, start, finish in native.work for event in (start, finish))
-        local = self.intrinsic(case.dependencies[rank], source.graph, paths, retained)
+        local = self.intrinsic(case.dependencies[rank], source, paths, retained)
         expected = local.signature(native)
         actual = CausalIndex.observed(predicted).signature(generated)
         changes = list(expected.differences(actual))
@@ -87,36 +90,34 @@ class LocalComparison(LocalActionComparison):
     def worker(self, case, rank):
         expected = case.sources[rank][2]
         seen, built, summary = set(), 0, None
-        with (self.expanded / f"rank-{rank}.jsonl").open() as stream:
-            for line in stream:
-                record = json.loads(line)
-                if summary is not None:
-                    raise ValueError("local graph output continues after its summary")
+        for record in read_jsonl(self.expanded / f"rank-{rank}.jsonl"):
+            if summary is not None:
+                raise ValueError("local graph output continues after its summary")
 
-                if record["kind"] == "local_summary":
-                    summary = record
-                    continue
-                scope = record["source_scope"]
+            if record["kind"] == "local_summary":
+                summary = record
+                continue
+            scope = record["source_scope"]
 
-                if record["kind"] != "local_graph" or type(scope) is not int or scope not in expected or scope in seen:
-                    raise ValueError("local output has an unknown or duplicate action")
-                seen.add(scope)
-                if "error" in record:
-                    self.finding("generation", rank, scope, {"reason": record["error"]})
-                    continue
+            if record["kind"] != "local_graph" or type(scope) is not int or scope not in expected or scope in seen:
+                raise ValueError("local output has an unknown or duplicate action")
+            seen.add(scope)
+            if "error" in record:
+                self.finding("generation", rank, scope, {"reason": record["error"]})
+                continue
 
-                built += 1
-                graph = record["graph"]
-                supplied = case.sources[rank][0].graph["scopes"][scope]
-                group = case.groups[rank]
+            built += 1
+            graph = record["graph"]
+            supplied = case.sources[rank][0].scope_by_id[scope]
+            group = case.groups[rank]
 
-                if ActionIdentity.record(supplied, group) != ActionIdentity.record(graph["scopes"][0], group):
-                    self.finding(
-                        "action_input", rank, scope, {"reason": "generated root changes the given action metadata"}
-                    )
-                    continue
+            if ActionIdentity.record(supplied, group) != ActionIdentity.record(root_scope(graph), group):
+                self.finding(
+                    "action_input", rank, scope, {"reason": "generated root changes the given action metadata"}
+                )
+                continue
 
-                self.compare(case, rank, scope, graph)
+            self.compare(case, rank, scope, graph)
 
         if summary is None or summary["attempted"] != len(seen) or summary["built"] != built or seen != expected.keys():
             raise ValueError("local output is incomplete or omits actual actions")
