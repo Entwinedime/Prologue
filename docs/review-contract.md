@@ -236,6 +236,20 @@
 2. **根因归并（Root-Cause Clustering）**：顺藤摸瓜定位深层结构根因，避免将同一设计缺陷引发的多个表面症状拆成零散孤立的问题罗列。
 3. **非破坏性实证**：在环境与权限允许时，通过运行测试、构造边界反例、交叉核对实验数据来验证判断；对因环境限制无法实证的推断，必须明确说明原因及其对结论可信度的影响。
 
+### 3.3 边界证明与反防御疤痕准则（Modern Code Paradigm Gate）
+
+凡涉及 C++23 或 Python 3.11+ 代码的设计、重构、补丁修订与审查，均须同步加载并遵守工作区标准范式技能 [`.agents/skills/modern-code-paradigm/SKILL.md`](../.agents/skills/modern-code-paradigm/SKILL.md)：
+
+1. **D4 · 窄边界单次解析与证明归属（Parse Once, Carry Proof in Types）**：
+   - 任何接受外部数据（JSON、CLI、UDS、IPC、Hook 参数）或修复非法状态的变更，必须定位**第一个拥有完整判定信息的边界所有者（Zone 1）**建立不变量，并通过返回类型承载该证明（构造即合法 `Constructed-Valid` 对象、私有构造 `Id<Tag, Rep>`、代数和类型）。
+   - **禁止**未经类型收敛的原始线格式（`StructuredValue`、`dict[str, Any]`）穿透进入领域内核（Zone 2）被重复解释；仅序列化输出、显式命名的不透明透传载荷与规范摘要原像可按职责保留原始表示。
+2. **D5/D6 · 消除非法状态表示与拒绝“症状位防御疤痕”**：
+   - 互斥或耦合分支必须以穷尽分派的和类型表达（C++ `std::variant` + `Overloaded`；Python 冻结 `slots` 数据类联合 + `match / case` + `assert_never`），同时保持真正正交的状态维度彼此独立。
+   - Cleanroom C++ 模块的可预期输入、引用、容量、权限、环与算术溢出统一走无异常 `Result<T>`（`std::expected<T, Diagnostic>`）通道，**严禁**将 `throw` / `try-catch` 用作内部求值或算术控制流，**严禁**将对象序列化回 DOM 再擦除字段做相等比较；Python 侧统一经声明式 `parse_as` 输出精确 RFC 6901 字段指针，**严禁**使用吞没真实缺陷与位置的宽泛 `except (KeyError, IndexError, AttributeError, TypeError)` 或用 `isinstance(x, int)` 校验整数。
+   - **对抗修复铁律**：当测试或审查暴露出边界反例时，若可通过收紧上游边界 Schema 或收窄代数类型根除整类缺陷，**严禁在下游算法函数深处堆叠命令式 `if` / `isinstance` 止血补丁**；反之，对运行期新引入的算术运算、拓扑变更、动态权限重绑、发布状态与原生 ABI 热替换，必须保留精准运行期核验。
+3. **D7/D8 · 最小性与实测工具链门禁**：
+   - 优先复用既有原语（`Result<T>`、`Expression`、CSR 邻接、`ExitStack`），拒绝无真实调用方收益的过度抽象；严格遵守已实证的 `GCC 13.3+`（禁用 `ranges::to`、`<print>`、`flat_map`、`deducing this`，核心头文件禁引 `<format>`）与 `Python >= 3.11`（禁用 3.12 专属 `type X = ...` 语法与第三方运行时校验依赖）工具链包络，并以实测二进制体积、确定性墙钟与双端诊断一致性作为验收依据。
+
 ---
 
 ## 四、判定标尺与处置分级
