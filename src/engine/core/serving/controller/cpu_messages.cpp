@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include "core/serving/controller/cpu_messages.hpp"
@@ -75,21 +77,22 @@ CpuMessages::Service CpuMessages::service(const nlohmann::json & key, const Endp
     const auto & resource = actors_.at(endpoint.group).control;
     ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, std::make_shared<const StructuredValue>(structured_json(execution.at("work"))),
                     {{ "cpu_protocol", {{ "key", key }, { "descriptor", endpoint.descriptor }, { "execution", execution }} }}, {} };
-    CoarseGraph graph;
+    GraphBuilder builder;
     static const auto environment = std::make_shared<const StructuredValue>(StructuredValue::object());
-    graph.environment = environment;
-    graph.resources.push_back(resource);
+    builder.environment = environment;
+    builder.resources.push_back(resource);
     const auto finish = posting ? 2U : 1U;
-    graph.scopes.push_back({ std::move(info), {
+    builder.scopes.push_back({ std::move(info), {
         { "call.enter", Direction::Input, PortUse::Control, Relation::Control, 0, {} },
         { "call.return", Direction::Output, PortUse::Control, Relation::Control, finish, {} }
     }});
-    graph.events.resize(finish + 1, GraphEvent{ 0, 0 });
-    graph.work = {{ 0, 0, WorkKind::Host, 0, 1 }};
+    builder.events.resize(finish + 1, GraphEvent{ 0, 0 });
+    builder.work = {{ 0, 0, WorkKind::Host, 0, 1 }};
     if (posting) {
-        graph.scopes.front().ports.push_back({ "transport.post", Direction::Output, PortUse::Control, Relation::Control, 1, {} });
-        graph.work.push_back({ 0, 0, WorkKind::Host, 1, 2 });
+        builder.scopes.front().ports.push_back({ "transport.post", Direction::Output, PortUse::Control, Relation::Control, 1, {} });
+        builder.work.push_back({ 0, 0, WorkKind::Host, 1, 2 });
     }
+    const auto graph = prologue::unwrap_or_throw(std::move(builder).freeze());
     std::vector<ExecutionInput> inputs;
 
     // A local Work becomes consumable only after its own transport readiness.

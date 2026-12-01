@@ -18,7 +18,7 @@ namespace prologue {
 class EntryExtraction {
 public:
     explicit EntryExtraction(const CoarseGraph & source, std::span<const std::size_t> action_roots = {});
-    CoarseGraph extract(std::size_t scope, std::vector<std::size_t> * origins = nullptr,
+    [[nodiscard]] Result<CoarseGraph> extract(std::size_t scope, std::vector<std::size_t> * origins = nullptr,
                         std::vector<std::size_t> * nested_actions = nullptr) const;
     bool has_nested_actions(std::size_t scope) const { return nested_parents_.contains(scope); }
 

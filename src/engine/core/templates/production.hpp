@@ -27,7 +27,7 @@ struct ObservedTemplateWork {
 
 class TemplateCompiler {
 public:
-    static TemplateLibrary extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, StructuredValue domain,
+    [[nodiscard]] static Result<TemplateLibrary> extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, StructuredValue domain,
                                    std::vector<TemplateInterval> * origins = nullptr);
 };
 

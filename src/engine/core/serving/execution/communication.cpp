@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include "core/serving/execution/communication.hpp"
@@ -66,7 +68,7 @@ void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::
             if (payload.empty()) throw std::invalid_argument("transfer has no payload");
         }
         for (const auto & agreement : group.agreements) {
-            const auto & tensor = *scope.port(agreement.port, agreement.direction).tensor;
+            const auto & tensor = *(*prologue::unwrap_or_throw(scope.port(agreement.port, agreement.direction))).tensor;
 
             // Variable-size protocols can agree on dtype without requiring equal per-rank row counts.
             payload.emplace(std::tuple{ agreement.direction, agreement.port, agreement.shape },

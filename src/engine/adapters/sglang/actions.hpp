@@ -12,28 +12,29 @@
 #include "core/contracts/json.hpp"
 
 #include "adapters/sglang/workers.hpp"
-#include "core/serving/action_graphs.hpp"
 #include "core/templates/library.hpp"
 #include "core/templates/selection.hpp"
 
 namespace prologue::sglang {
 
-class NativeActionGraphs final : public ActionGraphs {
+class NativeActionGraphs {
 public:
-    NativeActionGraphs(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
-                       std::string group, std::string instance);
-    CoarseGraph build(const ServingAction & action, const StructuredValue & bindings,
-                      std::vector<TemplateInterval> * origins) override;
-    std::map<std::string, TensorLayout> outputs(std::string_view action, const StructuredValue & condition, const Parameters & parameters) const override;
-    void append_retained_bindings(std::vector<std::string_view> & bindings) const override;
+    [[nodiscard]] static Result<NativeActionGraphs> make(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
+                                          std::string group, std::string instance);
+    [[nodiscard]] Result<SelectionOutcome<CoarseGraph>> build(const ServingAction & action, const StructuredValue & bindings,
+                      std::vector<TemplateInterval> * origins);
+    [[nodiscard]] Result<SelectionOutcome<std::map<std::string, TensorLayout>>> outputs(std::string_view action, const StructuredValue & condition, const Parameters & parameters) const;
+    void append_retained_bindings(std::vector<std::string_view> & bindings) const;
 
 private:
-    TemplateEntry select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+    NativeActionGraphs(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
+                       WorkerBindings worker, std::string group, std::string instance);
+    [[nodiscard]] Result<SelectionResult> select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
                          const std::map<std::string, StateBindings> & state_inputs = {}, const StructuredValue & work = nullptr) const;
-    std::set<std::string> bind_values(const TemplateEntry & entry, const StructuredValue & values, Direction direction, GraphInvocation & call) const;
-    void bind_inputs(const TemplateFrame & frame, const std::map<std::string, StorageBinding> & fields, const std::set<std::string> & explicit_inputs,
+    [[nodiscard]] Result<std::set<std::string>> bind_values(const TemplateEntry & entry, const StructuredValue & values, Direction direction, GraphInvocation & call) const;
+    [[nodiscard]] Result<void> bind_inputs(const TemplateFrame & frame, const std::map<std::string, StorageBinding> & fields, const std::set<std::string> & explicit_inputs,
                      GraphInvocation & call) const;
-    void bind_buffers(const TemplateFrame & frame, GraphInvocation & call);
+    [[nodiscard]] Result<void> bind_buffers(const TemplateFrame & frame, GraphInvocation & call);
 
     const TemplateLibrary & library_;
     const TemplateSelection & selection_;

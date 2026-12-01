@@ -2,8 +2,11 @@
 
 import argparse
 import hashlib
+import os
+import stat
 import subprocess
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 REVISION = "4e155ecc31af486c2878af4943a41c8378f69525"
 PATCH_ID = "prologue-4e155ecc-callbacks-v1"
@@ -146,23 +149,23 @@ def patched(name, source):
     return _replace(source, marker, MARKER + marker)
 
 
-def gitlink(repository):
+def gitlink(repository: Path) -> str:
     result = subprocess.check_output(
         ["git", "--no-optional-locks", "ls-tree", "HEAD", "--", "third_party/sglang"],
-        cwd=repository, text=True,
+        cwd=repository, text=True, timeout=10,
     ).split()
     if len(result) != 4 or result[:2] != ["160000", "commit"]:
         raise ValueError("third_party/sglang has no pinned gitlink")
     submodule = repository / "third_party/sglang"
     if (submodule / ".git").exists():
         checks = ["git", "--no-optional-locks", "-C", str(submodule)]
-        if (subprocess.check_output([*checks, "rev-parse", "HEAD"], text=True).strip() != result[2]
-                or subprocess.check_output([*checks, "status", "--porcelain"])):
+        if (subprocess.check_output([*checks, "rev-parse", "HEAD"], text=True, timeout=10).strip() != result[2]
+                or subprocess.check_output([*checks, "status", "--porcelain"], timeout=10)):
             raise ValueError("the pinned SGLang checkout must be clean")
     return result[2]
 
 
-def apply(tree, *, revision):
+def apply(tree: Path, *, revision: str) -> None:
     absolute = tree.absolute()
     tree = absolute.resolve()
     if tree != absolute or ".git" in tree.parts or any((parent / ".git").exists() and (parent / PREFIX).is_dir()
@@ -174,7 +177,8 @@ def apply(tree, *, revision):
     replacements = {}
     for name, (before, after) in FILES.items():
         path = tree / PREFIX / name
-        if path.resolve() != path or path.stat().st_nlink != 1:
+        metadata = path.lstat()
+        if path.resolve() != path or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise ValueError(f"patch target is aliased: {path}")
         raw = path.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
@@ -185,13 +189,30 @@ def apply(tree, *, revision):
         transformed = patched(name, raw.decode("utf-8")).encode("utf-8")
         if hashlib.sha256(transformed).hexdigest() != after:
             raise ValueError(f"unsupported_abi: patched SHA-256 differs for {name}")
-        replacements[path] = transformed
+        replacements[path] = transformed, stat.S_IMODE(metadata.st_mode)
 
-    for path, transformed in replacements.items():
-        path.write_bytes(transformed)
+    staged = {}
+    try:
+        for path, (transformed, mode) in replacements.items():
+            with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
+                staged[path] = Path(temporary.name)
+                temporary.write(transformed)
+                temporary.flush()
+                os.fchmod(temporary.fileno(), mode)
+                os.fsync(temporary.fileno())
+        for path, temporary_path in staged.items():
+            os.replace(temporary_path, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        for temporary_path in staged.values():
+            temporary_path.unlink(missing_ok=True)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tree", type=Path)
     source = parser.add_mutually_exclusive_group(required=True)

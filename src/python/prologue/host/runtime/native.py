@@ -12,23 +12,55 @@ import signal
 import stat
 import subprocess
 import time
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-from select import select
+from select import POLLIN, poll, select
 from tempfile import TemporaryDirectory
+from typing import BinaryIO, Literal
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import decode_json, read_json
+from prologue.common.schema import JsonValue, NonEmptyStr, Sha256Hex, parse_as, to_wire
 
 TERMINATION_GRACE = 5.0
 VERSION_LIMIT = 16 * 1024
 
 
-def _receipt(tool):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _NativeVersion:
+    binary: NonEmptyStr
+    abi_revision: Literal[1]
+    contract_revision: Literal[2]
+    build: NonEmptyStr
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _BinaryReceipt:
+    path: NonEmptyStr
+    sha256: Sha256Hex
+    version: Mapping[str, JsonValue] | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _BuildReceipt:
+    binaries: Mapping[str, JsonValue]
+
+
+def _receipt(tool: str) -> tuple[Path | None, _BinaryReceipt | None]:
     if manifest := os.environ.get("PROLOGUE_BUILD_RECEIPT"):
         path = Path(manifest).absolute()
-        record = read_json(path)["binaries"][tool]
-        return path.parent / record["path"], record
-    return None, {}
+        records = parse_as(_BuildReceipt, read_json(path), allow_extra=True)
+        pointer = f"/binaries/{tool}"
+        if tool not in records.binaries:
+            raise ContractError(ErrorCode.INVALID_REFERENCE, f"no build receipt for {tool}", pointer)
+        raw = records.binaries[tool]
+        record = parse_as(_BinaryReceipt, raw, pointer, allow_extra=True)
+        if record.version is None and "version" in raw:
+            raise ContractError(ErrorCode.INVALID_VALUE, "expected a native version object", pointer + "/version")
+        return path.parent / record.path, record
+    return None, None
 
 
 def configure_binary(value=None, *, tool="prologue", receipt_path=None):
@@ -67,11 +99,31 @@ class _GroupProcess(subprocess.Popen):
                 self.returncode = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
         return self.returncode
 
-    def _wait(self, timeout):
+    def _wait(self, timeout: float | None) -> int:
         # Popen's wait and communicate both use this hook, including the interrupt cleanup path.
-        deadline = None if timeout is None else time.monotonic() + timeout
+        if self.poll() is not None:
+            return self.returncode
+        if timeout is None:
+            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            return self.poll()
+        deadline = time.monotonic() + timeout
+        if hasattr(os, "pidfd_open"):
+            try:
+                descriptor = os.pidfd_open(self.pid)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EPERM):
+                    raise
+            else:
+                try:
+                    exited = poll()
+                    exited.register(descriptor, POLLIN)
+                    if exited.poll(max(0, math.ceil((deadline - time.monotonic()) * 1000))):
+                        return self.poll()
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                finally:
+                    os.close(descriptor)
         while self.poll() is None:
-            delay = 0.005 if deadline is None else min(0.005, deadline - time.monotonic())
+            delay = min(0.005, deadline - time.monotonic())
             if delay <= 0:
                 raise subprocess.TimeoutExpired(self.args, timeout)
             time.sleep(delay)
@@ -122,7 +174,7 @@ def reap_process_group(process, grace=TERMINATION_GRACE):
                 break
 
 
-def _open_binary(path):
+def _open_binary(path: Path) -> BinaryIO:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     stream = os.fdopen(descriptor, "rb")
     mode = os.fstat(descriptor).st_mode
@@ -132,25 +184,21 @@ def _open_binary(path):
     return stream
 
 
-def _identity(stream):
+def _identity(stream: BinaryIO) -> tuple[tuple[int, int], str]:
     metadata = os.fstat(stream.fileno())
     stream.seek(0)
-    digest = hashlib.file_digest(stream, "sha256") if hasattr(hashlib, "file_digest") else _digest(stream)
+    digest = hashlib.file_digest(stream, "sha256")
     return (metadata.st_dev, metadata.st_ino), digest.hexdigest()
-
-
-def _digest(stream):
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(chunk)
-    return digest
 
 
 class NativeEngineRunner:
     def __init__(self, binary, allowance, *, expected_sha256=None, grace=TERMINATION_GRACE, tool="prologue"):
         receipt_path, record = _receipt(tool)
         self.binary = configure_binary(binary, tool=tool, receipt_path=receipt_path).absolute()
-        self.expected_version = json.dumps(record["version"], sort_keys=True) if "version" in record else None
+        self.expected_version = (
+            json.dumps(to_wire(record.version), sort_keys=True) if record is not None and record.version is not None
+            else None
+        )
         self.verified_version = None
         self.grace = grace
         self.tool = tool
@@ -161,7 +209,7 @@ class NativeEngineRunner:
             self.inode, self.sha256 = _identity(stream)
         expected = [expected_sha256]
         if record:
-            expected.append(record["sha256"])
+            expected.append(record.sha256)
         if any(value is not None and self.sha256 != value for value in expected):
             raise ValueError("native engine SHA-256 does not match the build receipt")
 
@@ -172,15 +220,16 @@ class NativeEngineRunner:
         return seconds
 
     @contextmanager
-    def _slot(self):
+    def _slot(self) -> Iterator[Path]:
         try:
             slot = TemporaryDirectory(prefix=".prologue-native-", dir=self.binary.parent)
         except OSError as error:
             if error.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
                 raise
             slot = TemporaryDirectory(prefix="prologue-native-")
-        with slot as directory, _open_binary(self.binary) as source:
-            if _identity(source) != (self.inode, self.sha256):
+        with slot as directory:
+            selected = os.lstat(self.binary)
+            if not stat.S_ISREG(selected.st_mode) or (selected.st_dev, selected.st_ino) != self.inode:
                 raise ValueError("native engine changed since selection")
             path = Path(directory) / self.tool
             copied = False
@@ -190,12 +239,15 @@ class NativeEngineRunner:
                 if error.errno not in {errno.EXDEV, errno.EACCES, errno.EPERM}:
                     raise
                 copied = True
-                source.seek(0)
-                with path.open("xb") as staged:
-                    shutil.copyfileobj(source, staged)
-                    staged.flush()
-                    os.fchmod(staged.fileno(), 0o500)
-                    os.fsync(staged.fileno())
+                with _open_binary(self.binary) as source:
+                    if _identity(source) != (self.inode, self.sha256):
+                        raise ValueError("native engine changed since selection") from None
+                    source.seek(0)
+                    with path.open("xb") as staged:
+                        shutil.copyfileobj(source, staged)
+                        staged.flush()
+                        os.fchmod(staged.fileno(), 0o500)
+                        os.fsync(staged.fileno())
             with _open_binary(path) as pinned:
                 fcntl.flock(pinned.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                 identity, digest = _identity(pinned)
@@ -203,7 +255,7 @@ class NativeEngineRunner:
                     raise ValueError("native engine changed during pinning")
                 yield path
 
-    def _version(self, path):
+    def _version(self, path: Path) -> dict[str, JsonValue]:
         with _GroupProcess([path, "--version-json"], start_new_session=True, close_fds=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as probe:
             try:
@@ -222,10 +274,10 @@ class NativeEngineRunner:
             finally:
                 reap_process_group(probe, self.grace)
         version = decode_json(output, limit=VERSION_LIMIT)
-        if (not isinstance(version, dict) or version.get("binary") != self.tool
-                or type(version.get("abi_revision")) is not int or version["abi_revision"] != 1
-                or type(version.get("contract_revision")) is not int or version["contract_revision"] != 2
-                or not isinstance(version.get("build"), str) or not version["build"]):
+        if type(version) is not dict:
+            raise ValueError("unexpected native engine version fingerprint")
+        required = parse_as(_NativeVersion, version, allow_extra=True)
+        if required.binary != self.tool:
             raise ValueError("unexpected native engine version fingerprint")
         if self.expected_version is not None and json.dumps(version, sort_keys=True) != self.expected_version:
             raise ValueError("native engine version does not match the build receipt")

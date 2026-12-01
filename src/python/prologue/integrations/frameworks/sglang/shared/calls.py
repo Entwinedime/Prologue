@@ -1,7 +1,6 @@
 """Segment native work at host reads, pipeline messages and collective boundaries."""
 
-from __future__ import annotations
-
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -10,11 +9,11 @@ from typing import Any
 from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
 
 
-def native_implementation(original):
+def native_implementation(original: Callable[..., Any]) -> str:
     return getattr(original, "prologue_implementation", None) or f"{original.__module__}.{original.__qualname__}"
 
 
-@dataclass
+@dataclass(slots=True)
 class ActionCall:
     operation: str
     parameters: dict[str, int]
@@ -28,7 +27,7 @@ class ActionCall:
     implementation: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class CallFrame:
     operation: str
     original: Any

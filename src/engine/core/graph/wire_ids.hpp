@@ -2,7 +2,6 @@
 
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -12,56 +11,83 @@ namespace prologue {
 
 class WireIds {
 public:
-    explicit WireIds(const StructuredValue::Array & values) {
+    [[nodiscard]] static Result<WireIds> read(const JsonCursor & cursor) {
+        auto values = cursor.as<StructuredValue::Array>();
+        if (!values) return std::unexpected(std::move(values.error()));
         std::map<std::int64_t, const StructuredValue *> sorted;
-        for (const auto & row : values) {
-            const auto id = row.at("id").get<std::int64_t>();
-            if (id < 0 || !sorted.emplace(id, &row).second)
-                throw std::invalid_argument("negative or repeated graph declaration ID");
+        for (std::size_t index = 0; index < (**values).size(); ++index) {
+            const auto row = cursor.element(index);
+            const auto id = row->read<std::int64_t>("id");
+            if (!id) return std::unexpected(id.error());
+            if (*id < 0 || !sorted.emplace(*id, &row->value()).second)
+                return invalid_value("negative or repeated graph declaration ID", append_json_pointer(row->pointer(), "id"));
         }
+        WireIds result;
         for (const auto & [id, row] : sorted) {
-            indices_.emplace(id, rows_.size());
-            rows_.push_back(row);
+            result.indices_.emplace(id, result.rows_.size());
+            result.rows_.push_back(row);
+            result.ids_.push_back(id);
         }
+        return result;
     }
 
-    const std::vector<const StructuredValue *> & rows() const noexcept { return rows_; }
+    const std::vector<const StructuredValue *> & rows() const & noexcept { return rows_; }
+    const std::vector<const StructuredValue *> & rows() const && = delete;
 
-    std::size_t at(std::int64_t id) const {
+    [[nodiscard]] Result<std::size_t> resolve(std::int64_t id, std::string pointer = {}) const {
         const auto index = indices_.find(id);
-        if (index == indices_.end()) throw std::invalid_argument("undefined graph reference " + std::to_string(id));
+        if (index == indices_.end()) return std::unexpected(Diagnostic{
+            ErrorCode::invalid_reference, std::move(pointer), "undefined graph reference " + std::to_string(id)});
         return index->second;
     }
 
-    std::size_t at(const StructuredValue & id) const { return at(id.get<std::int64_t>()); }
+    [[nodiscard]] Result<std::size_t> resolve(const JsonCursor & owner, std::string_view name) const {
+        const auto id = owner.read<std::int64_t>(name);
+        if (!id) return std::unexpected(id.error());
+        return resolve(*id, append_json_pointer(owner.pointer(), name));
+    }
 
-    void order_scopes() {
+    [[nodiscard]] Result<void> order_scopes() {
         std::vector<std::vector<std::size_t>> successors(rows_.size());
         std::set<std::size_t> ready;
         for (std::size_t i = 0; i < rows_.size(); ++i) {
-            const auto parent = rows_[i]->at("parent");
-            if (parent.is_null()) ready.insert(i);
-            else successors[at(parent)].push_back(i);
+            const JsonCursor cursor(*rows_[i], "/scopes");
+            const auto parent = cursor.field("parent");
+            if (!parent) return std::unexpected(parent.error());
+            if (parent->value().is_null()) ready.insert(i);
+            else {
+                const auto owner = resolve(cursor, "parent");
+                if (!owner) return std::unexpected(owner.error());
+                successors[*owner].push_back(i);
+            }
         }
         if (ready.size() != 1)
-            throw std::invalid_argument("scope references require one root");
+            return invalid_value("scope references require one root", "/scopes");
         std::vector<const StructuredValue *> ordered;
         ordered.reserve(rows_.size());
+        std::vector<std::int64_t> ids;
+        ids.reserve(rows_.size());
         while (!ready.empty()) {
             const auto position = *ready.begin();
             ready.erase(ready.begin());
             const auto row = rows_[position];
             ready.insert(successors[position].begin(), successors[position].end());
-            indices_.at(row->at("id").get<std::int64_t>()) = ordered.size();
+            ids.push_back(ids_[position]);
             ordered.push_back(row);
         }
-        if (ordered.size() != rows_.size()) throw std::invalid_argument("scope references contain a cycle");
+        if (ordered.size() != rows_.size())
+            return std::unexpected(Diagnostic{ErrorCode::cycle, "/scopes", "scope references contain a cycle"});
+        for (std::size_t index = 0; index < ids.size(); ++index) indices_.find(ids[index])->second = index;
+        ids_ = std::move(ids);
         rows_ = std::move(ordered);
+        return {};
     }
 
 private:
+    WireIds() = default;
     std::map<std::int64_t, std::size_t> indices_;
     std::vector<const StructuredValue *> rows_;
+    std::vector<std::int64_t> ids_;
 };
 
 } // namespace prologue

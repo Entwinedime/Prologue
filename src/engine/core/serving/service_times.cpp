@@ -1,4 +1,5 @@
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include "core/serving/action.hpp"
 
@@ -41,7 +42,7 @@ GraphTiming ServiceTimes::action(const ServingAction & action, const CoarseGraph
         GraphTiming result;
         result.work_ns.reserve(graph.work.size());
         for (const auto & work : graph.work)
-            result.work_ns.push_back(repeated_duration(work.repeat_count, *given_));
+            result.work_ns.push_back(unwrap_or_throw(repeated_duration(work.repeat_count, *given_)));
         return result;
     }
 

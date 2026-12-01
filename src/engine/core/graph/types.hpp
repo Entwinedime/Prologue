@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,17 +27,18 @@ enum class PortUse { Control, Data, Metadata, Signal };
 template <class Boundary> struct StreamWait {
     std::size_t resource;
     Boundary begin;
+    bool operator==(const StreamWait &) const = default;
 };
 
-ResourceKind resource_kind(std::string_view name);
+[[nodiscard]] Result<ResourceKind> resource_kind(std::string_view name);
 std::string_view resource_name(ResourceKind kind);
-WorkKind work_kind(std::string_view name);
+[[nodiscard]] Result<WorkKind> work_kind(std::string_view name);
 std::string_view work_name(WorkKind kind);
-Relation relation_kind(std::string_view name);
+[[nodiscard]] Result<Relation> relation_kind(std::string_view name);
 std::string_view relation_name(Relation kind);
-Direction direction_kind(std::string_view name);
+[[nodiscard]] Result<Direction> direction_kind(std::string_view name);
 std::string_view direction_name(Direction direction);
-PortUse port_use(std::string_view name);
+[[nodiscard]] Result<PortUse> port_use(std::string_view name);
 std::string_view port_use_name(PortUse use);
 
 struct PayloadAgreement {
@@ -44,6 +46,7 @@ struct PayloadAgreement {
     Direction direction;
     bool shape;
 
+    StructuredValue document() const;
     bool operator==(const PayloadAgreement &) const = default;
 };
 
@@ -51,8 +54,9 @@ struct PeerRows {
     std::vector<std::int64_t> send;
     std::vector<std::int64_t> receive;
 
-    static PeerRows read(const StructuredValue & source);
+    [[nodiscard]] static Result<PeerRows> read(const StructuredValue & source);
     StructuredValue document() const;
+    bool operator==(const PeerRows &) const = default;
 };
 
 // Participants declare dependencies and any observed tensor fields that must agree across peers.
@@ -67,10 +71,11 @@ struct CommunicationGroup {
     bool ordered_service = false;
     std::optional<PeerRows> peer_rows{};
 
-    static CommunicationGroup read(const StructuredValue & source);
-    StructuredValue document() const;
-    void bind_rows(PeerRows rows);
-    void validate() const;
+    [[nodiscard]] static Result<CommunicationGroup> read(const StructuredValue & source);
+    StructuredValue document(bool include_peer_rows = true) const;
+    bool operator==(const CommunicationGroup &) const = default;
+    [[nodiscard]] Result<void> bind_rows(PeerRows rows);
+    [[nodiscard]] Result<void> validate() const;
 };
 
 struct ResourceClass {
@@ -79,7 +84,7 @@ struct ResourceClass {
     bool serial;
 
     bool operator==(const ResourceClass &) const = default;
-    static ResourceClass read(const StructuredValue & source);
+    [[nodiscard]] static Result<ResourceClass> read(const StructuredValue & source);
     StructuredValue document() const;
 };
 
@@ -90,7 +95,7 @@ struct Resource : ResourceClass {
 
     bool operator==(const Resource &) const = default;
 
-    static Resource read(const StructuredValue & source);
+    [[nodiscard]] static Result<Resource> read(const StructuredValue & source);
     StructuredValue document() const;
 };
 
@@ -102,14 +107,29 @@ struct TensorLayout {
     bool operator==(const TensorLayout &) const = default;
 };
 
+struct RowSlicePort {
+    PortUse use;
+    std::string_view dtype;
+    std::span<const std::int64_t> shape;
+};
+
+// Both template selection and graph validation qualify against slices bound by RowPacking.
+[[nodiscard]] Result<std::size_t> qualify_row_slice(std::size_t ordinal, const StructuredValue & work,
+    const StructuredValue & caller, const StructuredValue & owner, const StructuredValue & slices,
+    RowSlicePort packed, RowSlicePort source, RowSlicePort destination);
+
 struct TensorRule {
     std::string dtype;
     std::vector<Expression> shape;
     std::shared_ptr<const RowPacking> packing{};
 
-    static TensorRule read(const StructuredValue & source);
+    [[nodiscard]] static Result<TensorRule> read(const StructuredValue & source);
     StructuredValue document(const std::map<std::string, Expression> & arguments = {}) const;
-    TensorLayout evaluate(const Parameters & parameters) const;
+    [[nodiscard]] Result<TensorLayout> evaluate(const Parameters & parameters) const;
+    bool operator==(const TensorRule & other) const {
+        return dtype == other.dtype && shape == other.shape
+            && (packing && other.packing ? *packing == *other.packing : !packing && !other.packing);
+    }
 };
 
 // The observed operand belongs to the service. It need not cross the scheduling boundary.
@@ -121,9 +141,9 @@ struct TensorCopy {
     std::string implementation;
     std::string direction;
 
-    static std::shared_ptr<const TensorCopy> read(const StructuredValue & work);
+    [[nodiscard]] static Result<std::shared_ptr<const TensorCopy>> read(const StructuredValue & work);
     StructuredValue document() const;
-    std::int64_t bytes(const Parameters & parameters) const;
+    [[nodiscard]] Result<std::int64_t> bytes(const Parameters & parameters) const;
 };
 
 struct StorageBinding {
@@ -145,13 +165,14 @@ struct ScopeInfo {
     std::shared_ptr<const RowCall> row_call{};
     std::vector<StateSlot> state_slots{};
 
-    static ScopeInfo read(StructuredValue source);
+    [[nodiscard]] static Result<ScopeInfo> read(StructuredValue source);
     StructuredValue document() const;
 };
 
 struct PackedRows {
     std::shared_ptr<const RowPacking> rule;
     StructuredValue slices;
+    bool requires_row_writers = false;
 };
 
 struct TensorObservation {
@@ -171,8 +192,8 @@ struct TensorObservation {
 
     std::shared_ptr<const PackedRows> packing{};
 
-    static TensorObservation read(const StructuredValue & source, const ScopeInfo & scope);
-    void bind_rows(const std::shared_ptr<const RowPacking> & rule, const ScopeInfo & scope);
+    [[nodiscard]] static Result<TensorObservation> read(const StructuredValue & source, const ScopeInfo & scope);
+    [[nodiscard]] Result<void> bind_rows(const std::shared_ptr<const RowPacking> & rule, const ScopeInfo & scope);
     StructuredValue document() const;
 };
 

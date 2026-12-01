@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import json
 import math
 import os
 import random
@@ -12,17 +13,23 @@ import struct
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from enum import StrEnum
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
+from typing import Annotated, Literal
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from prologue.common.cost import whole_span_ranges
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import (
     DigestDomain,
     canonical_utf8,
@@ -33,21 +40,234 @@ from prologue.common.io import (
     validate_release,
     write_json,
 )
-from prologue.host.acquisition.production import CaptureProduction
-from prologue.host.libraries.release import TemplateCatalog, template_projection
+from prologue.common.observation import ScopeParameters, SemanticCapture
+from prologue.common.schema import Discriminator, Sha256Hex, index_rows, parse_as, to_wire
 from prologue.host.runtime import docker
 from prologue.host.runtime.limits import OperationLimit
 from prologue.host.runtime.native import NativeEngineRunner, reap_process_group
-from prologue.host.workflow.prediction import PredictionPeers
-from prologue.verification.core.action_order import ActionBoundaries
-from prologue.verification.core.graph_contents import GraphContents
-from prologue.verification.core.source import SourceEvidence
-from prologue.verification.engine import CausalIndex, TraceReader
-from prologue.verification.structure.execution_inputs import NativeInputs
+from stage_fixtures import observation
 
 FINGERPRINT = "67b7ff7a400d02ad320cd9b281115ca63e37b073e97bb0b7d9ae7958284152ae"
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "src/engine"
+
+
+class _WireChoice(StrEnum):
+    FIRST = "first"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WireOne:
+    kind: Literal["one"]
+    number: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WireTwo:
+    kind: Literal["two"]
+    number: Literal[1]
+
+
+_factory_calls = []
+
+
+def _default_wire_values():
+    _factory_calls.append(None)
+    return frozenset({"z", "a"})
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WireRecord:
+    required: bool | None
+    row: Annotated[_WireOne | _WireTwo, Discriminator()]
+    choice: _WireChoice
+    digests: Mapping[str, Sha256Hex]
+    values: frozenset[str] = dataclass_field(default_factory=_default_wire_values)
+    local: int = dataclass_field(init=False, default=0)
+
+
+class _DictSlot:
+    __slots__ = ("__dict__",)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WireWithDict(_DictSlot):
+    number: int
+
+
+def schema_contract():
+    good = {"required": None, "row": {"kind": "one", "number": 1}, "choice": "first", "digests": {}}
+    record = parse_as(_WireRecord, good)
+    assert record.choice is _WireChoice.FIRST and record.required is None
+    assert to_wire(record) == good | {"values": ["a", "z"]} and len(_factory_calls) == 1
+    assert list(index_rows((record.row,), lambda row: row.kind, "/rows")) == ["one"]
+    assert str(ErrorCode.INVALID_VALUE) == "ErrorCode.INVALID_VALUE"
+
+    cases = (
+        ({key: value for key, value in good.items() if key != "required"}, ErrorCode.INVALID_VALUE, "/required"),
+        (good | {"required": 0}, ErrorCode.INVALID_VALUE, "/required"),
+        (good | {"row": {"kind": "one", "number": True}}, ErrorCode.INVALID_VALUE, "/row/number"),
+        (good | {"row": {"kind": "one", "number": 1 << 63}}, ErrorCode.OVERFLOW, "/row/number"),
+        (good | {"row": {"kind": "two", "number": True}}, ErrorCode.INVALID_VALUE, "/row/number"),
+        (good | {"row": {"kind": "three"}}, ErrorCode.INVALID_VALUE, "/row/kind"),
+        (good | {"digests": {"a/~": "a" * 64 + "\n"}}, ErrorCode.INVALID_VALUE, "/digests/a~1~0"),
+        (good | {"values": ["a", "a"]}, ErrorCode.CONFLICT, "/values/1"),
+    )
+    for raw, code, pointer in cases:
+        try:
+            parse_as(_WireRecord, raw, "/schema")
+        except ContractError as error:
+            assert (error.code, error.pointer) == (code, "/schema" + pointer)
+        else:
+            raise AssertionError(raw)
+    try:
+        index_rows((record.row, record.row), lambda row: row.kind, "/rows")
+    except ContractError as error:
+        assert (error.code, error.pointer) == (ErrorCode.CONFLICT, "/rows/1")
+    else:
+        raise AssertionError("duplicate row")
+    try:
+        parse_as(_WireWithDict, {"number": 1})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("wire model has an instance dictionary")
+
+
+def publication_recovery(root):
+    from prologue.host.libraries.store import LibraryStore
+
+    module = "prologue.host.libraries.store"
+    store = LibraryStore(root)
+    increment = SimpleNamespace(applied=lambda _: False, apply=lambda *_: None)
+    failure = OSError("directory fsync failed")
+
+    def fail_after(name):
+        def publish(path, value, **kwargs):
+            write_json(path, value, **kwargs)
+            if path.name == name:
+                raise failure
+        return publish
+
+    costs_module = "prologue.host.performance.fitting"
+    costs = SimpleNamespace(FittedCosts=SimpleNamespace(
+        publish=lambda directory, _: write_json(directory / "costs.json", {"domains": []}),
+    ))
+    for name in (".pending.json", "current.json"):
+        with (
+            patch.dict(sys.modules, {costs_module: costs}),
+            patch(f"{module}.write_json", side_effect=fail_after(name)),
+        ):
+            try:
+                store.publish(increment)
+            except OSError as error:
+                assert error is failure
+            else:
+                raise AssertionError("fsync failure was suppressed")
+        assert not (root / ".pending.json").exists()
+    selected = store.open()
+    assert selected.identity and (selected.directory / "release.json").is_file()
+    pending = root / ".pending.json"
+    candidate = root / "releases" / ("f" * 32)
+    candidate.mkdir()
+    write_json(pending, {"release": str(candidate.relative_to(root)), "base": selected.identity})
+    assert store.open().identity == selected.identity and not candidate.exists()
+
+    secondary = RuntimeError("recovery failed")
+    with (
+        patch.object(store, "recover", side_effect=(None, secondary)),
+        patch(f"{module}.write_json", side_effect=failure),
+    ):
+        try:
+            store.publish(increment)
+        except BaseExceptionGroup as group:
+            assert group.exceptions == (failure, secondary)
+        else:
+            raise AssertionError("publication and recovery failures were suppressed")
+
+
+def observation_expressions():
+    scope = {"parent": 0, "parameters": {"n": 1}, "constants": {"fixed": True},
+             "arguments": {"bound": ["add", 1, False]}}
+    resolver = ScopeParameters([scope])
+    for value in (True, ["add", 1, True], "fixed", "bound"):
+        rejects(resolver.resolve, value, 0)
+    capture = SemanticCapture(None)
+    rejects(capture.call, "role", "site", "impl", parameters={"n": True})
+    rejects(capture.call, "role", "site", "impl", constants={"n": True})
+    rejects(capture.call, "role", "site", "impl", arguments={"n": ["add", 1, False]})
+    assert resolver.resolve(["mul", "n", 2], 0)[0] == "mul"
+
+
+def pipeline_slot_lifecycle():
+    from prologue.integrations.frameworks.sglang.abi import native_callbacks as native
+
+    scheduler = SimpleNamespace(ps=SimpleNamespace(pp_size=2), server_args=SimpleNamespace(pp_async_batch_depth=0))
+    events = []
+
+    def end(slot):
+        assert native.current_slot(scheduler) is slot
+        events.append(("end", slot))
+
+    listener = SimpleNamespace(slot_begin=lambda slot: events.append(("begin", slot)),
+                               slot_selected=lambda slot: events.append(("select", slot)), slot_end=end)
+    token = native.pp_callbacks.set(listener)
+    try:
+        with native.pp_slot(scheduler, 0, 0, 2):
+            state = events[0][1]
+            assert state.has_batch is None and state.is_empty_sync is None
+            native.slot_retired(1)
+            native.slot_selected(None)
+            assert state.has_batch is False and state.is_empty_sync is False and state.retired_slot == 1
+            native.slot_selected(SimpleNamespace(is_empty=lambda: True))
+            assert state.has_batch is True and state.is_empty_sync is True and state.retired_slot == 1
+        assert events[-1] == ("end", state) and native.current_slot(scheduler) is None
+
+        error = RuntimeError("begin failed")
+
+        def begin(slot):
+            assert native.current_slot(scheduler) is slot
+            raise error
+
+        listener.slot_begin = begin
+        try:
+            with native.pp_slot(scheduler, 1, 1, 2):
+                raise AssertionError("entered a failed slot")
+        except RuntimeError as failure:
+            assert failure is error and events[-1][1].round == 1
+        assert native.current_slot(scheduler) is None
+    finally:
+        native.pp_callbacks.reset(token)
+
+
+def native_snapshot():
+    from prologue.integrations.frameworks.sglang.abi import native_patch
+
+    original = object()
+
+    def watched(*, mode=original):
+        return mode
+
+    module = "prologue_stage25b_native_fixture"
+    owner = SimpleNamespace(watched=watched)
+
+    def check():
+        native_patch.require(watched.__kwdefaults__ == {"mode": original}, "native kwdefault changed")
+
+    with (
+        patch.dict(sys.modules, {module: owner}),
+        patch.object(native_patch, "_watched", ((module, "watched"),)),
+        patch.object(native_patch, "_verification", native_patch._Verification()),
+        patch.object(native_patch, "_verify_loaded", side_effect=check) as verified,
+    ):
+        native_patch.verify_loaded()
+        native_patch.verify_loaded()
+        assert verified.call_count == 1
+        watched.__kwdefaults__["mode"] = object()
+        rejects(native_patch.verify_loaded)
+        watched.__kwdefaults__["mode"] = original
+        rejects(native_patch.verify_loaded)
+        assert verified.call_count == 2
 
 
 def rejects(function, *args, **options):
@@ -93,9 +313,10 @@ def rational_oracle(value):
         for point in range(magnitude - 1, magnitude + 2):
             exponent = point - length + 1
             unit = power(exponent)
-            left, right = low / unit, high / unit
-            first = max(10 ** (length - 1), math.ceil(left) + int(not ties_included and left.denominator == 1))
-            last = min(10**length - 1, math.floor(right) - int(not ties_included and right.denominator == 1))
+            low_floor, low_remainder = divmod(low.numerator * unit.denominator, low.denominator * unit.numerator)
+            high_floor, high_remainder = divmod(high.numerator * unit.denominator, high.denominator * unit.numerator)
+            first = max(10 ** (length - 1), low_floor + int(bool(low_remainder) or not ties_included))
+            last = min(10**length - 1, high_floor - int(not high_remainder and not ties_included))
             if first <= last:
                 coefficient = min(last, max(first, round(exact / unit)))
                 choices.append((abs(exact - coefficient * unit), coefficient % 2, coefficient, point))
@@ -113,7 +334,103 @@ def rational_oracle(value):
     raise AssertionError(value)
 
 
-def codec_digest(build, compiler):
+def seeded_codec(contracts: Path, release: dict) -> None:
+    seed = int(os.environ.get("PROLOGUE_PBT_SEED", "20261202"), 0)
+    randomizer = random.Random(seed)
+    floats = (-0.0, 0.0, 5e-324, -5e-324, 1e-4, 1e15, float(1 << 53), float(1 << 63), sys.float_info.max)
+    integers = (-(1 << 63), (1 << 63) - 1, -(1 << 53) - 1, (1 << 53) + 1, 0)
+
+    def tree(depth: int):
+        leaves = (None, True, False, randomizer.choice(integers), randomizer.choice(floats),
+                  f"~/é中{chr(randomizer.randrange(1, 32))}")
+        kind = randomizer.randrange(4) if depth else 0
+        if kind == 1:
+            return [tree(depth - 1) for _ in range(randomizer.randrange(5))]
+        if kind >= 2:
+            keys = [f"~/{index}é{chr(randomizer.randrange(1, 32))}" for index in range(randomizer.randrange(5))]
+            randomizer.shuffle(keys)
+            return {key: tree(depth - 1) for key in keys}
+        return randomizer.choice(leaves)
+
+    def exact(value):
+        if type(value) is float:
+            return struct.pack(">d", value)
+        if type(value) is dict:
+            return {key: exact(item) for key, item in value.items()}
+        if type(value) is list:
+            return [exact(item) for item in value]
+        return type(value), value
+
+    trees = [{"tree": tree(4), "number": floats[index % len(floats)]} for index in range(80)]
+    rows = subprocess.check_output(
+        [contracts, "codec"], input="".join(json.dumps(tree, ensure_ascii=False) + "\n" for tree in trees), text=True,
+    ).splitlines()
+    for index, (value, row) in enumerate(zip(trees, rows, strict=True)):
+        canonical, wire, digest, _ = row.split("\t")
+        fixture = seed, index, value
+        assert exact(decode_json(wire)) == exact(value), fixture
+        assert canonical.encode() == canonical_utf8(value), fixture
+        digest_oracle = hashlib.sha256(b"prologue.template.v2:" + canonical.encode()).hexdigest()
+        assert digest == content_id(DigestDomain.TEMPLATE, value) == digest_oracle, fixture
+
+    domains = tuple(DigestDomain)
+    documents = [release if domain is DigestDomain.RELEASE else {"kind": "seeded", "value": tree(3)}
+                 for domain in domains]
+    cpp = subprocess.check_output(
+        [contracts, "digests"], input="".join(encode_json(value) + "\n" for value in documents), text=True,
+    ).splitlines()
+    python = [content_id(domain, value) for domain, value in zip(domains, documents, strict=True)]
+    assert cpp == python, (seed, documents)
+
+    capture_seed = int(os.environ.get("PROLOGUE_PBT_SEED", "0x25C010"), 0)
+    captures = random.Random(capture_seed)
+    for index in range(12):
+        universe = [captures.randbytes(32).hex() for _ in range(6)]
+        a, b, c = ({value for value in universe if captures.getrandbits(1)} for _ in range(3))
+        result = sorted(value for value in universe if value in a or value in b or value in c)
+        expected = release | {"capture_ids": result}
+        envelope = {"release_id": content_id(DigestDomain.RELEASE, expected), "preimage": expected}
+        fixture = capture_seed, index, a, b, c
+        for order in ((a, b, c), (b, c, a), (c, a, b), (c, b, a)):
+            first, second, last = order
+            assert sorted((first | second) | last) == sorted(first | (second | last)) == result, fixture
+            validate_release(envelope, sorted(first | second | last | first))
+        rejects(validate_release, envelope, [*result, "0" * 64])
+
+
+def codec_digest(build: Path, compiler: str) -> None:
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        checked = workers.submit(negative_codec_compile, build, compiler)
+        codec_vectors(build)
+        checked.result()
+
+
+def negative_codec_compile(build: Path, compiler: str) -> None:
+    includes = (build / "stage1_headers.hpp.includes").read_text()
+    assert "nlohmann/" not in includes and "warning:" not in includes
+    for root in ("core/contracts", "core/graph"):
+        for header in (ENGINE / root).glob("*.hpp"):
+            assert f"{root}/{header.name}" in includes
+    command = [compiler, "-std=c++23", "-fsyntax-only", "-I", ENGINE,
+               "-include", build / "stage1_headers.hpp", "-x", "c++", "-"]
+    negative = '''#include "core/contracts/json.hpp"
+using namespace prologue;
+void test(JsonDocument & owner) {
+    root_view(JsonDocument{std::move(owner)});
+    root_view(*JsonDocument::parse("null"));
+}
+'''
+    failure = subprocess.run([*command, "-H"], input=negative,
+                             capture_output=True, text=True, check=False)
+    assert "nlohmann/" not in failure.stderr
+    errors = [line for line in failure.stderr.splitlines() if "error:" in line]
+    assert failure.returncode and len(errors) == 2 and all("use of deleted function" in line for line in errors), errors
+
+def codec_vectors(build: Path) -> None:
+    schema_contract()
+    observation_expressions()
+    pipeline_slot_lifecycle()
+    native_snapshot()
     contracts = build / "stage1_contracts_test"
     blueprint = (ROOT / "docs/multi-agent-worflow-20261130/global-blueprint.md").read_text()
     vectors = re.findall(r"^\| `([^`]+)` \| `([^`]+)` \| `([a-f0-9]{64})` \|$", blueprint, re.M)
@@ -124,6 +441,7 @@ def codec_digest(build, compiler):
         [["1" * 64, "2" * 64], *[str(n) * 64 for n in range(3, 8)], "r2-fixture"],
         strict=True,
     ))
+    seeded_codec(contracts, release)
     assert len(b"prologue.release.v2:" + canonical_utf8(release)) == 637
     assert content_id(DigestDomain.RELEASE, release) == FINGERPRINT
     wrong_domain = hashlib.sha256(b"prologue.manifest.v2:" + canonical_utf8(release)).hexdigest()
@@ -169,7 +487,8 @@ def codec_digest(build, compiler):
     for row, value in zip(rows[6:6 + len(cases)], cases, strict=True):
         cpp, wire, *_ = row.split("\t")
         assert cpp == rational_oracle(value) == canonical_utf8(value).decode()
-        assert type(decode_json(wire)) is float and math.copysign(1, decode_json(wire)) == math.copysign(1, value)
+        decoded = decode_json(wire)
+        assert type(decoded) is float and struct.pack(">d", decoded) == struct.pack(">d", value)
     assert rows[-len(invalid):] == ["ERROR"] * len(invalid)
     rejects(decode_json, b"0 " * 9, limit=16)
     assert decode_json("9007199254740993") == 9007199254740993
@@ -197,26 +516,6 @@ def codec_digest(build, compiler):
     vectors_sha = ["", "abc", *["a" * size for size in (55, 56, 63, 64, 65, 1024, 1_000_000)]]
     hashes = subprocess.check_output([contracts, "sha"], input="\n".join(vectors_sha) + "\n", text=True).splitlines()
     assert hashes == [hashlib.sha256(raw.encode()).hexdigest() for raw in vectors_sha]
-    includes = (build / "stage1_headers.hpp.includes").read_text()
-    assert "nlohmann/" not in includes and "warning:" not in includes
-    for root in ("core/contracts", "core/graph"):
-        for header in (ENGINE / root).glob("*.hpp"):
-            assert f"{root}/{header.name}" in includes
-    command = [compiler, "-std=c++23", "-fsyntax-only", "-I", ENGINE,
-               "-include", build / "stage1_headers.hpp", "-x", "c++", "-"]
-    negative = '''#include "core/contracts/json.hpp"
-using namespace prologue;
-void test(JsonDocument & owner) {
-    root_view(JsonDocument{std::move(owner)});
-    root_view(*JsonDocument::parse("null"));
-}
-'''
-    failure = subprocess.run([*command, "-H"], input=negative,
-                             capture_output=True, text=True, check=False)
-    assert "nlohmann/" not in failure.stderr
-    errors = [line for line in failure.stderr.splitlines() if "error:" in line]
-    assert failure.returncode and len(errors) == 2 and all("use of deleted function" in line for line in errors), errors
-
     with TemporaryDirectory() as directory:
         parent = Path(directory)
         path = parent / "publish.json"
@@ -231,49 +530,9 @@ void test(JsonDocument & owner) {
           "manifest kind and release-domain/link/field/capture negatives passed")
 
 
-def observation():
-    def scope(parent, role, ports):
-        return {"parent": parent, "role": role, "site": role, "implementation": "fixture",
-                "parameters": {}, "constants": {}, "bindings": {},
-                "work": {"phase": "idle", "context": {"source": -0.0, "raw": {"context_ref": 99}}},
-                "ports": ports, "kv_accesses": [], "slot_accesses": []}
-
-    kv_layout = {"start_layer": 0, "end_layer": 1}
-    parallel = dict.fromkeys(("rank", "tp_rank", "pp_rank", "ep_rank"), 0)
-    parallel.update(logical_tp=1, logical_pp=1, logical_ep=1)
-    implementation = {
-        "framework_revision": "4e155ecc31af486c2878af4943a41c8378f69525",
-        "model": {}, "dtype": "float32", "load_format": "fixture",
-        "page_size": 1, "allocator": "fixture", "attention_backend": "fixture", "disaggregation_mode": "none",
-        "cache": {"disabled": True}, "scheduling": {"chunked_prefill": False, "mixed_batches": False},
-    }
-    environment = {
-        "framework": "sglang", "implementation": implementation, "parallel": parallel,
-        "device": "cpu", "torch": "fixture", "torch_cpu_fixture": "fixture", "kv_layout": kv_layout,
-        "worker_roles": {"0": {"representative": 0, "modules": [], "kv_layout": kv_layout, "parallel": parallel}},
-    }
-    ports = [{"at": {"span": 0, "order": order}, "name": name, "direction": direction,
-              "use": "control", "relation": "control"}
-             for order, name, direction in ((0, "call.enter", "input"), (10, "call.return", "output"))]
-    result = {
-        "environment": environment,
-        "resources": [{"kind": "thread", "role": "control", "identity": "host.0", "rank": 0,
-                       "serial": True, "observed": True, "payload": []}],
-        "scopes": [scope(None, "window", []), scope(0, "output_skip", ports)],
-        "spans": [{"scope": 1, "resource": 0, "begin": 0, "end": 10, "kind": "host"}],
-        "dependencies": [],
-    }
-    result["scopes"][1]["work"].update(
-        members=[], live_batches=[], live_values=[], values={}, allocations={}, batch=None,
-    )
-    for field in ("resources", "scopes", "spans"):
-        for identity, row in enumerate(result[field]):
-            row["id"] = identity
-    return result
-
-
-
 def graph_trace(build, compiler):
+    from prologue.verification.engine import TraceReader
+
     subprocess.run([build / "stage1_contracts_test"], check=True)
     with TemporaryDirectory() as directory:
         path = Path(directory)
@@ -332,14 +591,22 @@ def graph_trace(build, compiler):
             rejects(run_records, records)
         graph_row["graph"]["scopes"][0]["work"]["context"]["x"] = 0
         rejects(run_records, [first, graph_row, end])
-        (path / "layout-cases").mkdir()
-        layout_cases(build, path / "layout-cases")
-        project_coarsening(build, path)
-        (path / "serving").mkdir()
-        serving_fixture(build, path / "serving")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            (path / "layout-cases").mkdir()
+            layout = workers.submit(layout_cases, build, path / "layout-cases")
+            coarsening = workers.submit(project_coarsening, build, path)
+            (path / "serving").mkdir()
+            serving_fixture(build, path / "serving")
+            layout.result()
+            coarsening.result()
 
 
 def layout_cases(build, path):
+    from prologue.verification.core.action_order import ActionBoundaries
+    from prologue.verification.core.graph_contents import GraphContents
+    from prologue.verification.engine import CausalIndex, TraceReader
+    from prologue.verification.structure.execution_inputs import NativeInputs
+
     runner = NativeEngineRunner(build / "prologue", 8)
     local = NativeEngineRunner(build / "prologue_local_graphs", 5, tool="prologue_local_graphs")
     source, graph_file, timing, output = (path / filename for filename in
@@ -568,6 +835,8 @@ def layout_cases(build, path):
 
 
 def sibling_semantics(runner, path, base):
+    from prologue.verification.core.graph_contents import GraphContents
+
     siblings = deepcopy(base)
     siblings["scopes"].extend(
         siblings["scopes"][0] | {"id": scope, "parent": 1, "role": "child", "site": "same-site"}
@@ -667,6 +936,9 @@ def sibling_semantics(runner, path, base):
 
 
 def nested_layout_case(runner, path, base):
+    from prologue.verification.core.graph_contents import GraphContents
+    from prologue.verification.structure.execution_inputs import NativeInputs
+
     graph = deepcopy(base)
     parent = graph["scopes"][1]
     child = deepcopy(parent)
@@ -736,6 +1008,8 @@ def nested_layout_case(runner, path, base):
 
 
 def project_coarsening(build, path):
+    from prologue.verification.core.source import SourceEvidence
+
     binary = build / "prologue"
 
     def coordinates(facts):
@@ -997,6 +1271,11 @@ def control_peer(listener, native_action, *, batch=False, failed=False):
 
 
 def serving_fixture(build, path, *, host=False):
+    from prologue.host.acquisition.production import CaptureProduction
+    from prologue.host.libraries.release import TemplateCatalog, template_projection
+    from prologue.verification.engine import TraceReader
+    from prologue.verification.structure.execution_inputs import NativeInputs
+
     facts = observation()
     first = facts["spans"][0]
     first["end"] = 5
@@ -1035,6 +1314,18 @@ def serving_fixture(build, path, *, host=False):
     # The production command expands exactly one native action.
     records = [decode_json(line) for line in expanded.read_bytes().splitlines()]
     assert records[-1]["built"] == 1
+    inputs_with_failure = path / "invalid-local-actions.json"
+    bad = deepcopy(extracted)
+    bad["work"]["members"] = {}
+    write_json(inputs_with_failure, read_json(actions) | {"actions": [bad, extracted]})
+    partial = path / "partial-local-graphs.jsonl"
+    expansion_status = subprocess.run(
+        [local.binary, "expand", inputs, inputs_with_failure, partial], check=False, timeout=4,
+    )
+    assert expansion_status.returncode == 1
+    first, second, summary = (decode_json(row) for row in partial.read_bytes().splitlines())
+    assert "error" in first and "graph" in second
+    assert summary == {"kind": "local_summary", "attempted": 2, "built": 1}
 
     native_action = {key: extracted[key] for key in ("action", "condition", "parameters", "work")}
     header = template_projection(read_json(library))
@@ -1323,6 +1614,8 @@ def receipt_runner(path, binaries):
 
 
 def runtime_lifecycle(path):
+    from prologue.host.workflow.prediction import PredictionPeers
+
     limit = Mock()
     peers = PredictionPeers(None, [], [], "owned", path, path, limit, 102, False, 2)
     peers.core = object()
@@ -1446,6 +1739,8 @@ else:
 
 
 def container_grace(path):
+    from prologue.host.acquisition.production import CaptureProduction
+
     path.mkdir(parents=True, exist_ok=True)
     name = "prologue-stage1-cpu-" + uuid4().hex
     attempt = CaptureProduction.__new__(CaptureProduction)
@@ -1476,6 +1771,8 @@ while :; do sleep 0.1; done"""
 
 
 def native_runner(build, compiler):
+    with TemporaryDirectory(dir=build) as directory:
+        publication_recovery(Path(directory))
     binary = build / "prologue"
     local = build / "prologue_local_graphs"
     binaries = {}

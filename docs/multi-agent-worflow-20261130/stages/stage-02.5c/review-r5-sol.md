@@ -1,0 +1,17 @@
+# Stage 2.5(c) Round 5 Final Sign-Off Code Review
+
+**PASS — `Must Fix == 0`. Stage 2.5 can be sealed and committed.**
+
+## Must Fix
+
+None. **`MF-R4-01` is closed.** Selection records the coverage obligation from declared `row_call` descendants whose packing depth and destination port match the output, including descendants of map branches that emit zero scopes. It checks coverage before the candidate can enter ambiguity comparison. Direct instantiation carries the same obligation into graph validation, where distinct, qualified writes must cover every concrete slice. Two slices with zero writers return `invalid_value` at the root pointer (`""`) with detail `packed output has a member without a row writer`. Two-slice monolithic outputs and declared row-written outputs with zero slices remain valid. [Declaration traversal](/home/prologue/src/engine/core/templates/validation.cpp:301), [selection](/home/prologue/src/engine/core/templates/selection.cpp:812), [candidate qualification](/home/prologue/src/engine/core/templates/selection.cpp:1254), [instantiation](/home/prologue/src/engine/core/templates/instance.cpp:422), [graph validation](/home/prologue/src/engine/core/graph/graph.cpp:842)
+
+## Should Improve
+
+None. **`SI-R4-01` is closed.** The addressed reader validates child-slot contracts before forwarding the `missing_definition` outcome from the legacy projection. A malformed causality pair therefore returns `invalid_value` at `/objects/definitions/<id>/child_slots/0/contract/causality/<row>`, matching Python. A read-only CLI control with a well-formed pair still returned `missing_definition`. [Addressed reader](/home/prologue/src/engine/core/templates/library.cpp:806), [pair decoder](/home/prologue/src/engine/core/templates/library.cpp:338), [native regression](/home/prologue/src/engine/tests/stage2_templates.cpp:1402), [Python regression](/home/prologue/src/engine/tests/stage2.py:1707)
+
+## Note
+
+- The native regression covers `select_result`, `query`, and direct instantiation. The Python CLI regression exercises a nested row call, asserts the exact diagnostic, and checks that the valid sibling produces two row copies in both entry orders. The native suite also covers both valid edge cases. [Native regression](/home/prologue/src/engine/tests/stage2_templates.cpp:1514), [native edge cases](/home/prologue/src/engine/tests/stage2_templates.cpp:1587), [CLI regression](/home/prologue/src/engine/tests/stage2.py:1722)
+- Fresh read-only probes against the receipt-matched static CLI reproduced the zero-writer diagnostic in `query-template` and `instantiate`, and the addressed causality diagnostic for the combined fault. Both CLI commands reached the publication step with the valid sibling in each order, with zero slices, and with a two-slice monolithic output. The positive probes stopped at that step to keep the review read-only. The six-file `git diff --check` passed.
+- Full-suite results come from the Round 4 receipt because the local runtime could not launch the native test consumer. The receipt records 5/5 passing in all six CTest runs, with a maximum wall time of 1.703 s under the 2.0 s ceiling. Both `self-check` runs finished under 5.0 s. Python 3.11.15 exceeded the 1.65 s optimization target. [Build receipt](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02.5c/build-receipt-r4.md:33), [review contract](/home/prologue/docs/review-contract.md:245)

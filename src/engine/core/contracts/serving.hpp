@@ -25,12 +25,17 @@ struct Request {
 };
 
 struct ServingSettings {
-    ServingSettings(std::int64_t request_capacity, std::int64_t token_capacity, std::int64_t page_tokens, std::int64_t prefill_tokens);
+    [[nodiscard]] static Result<ServingSettings> make(std::int64_t request_capacity, std::int64_t token_capacity,
+                                        std::int64_t page_tokens, std::int64_t prefill_tokens);
 
     std::int64_t max_running_requests;
     std::int64_t max_total_tokens;
     std::int64_t page_size;
     std::int64_t max_prefill_tokens;
+
+private:
+    ServingSettings(std::int64_t requests, std::int64_t tokens, std::int64_t page, std::int64_t prefill)
+        : max_running_requests(requests), max_total_tokens(tokens), page_size(page), max_prefill_tokens(prefill) {}
 };
 
 // Group-local sequences remain unique when independent controllers share one executor.

@@ -1,9 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <expected>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <stdexcept>
 #include <utility>
 
 namespace prologue {
@@ -32,24 +33,37 @@ constexpr std::string_view error_name(ErrorCode code) noexcept {
     return "internal";
 }
 
-struct Diagnostic {
-    ErrorCode code;
-    std::string pointer;
-    std::string detail;
-};
-
-class DiagnosticError : public std::invalid_argument {
+class Diagnostic {
 public:
-    explicit DiagnosticError(Diagnostic diagnostic)
-        : std::invalid_argument(diagnostic.detail), diagnostic_(std::move(diagnostic)) {}
+    Diagnostic(ErrorCode code, std::string pointer, std::string detail);
+    ~Diagnostic();
+    Diagnostic(const Diagnostic & other);
+    Diagnostic & operator=(const Diagnostic & other);
+    Diagnostic(Diagnostic && other) noexcept;
+    Diagnostic & operator=(Diagnostic && other) noexcept;
 
-    const Diagnostic & diagnostic() const noexcept { return diagnostic_; }
+    [[nodiscard]] ErrorCode code() const noexcept;
+    [[nodiscard]] const std::string & pointer() const noexcept;
+    [[nodiscard]] const std::string & detail() const noexcept;
 
 private:
-    Diagnostic diagnostic_;
+    struct Payload;
+    std::unique_ptr<const Payload> payload_;
+};
+
+template<class... Visitors>
+struct Overloaded : Visitors... {
+    using Visitors::operator()...;
 };
 
 template<class T>
 using Result = std::expected<T, Diagnostic>;
+
+static_assert(sizeof(Diagnostic) == sizeof(void *));
+static_assert(sizeof(Result<std::int64_t>) <= 16);
+
+inline std::unexpected<Diagnostic> invalid_value(std::string detail, std::string pointer = {}) {
+    return std::unexpected(Diagnostic{ErrorCode::invalid_value, std::move(pointer), std::move(detail)});
+}
 
 } // namespace prologue

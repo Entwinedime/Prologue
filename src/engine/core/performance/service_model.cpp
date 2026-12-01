@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include "core/performance/service_model.hpp"

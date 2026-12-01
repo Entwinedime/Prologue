@@ -22,9 +22,10 @@ Json named_boundary(std::string_view name, std::string_view direction) {
     return {{"name", name}, {"direction", direction}};
 }
 
-std::string intern(Json & objects, DigestDomain domain, Json value) {
-    const auto key = content_id(domain, value).value();
-    objects.members().try_emplace(key, std::move(value));
+Result<std::string> intern(Json & objects, DigestDomain domain, Json value) {
+    auto key = content_id(domain, value);
+    if (!key) return key;
+    objects.members().try_emplace(*key, std::move(value));
     return key;
 }
 
@@ -32,22 +33,25 @@ class ObjectTable {
 public:
     explicit ObjectTable(const TemplateLibrary & library) : library_(library) {}
 
-    std::pair<std::string, std::string> frame(const TemplateFrame & frame) {
+    Result<std::pair<std::string, std::string>> frame(const TemplateFrame & frame) {
         const auto & definition = *library_.definitions.at(frame.definition);
-        const auto interface_id = intern(interfaces, DigestDomain::interface, library_.interface_preimage(frame));
-        auto graph = definition.document();
-        graph.members().erase("parameters");
-        graph.members().erase("children");
+        auto interface = library_.interface_preimage(frame);
+        if (!interface) return std::unexpected(std::move(interface.error()));
+        auto interface_id = intern(interfaces, DigestDomain::interface, *std::move(interface));
+        if (!interface_id) return std::unexpected(std::move(interface_id.error()));
+        auto graph = definition.graph_document();
         auto calls = Json::array();
         auto children = Json::array();
         for (std::size_t index = 0; index < frame.children.size(); ++index) {
-            const auto [frame_id, child_interface] = this->frame(frame.children[index]);
+            auto child_address = this->frame(frame.children[index]);
+            if (!child_address) return std::unexpected(std::move(child_address.error()));
+            const auto & [frame_id, child_interface] = *child_address;
             const auto & call = definition.children.at(index);
             const auto name = "child/" + std::to_string(index);
             auto args = Json::object();
             for (const auto & [parameter, expression] : call.arguments) args[parameter] = expression.document();
             auto endpoints = Json::array();
-            for (const auto & input : call.imports) endpoints.push_back(input.document());
+            for (const auto & input : call.imports) endpoints.push_back(reference_document(input));
             auto slot = Json{{"name", name}, {"interface_id", child_interface}, {"arguments", std::move(args)},
                              {"imports", std::move(endpoints)}, {"contract", call.contract.document()}};
             if (call.row) slot["member"] = call.row->document();
@@ -58,17 +62,17 @@ public:
             children.push_back(std::move(child));
         }
         const auto definition_id = intern(definitions, DigestDomain::template_definition,
-            {{"schema_version", 2}, {"interface_id", interface_id}, {"parameters", definition.parameters},
+            {{"schema_version", 2}, {"interface_id", *interface_id}, {"parameters", definition.parameters},
              {"graph", std::move(graph)}, {"child_slots", std::move(calls)}});
-        auto placement = frame.local_document();
-        placement.members().erase("definition");
-        placement.members().erase("communication");
+        if (!definition_id) return std::unexpected(definition_id.error());
+        auto placement = frame.pool_document();
         const auto frame_id = intern(frames, DigestDomain::template_frame,
-            {{"schema_version", 2}, {"definition_id", definition_id}, {"interface_id", interface_id},
-             {"resource_slots", frame.resources}, {"pool_slots", std::move(placement)},
+            {{"schema_version", 2}, {"definition_id", *definition_id}, {"interface_id", *interface_id},
+             {"resource_slots", wire_ordinals(frame.resources)}, {"pool_slots", std::move(placement)},
              {"group_slots", frame.communication ? frame.communication->document() : Json::object()},
              {"child_bindings", std::move(children)}});
-        return {frame_id, interface_id};
+        if (!frame_id) return std::unexpected(frame_id.error());
+        return std::pair{*frame_id, *std::move(interface_id)};
     }
 
     Json interfaces = Json::object();
@@ -88,8 +92,10 @@ Json entry_document(const TemplateEntry & entry, const Json & abi, const std::st
 
 } // namespace
 
-StructuredValue TemplateLibrary::interface_preimage(const TemplateFrame & frame, bool empty_members) const {
-    const auto interface = call_interface(frame, empty_members);
+Result<StructuredValue> TemplateLibrary::interface_preimage(const TemplateFrame & frame, bool empty_members) const {
+    const auto qualified = call_interface(frame, empty_members);
+    if (!qualified) return std::unexpected(qualified.error());
+    const auto & interface = *qualified;
     const auto & definition = *definitions.at(frame.definition);
     auto ports = Json::array();
     auto aliases = Json::array();
@@ -101,38 +107,35 @@ StructuredValue TemplateLibrary::interface_preimage(const TemplateFrame & frame,
     std::map<std::size_t, std::vector<Json>> names;
     std::vector<Json> uses(interface.resources.size(), Json::array());
     for (const auto & port : interface.ports) {
-        const auto anchor = port.at("event").get<std::size_t>();
-        const auto identity = named_boundary(port.at("name").get<std::string>(), port.at("direction").get<std::string>());
-        uses.at(interface.boundaries.at(anchor)).push_back({{"boundary", identity}, {"role", "event"}});
-        if (const auto * wait = port.find("wait"))
-            uses.at(wait->at("resource").get<std::size_t>()).push_back({{"boundary", identity}, {"role", "wait"}});
+        const auto identity = named_boundary(port.name, direction_name(port.direction));
+        uses.at(interface.boundaries.at(port.event)).push_back({{"boundary", identity}, {"role", "event"}});
+        if (port.wait) uses.at(port.wait->resource).push_back({{"boundary", identity}, {"role", "wait"}});
     }
     for (const auto * endpoints : {&interface.imports, &interface.exports}) {
         const auto direction = endpoints == &interface.imports ? "input" : "output";
         for (std::size_t index = 0; index < endpoints->size(); ++index)
-            uses.at(interface.boundaries.at(endpoints->at(index))).push_back({{"ordinal", index}, {"direction", direction}});
+            uses.at(interface.boundaries.at(endpoints->at(index))).push_back({{"ordinal", wire_ordinal(index)}, {"direction", direction}});
     }
     std::vector<std::string> resource_ids;
     for (std::size_t index = 0; index < interface.resources.size(); ++index) {
         sort_set(uses[index]);
         auto resource = Json{{"class", interface.resources[index].document()}, {"bindings", std::move(uses[index])}};
-        resource_ids.push_back(content_id(DigestDomain::interface, resource).value());
+        auto key = content_id(DigestDomain::interface, resource);
+        if (!key) return std::unexpected(std::move(key.error()));
+        resource_ids.push_back(*std::move(key));
         resource["slot"] = resource_ids.back();
         resource_slots.push_back(std::move(resource));
     }
     sort_set(resource_slots);
     for (const auto & port : interface.ports) {
-        const auto & name = port.at("name");
-        const auto & direction = port.at("direction");
-        const auto identity = named_boundary(name.get<std::string>(), direction.get<std::string>());
-        const auto anchor = port.at("event").get<std::size_t>();
-        auto timing = Json{{"resource", resource_ids.at(interface.boundaries.at(anchor))}};
-        if (const auto wait = port.find("wait"))
-            timing["wait_resource"] = resource_ids.at(wait->at("resource").get<std::size_t>());
-        if (port.contains("rendezvous")) timing["rendezvous"] = true;
-        ports.push_back({{"name", name}, {"direction", direction}, {"use", port.at("use")},
-                         {"operand_type", port.at("tensor")}, {"relation", port.at("relation")}, {"timing", timing}});
-        names[anchor].push_back(identity);
+        const auto direction = direction_name(port.direction);
+        auto timing = Json{{"resource", resource_ids.at(interface.boundaries.at(port.event))}};
+        if (port.wait) timing["wait_resource"] = resource_ids.at(port.wait->resource);
+        if (port.rendezvous) timing["rendezvous"] = true;
+        ports.push_back({{"name", port.name}, {"direction", direction}, {"use", port_use_name(port.use)},
+                         {"operand_type", port.tensor ? port.tensor->document() : Json(nullptr)},
+                         {"relation", relation_name(port.relation)}, {"timing", timing}});
+        names[port.event].push_back(named_boundary(port.name, direction));
     }
     for (std::size_t index = 0; index < interface.imports.size(); ++index)
         names[interface.imports[index]].push_back(named_boundary("import/" + std::to_string(index), "input"));
@@ -159,9 +162,8 @@ StructuredValue TemplateLibrary::interface_preimage(const TemplateFrame & frame,
             return declaration.owner_scope == 0 && declaration.state_domain == pool && declaration.slot_name == slot;
         });
         if (exposed == frame.state_slots.end()) return;
-        const auto endpoint = at.document();
         const bool anchored = &owner == &frame && std::ranges::any_of(definition.ports, [&](const auto & port) {
-            return port.event.document() == endpoint;
+            return port.event == at;
         });
         const auto add = [&](Json port) {
             effects.push_back({{"port", std::move(port)},
@@ -171,7 +173,7 @@ StructuredValue TemplateLibrary::interface_preimage(const TemplateFrame & frame,
         bool projected = false;
         for (const auto & port : definition.ports) {
             const auto effect_direction = mode == StateAccess::Read ? Direction::Input : Direction::Output;
-            if (anchored ? port.event.document() != endpoint : port.direction != effect_direction) continue;
+            if (anchored ? port.event != at : port.direction != effect_direction) continue;
             add(named_boundary(port.name, direction_name(port.direction)));
             projected = true;
         }
@@ -195,60 +197,77 @@ StructuredValue TemplateLibrary::interface_preimage(const TemplateFrame & frame,
     if (!empty_members && !frame.state_slots.empty()) project(project, frame);
     if (frame.communication) {
         const auto & group = *frame.communication;
-        groups.push_back({{"operation", group.operation}, {"members", group.members.size()}, {"required", group.required.size()}});
+        groups.push_back({{"operation", group.operation}, {"members", wire_ordinal(group.members.size())}, {"required", wire_ordinal(group.required.size())}});
     }
     for (auto * set : {&ports, &aliases, &relations, &states, &effects}) sort_set(*set);
-    return {{"schema_version", 2}, {"parameters", interface.parameters}, {"ports", std::move(ports)},
+    return Json{{"schema_version", 2}, {"parameters", interface.parameters}, {"ports", std::move(ports)},
             {"resource_slots", std::move(resource_slots)}, {"state_slots", std::move(states)}, {"comm_groups", std::move(groups)},
             {"boundary_effects", std::move(effects)}, {"boundary_aliases", std::move(aliases)}, {"causality", std::move(relations)}};
 }
 
-StructuredValue TemplateLibrary::addressed_document(std::string_view framework_digest) const {
+Result<StructuredValue> TemplateLibrary::addressed_document(std::string_view framework_digest) const {
     ObjectTable objects(*this);
     auto entries_by_id = Json::object();
     auto index = Json::array();
     auto evidence = Json::object();
     auto interfaces_by_members = Json::object();
     std::vector<std::string> entry_ids;
-    const auto & abi = domain.at("implementation").at("framework_revision");
+    const auto abi = JsonCursor(domain, "/domain").field("implementation").and_then(
+        [](const JsonCursor & implementation) { return implementation.field("framework_revision"); });
+    if (!abi) return std::unexpected(abi.error());
     for (const auto & entry : entries) {
-        const auto [frame_id, interface_id] = objects.frame(entry.frame);
-        const auto digest = intern(entries_by_id, DigestDomain::manifest, entry_document(entry, abi, frame_id, interface_id));
-        entry_ids.push_back(digest);
+        auto address = objects.frame(entry.frame);
+        if (!address) return std::unexpected(std::move(address.error()));
+        const auto & [frame_id, interface_id] = *address;
+        const auto digest = intern(entries_by_id, DigestDomain::manifest, entry_document(entry, abi->value(), frame_id, interface_id));
+        if (!digest) return std::unexpected(digest.error());
+        entry_ids.push_back(*digest);
         const auto & body = *definitions.at(entry.frame.definition);
         if (body.empty_members_no_effects) {
-            const auto empty = intern(objects.interfaces, DigestDomain::interface, interface_preimage(entry.frame, true));
-            interfaces_by_members[digest] = Json::array({
-                {{"input", body.map_members.value().input_name()}, {"empty", true}, {"interface_id", empty}},
+            auto interface = interface_preimage(entry.frame, true);
+            if (!interface) return std::unexpected(std::move(interface.error()));
+            auto empty = intern(objects.interfaces, DigestDomain::interface, *std::move(interface));
+            if (!empty) return std::unexpected(std::move(empty.error()));
+            interfaces_by_members[*digest] = Json::array({
+                {{"input", body.map_members.value().input_name()}, {"empty", true}, {"interface_id", *empty}},
                 {{"input", body.map_members.value().input_name()}, {"empty", false}, {"interface_id", interface_id}},
             });
         }
-        index.push_back(digest);
-        if (!evidence.contains(digest)) evidence[digest] = Json::array();
-        for (const auto & source : entry.observations) evidence[digest].push_back(source.document());
-        sort_set(evidence[digest]);
+        index.push_back(*digest);
+        if (!evidence.contains(*digest)) evidence[*digest] = Json::array();
+        for (const auto & source : entry.observations) evidence[*digest].push_back(source.document());
+        sort_set(evidence[*digest]);
     }
     sort_set(index);
-    return {{"kind", "template_library"}, {"schema_version", 2}, {"sglang_contract_digest", framework_digest},
+    auto overlaps = overlap_qualifications(entry_ids);
+    if (!overlaps) return std::unexpected(std::move(overlaps.error()));
+    auto projection = document();
+    const auto projection_digest = content_id(DigestDomain::shared, projection);
+    if (!projection_digest) return std::unexpected(projection_digest.error());
+    return Json{{"kind", "template_library"}, {"schema_version", 2}, {"sglang_contract_digest", framework_digest},
             {"objects", Json{{"definitions", std::move(objects.definitions)}, {"interfaces", std::move(objects.interfaces)},
                              {"frames", std::move(objects.frames)}, {"entries", std::move(entries_by_id)}}},
             {"entry_index", std::move(index)},
-            {"bindings", Json{{"sources", std::move(evidence)}, {"overlaps", overlap_qualifications(entry_ids)},
+            {"bindings", Json{{"sources", std::move(evidence)}, {"overlaps", *std::move(overlaps)},
                              {"member_interfaces", std::move(interfaces_by_members)},
                              {"projection_entries", entry_ids},
-                             {"projection_digest", content_id(DigestDomain::shared, document()).value()},
-                             {"legacy_projection", document()}}},
+                             {"projection_digest", *projection_digest},
+                             {"legacy_projection", std::move(projection)}}},
             {"import_receipts", import_receipts}};
 }
 
-std::string TemplateLibrary::frame_address(const TemplateFrame & frame) const {
-    return ObjectTable(*this).frame(frame).first;
+Result<std::string> TemplateLibrary::frame_address(const TemplateFrame & frame) const {
+    return ObjectTable(*this).frame(frame).transform([](auto address) { return std::move(address.first); });
 }
 
-std::string TemplateLibrary::entry_address(const TemplateEntry & entry) const {
-    const auto [frame_id, interface_id] = ObjectTable(*this).frame(entry.frame);
-    return content_id(DigestDomain::manifest,
-        entry_document(entry, domain.at("implementation").at("framework_revision"), frame_id, interface_id)).value();
+Result<std::string> TemplateLibrary::entry_address(const TemplateEntry & entry) const {
+    auto address = ObjectTable(*this).frame(entry.frame);
+    if (!address) return std::unexpected(std::move(address.error()));
+    const auto & [frame_id, interface_id] = *address;
+    const auto abi = JsonCursor(domain, "/domain").field("implementation").and_then(
+        [](const JsonCursor & implementation) { return implementation.field("framework_revision"); });
+    if (!abi) return std::unexpected(abi.error());
+    return content_id(DigestDomain::manifest, entry_document(entry, abi->value(), frame_id, interface_id));
 }
 
 } // namespace prologue

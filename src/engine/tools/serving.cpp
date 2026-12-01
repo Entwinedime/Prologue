@@ -20,6 +20,7 @@
 #include "adapters/registry.hpp"
 #include "adapters/sglang/contract.hpp"
 #include "core/legacy/json_io.hpp"
+#include "core/legacy/result_bridge.hpp"
 #include "core/contracts/serving.hpp"
 #include "core/serving/controller/control_peer.hpp"
 #include "core/serving/service_times.hpp"
@@ -106,16 +107,17 @@ public:
         const JsonFile body(directory_ / (std::to_string(index) + ".json"));
         auto document = structured_json(root_view(body).materialize());
         if (document.contains("schema_version")) {
-            auto library = sglang::read_library(document);
+            auto library = unwrap_selection_or_throw(sglang::read_library(document));
             if (library.domain != structured_json(header.at("domain")))
                 throw DiagnosticError({ErrorCode::invalid_reference, "/domain", "serving header disagrees with addressed library"});
             return library;
         }
         const auto environment = structured_json(header);
-        auto library = prologue::TemplateLibrary::read(document, &environment, [this](const auto & declaration) {
-            return definition(declaration);
-        });
-        for (const auto & entry : library.entries) sglang::require_action(entry.action);
+        auto library = unwrap_selection_or_throw(prologue::TemplateLibrary::read_result(document, &environment, [this](const auto & declaration, const auto & pointer) {
+            return definition(declaration, pointer);
+        }));
+        for (const auto & entry : library.entries)
+            if (auto valid = sglang::require_action(entry.action); !valid) throw DiagnosticError(valid.error());
         return library;
     }
 
@@ -123,21 +125,26 @@ private:
     std::filesystem::path directory_;
     std::map<std::string, prologue::SharedTemplateDefinition> definitions_;
 
-    prologue::SharedTemplateDefinition definition(const StructuredValue & declaration) {
+    Result<SharedTemplateDefinition> definition(const StructuredValue & declaration, const std::string & pointer) {
         using prologue::TemplateDefinition;
         const auto reference = declaration.find("object");
-        if (!reference) return TemplateDefinition::freeze(TemplateDefinition::read(declaration));
-        const auto & key = reference->get<std::string>();
-        if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
-            throw std::invalid_argument("invalid published template definition key");
-        if (const auto found = definitions_.find(key); found != definitions_.end()) return found->second;
+        if (!reference) return TemplateDefinition::read(declaration, pointer).and_then(TemplateDefinition::freeze);
+        const auto * key = std::get_if<std::string>(&reference->value);
+        if (!key || key->size() != 64 || key->find_first_not_of("0123456789abcdef") != std::string::npos)
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/definitions/object", "invalid published definition key"});
+        if (const auto found = definitions_.find(*key); found != definitions_.end()) return found->second;
 
         // Published addresses identify the canonical JSON body, independently of each worker's definition id.
-        const auto body = read_json(directory_ / "definitions" / (key + ".json"));
-        const auto digest = prologue::content_id(prologue::DigestDomain::template_definition, body);
-        if (digest != key) throw std::invalid_argument("published template definition differs from its content address: " + key);
-        auto parsed = TemplateDefinition::freeze(TemplateDefinition::read(body));
-        definitions_.emplace(digest, parsed);
+        const auto document = JsonDocument::read(directory_ / "definitions" / (*key + ".json"));
+        if (!document) return std::unexpected(document.error());
+        const auto & body = root_view(*document);
+        const auto digest = content_id(DigestDomain::template_definition, body);
+        if (!digest) return std::unexpected(digest.error());
+        if (*digest != *key)
+            return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/definitions/object",
+                "published template definition differs from its content address: " + *key});
+        auto parsed = TemplateDefinition::read(body, pointer).and_then(TemplateDefinition::freeze);
+        if (parsed) definitions_.emplace(*digest, *parsed);
         return parsed;
     }
 };
@@ -159,8 +166,8 @@ void check_task_fields(const Json & task) {
 class ServingProgram {
 public:
     ServingProgram(const std::filesystem::path & templates, const Json & setup, const std::filesystem::path & costs)
-        : libraries_(load(templates, setup.at("template_sources"))), adapter_(framework(libraries_)),
-          imports_(adapter_.link(libraries_)), selections_(libraries_), costs_(costs) {}
+        : libraries_(load(templates, setup.at("template_sources"))), adapter_(*unwrap_or_throw(framework(libraries_))),
+          imports_(unwrap_or_throw(adapter_.link(libraries_))), selections_(libraries_), costs_(costs) {}
 
     Json run(const Json & task, const Json & timing, ControlPeer & peer, const std::filesystem::path & trace_path = {}) {
         std::unique_ptr<ExecutionTrace> trace;

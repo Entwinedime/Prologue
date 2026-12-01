@@ -4,7 +4,7 @@ Prologue predicts LLM serving performance for one model across a set of configur
 
 ## Build
 
-Run these commands from the checkout on an Ascend host with Docker Compose, Docker BuildKit enabled, the Ascend container runtime, access to `/var/run/docker.sock`, and Python 3.10 or newer. Native observation needs the model files and the physical devices specified by its deployment. The offline example uses the native engine executable, the control image, and a published Qwen3-8B library release.
+Run these commands from the checkout on an Ascend host with Docker Compose, Docker BuildKit enabled, the Ascend container runtime, access to `/var/run/docker.sock`, and Python 3.11 or newer. Native observation needs the model files and the physical devices specified by its deployment. The offline example uses the native engine executable, the control image, and a published Qwen3-8B library release.
 
 ```bash
 git submodule update --init third_party/sglang

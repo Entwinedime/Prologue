@@ -286,7 +286,7 @@ class ClockRealization:
         self.measured += 1
 
         # Neither a RAW edge nor two ordered ticks inside one positive-slope segment need a constraint.
-        if isinstance(begin, int) and isinstance(end, int):
+        if type(begin) is int and type(end) is int:
             if begin > end:
                 raise ValueError("native causal relation contradicts fixed RAW measurements")
             return

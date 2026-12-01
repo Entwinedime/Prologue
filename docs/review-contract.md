@@ -238,17 +238,12 @@
 
 ### 3.3 边界证明与反防御疤痕准则（Modern Code Paradigm Gate）
 
-凡涉及 C++23 或 Python 3.11+ 代码的设计、重构、补丁修订与审查，均须同步加载并遵守工作区标准范式技能 [`.agents/skills/modern-code-paradigm/SKILL.md`](../.agents/skills/modern-code-paradigm/SKILL.md)：
+凡涉及 C++23 或 Python 3.11+ 的实现和审查，遵循工作区现代代码范式 v2.0。 [Modern Code Paradigm](../.agents/skills/modern-code-paradigm/SKILL.md)
 
-1. **D4 · 窄边界单次解析与证明归属（Parse Once, Carry Proof in Types）**：
-   - 任何接受外部数据（JSON、CLI、UDS、IPC、Hook 参数）或修复非法状态的变更，必须定位**第一个拥有完整判定信息的边界所有者（Zone 1）**建立不变量，并通过返回类型承载该证明（构造即合法 `Constructed-Valid` 对象、私有构造 `Id<Tag, Rep>`、代数和类型）。
-   - **禁止**未经类型收敛的原始线格式（`StructuredValue`、`dict[str, Any]`）穿透进入领域内核（Zone 2）被重复解释；仅序列化输出、显式命名的不透明透传载荷与规范摘要原像可按职责保留原始表示。
-2. **D5/D6 · 消除非法状态表示与拒绝“症状位防御疤痕”**：
-   - 互斥或耦合分支必须以穷尽分派的和类型表达（C++ `std::variant` + `Overloaded`；Python 冻结 `slots` 数据类联合 + `match / case` + `assert_never`），同时保持真正正交的状态维度彼此独立。
-   - Cleanroom C++ 模块的可预期输入、引用、容量、权限、环与算术溢出统一走无异常 `Result<T>`（`std::expected<T, Diagnostic>`）通道，**严禁**将 `throw` / `try-catch` 用作内部求值或算术控制流，**严禁**将对象序列化回 DOM 再擦除字段做相等比较；Python 侧统一经声明式 `parse_as` 输出精确 RFC 6901 字段指针，**严禁**使用吞没真实缺陷与位置的宽泛 `except (KeyError, IndexError, AttributeError, TypeError)` 或用 `isinstance(x, int)` 校验整数。
-   - **对抗修复铁律**：当测试或审查暴露出边界反例时，若可通过收紧上游边界 Schema 或收窄代数类型根除整类缺陷，**严禁在下游算法函数深处堆叠命令式 `if` / `isinstance` 止血补丁**；反之，对运行期新引入的算术运算、拓扑变更、动态权限重绑、发布状态与原生 ABI 热替换，必须保留精准运行期核验。
-3. **D7/D8 · 最小性与实测工具链门禁**：
-   - 优先复用既有原语（`Result<T>`、`Expression`、CSR 邻接、`ExitStack`），拒绝无真实调用方收益的过度抽象；严格遵守已实证的 `GCC 13.3+`（禁用 `ranges::to`、`<print>`、`flat_map`、`deducing this`，核心头文件禁引 `<format>`）与 `Python >= 3.11`（禁用 3.12 专属 `type X = ...` 语法与第三方运行时校验依赖）工具链包络，并以实测二进制体积、确定性墙钟与双端诊断一致性作为验收依据。
+1. **D4 · 窄边界、深模块与证明归属。** 在首次拥有完整证据的 Zone 1 一次解析并返回携带证明的类型。JSON 使用闭合的 `JsonValue` 或经验证的 `OpaqueJson`，禁止 `schema is object`。新增接口须通过删除测试。两个真实适配方才引入自有 `ABC`，外部鸭子类型契约使用 `Protocol`。说明借用与索引的所有者和失效条件，在指针提交前分阶段写入并由底向上同步目录，支持锁内恢复。
+2. **D5/D6 · 代数状态、诊断与反防御疤痕。** 用 `variant` 和 `Overloaded` 或冻结 `slots` 联合、`StrEnum` 和穷尽匹配表达互斥状态，保持正交维度独立。Cleanroom C++ 用 8 B 装箱 `Diagnostic` 的 `Result<T>`，核查 `.at()`、`.get<T>()` 和 `.value()` 的可达性，禁止 Release 下失效的 `assert` 窄化及序列化后用 `without_fields` 擦除字段。Python 使用精确字段指针，激活失败先锁存，随后原样抛出意外异常。迁移代码禁用 `from __future__ import annotations`、用 `isinstance(x, int)` 校验整数和捕获程序缺陷的宽泛异常处理。扫描覆盖整个 Python 源码树。
+3. **D7/D8 · 冷路径 ABI 与实测工具链门禁。** 使用 GCC 13.3+、`-Werror` 和硬化选项，将热编解码模板实例化移出头文件并记录静态 ELF 体积变化。Python ≥3.11，零第三方运行时依赖，热编解码实行单次遍历。Python 3.12 和 3.11 各执行三次 Release 并行 CTest（目标 <1.65 s，硬上限 <2.0 s），并验证已安装的 `self-check`（<5.0 s）。
+4. **D9 · 零依赖确定性代数性质验证（L5 Gate）。** 在实际消费接口以独立判定器覆盖编解码与摘要、归约与缓存、图粗化（`edges ∪ work`）及模板和成本特化。使用 `std::mt19937_64` 或 `random.Random`，支持 `PROLOGUE_PBT_SEED` 重放。记录种子、命令、退出码、各次墙钟和未验证项。
 
 ---
 

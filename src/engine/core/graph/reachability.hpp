@@ -11,7 +11,7 @@ namespace prologue {
 
 using Reachability = std::vector<std::pair<std::size_t, std::size_t>>;
 
-Result<Reachability> visible_reachability(const std::vector<std::vector<std::size_t>> & successors,
+[[nodiscard]] Result<Reachability> visible_reachability(const std::vector<std::vector<std::size_t>> & successors,
                                          std::span<const std::size_t> visible);
 
 } // namespace prologue

@@ -2,7 +2,6 @@
 
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,32 +14,36 @@
 
 namespace prologue {
 
-class TemplateGap final : public std::invalid_argument {
-public:
-    explicit TemplateGap(StructuredValue details);
-    const StructuredValue & details() const { return details_; }
+using SelectionResult = SelectionOutcome<TemplateEntry>;
 
-private:
-    StructuredValue details_;
+struct SelectionMemoStats {
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+    std::size_t entries = 0;
+    std::size_t retained_bytes = 0;
 };
-
-using SelectionResult = std::variant<TemplateEntry, TemplateGap>;
 
 // The immutable library outlives this index; dynamic target choices never modify its source candidates.
 class TemplateSelection {
 public:
-    explicit TemplateSelection(const TemplateLibrary & library);
+    [[nodiscard]] static Result<TemplateSelection> build(const TemplateLibrary & library);
+    [[nodiscard]] static Result<TemplateSelection> build(const TemplateLibrary &&) = delete;
+    TemplateSelection(TemplateSelection &&) = default;
     TemplateSelection(const TemplateSelection &) = delete;
     TemplateSelection & operator=(const TemplateSelection &) = delete;
-    const TemplateLibrary & library() const { return library_; }
-    TemplateEntry select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+    const TemplateLibrary & library() const & { return library_; }
+    const TemplateLibrary & library() const && = delete;
+    [[nodiscard]] Result<TemplateEntry> select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
                          const std::map<std::string, StateBindings> & state_inputs = {}, const StructuredValue & work = nullptr) const;
-    SelectionResult select_result(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+    [[nodiscard]] Result<SelectionResult> select_result(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
                                   const std::map<std::string, StateBindings> & state_inputs = {},
-                                  const StructuredValue & work = nullptr) const;
-    StructuredValue query(const StructuredValue & demand) const;
+                                  const StructuredValue & work = nullptr,
+                                  bool memoize = true, SelectionMemoStats * stats = nullptr) const;
+    [[nodiscard]] Result<StructuredValue> query(const StructuredValue & demand) const;
 
 private:
+    explicit TemplateSelection(const TemplateLibrary & library) : library_(library) {}
+
     struct Candidate {
         const TemplateFrame * bindings;
         std::size_t definition;
@@ -52,6 +55,11 @@ private:
     class FamilyIndex;
     class FrameSelection;
 
+    [[nodiscard]] Result<SelectionResult> evaluate_request(std::string_view action, const StructuredValue & condition,
+        const Parameters & parameters, const std::map<std::string, StateBindings> & state_inputs,
+        const StructuredValue & work, bool memoize, SelectionMemoStats * stats,
+        std::set<const TemplateFrame *> * observed) const;
+
     const TemplateLibrary & library_;
     std::vector<Family> families_;
     std::map<const TemplateFrame *, std::size_t> membership_;
@@ -61,7 +69,8 @@ private:
 class TemplateSelections {
 public:
     explicit TemplateSelections(const std::map<std::size_t, TemplateLibrary> & libraries) : libraries_(libraries) {}
-    const TemplateSelection & get(std::size_t source);
+    [[nodiscard]] Result<const TemplateSelection *> get(std::size_t source) &;
+    [[nodiscard]] Result<const TemplateSelection *> get(std::size_t) && = delete;
 
 private:
     const std::map<std::size_t, TemplateLibrary> & libraries_;

@@ -1,16 +1,40 @@
 """Install process-wide native hooks at plugin load, or scope a replacement to one call."""
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial, wraps
 from inspect import getattr_static
+from logging import getLogger
 from types import ModuleType
+from typing import Any, Literal
 
-from prologue.common.diagnostic import ContractError, ErrorCode
-from prologue.integrations.frameworks.sglang.abi.native_patch import activation, verify_loaded
-from prologue.integrations.frameworks.sglang.abi.registry import abi, resolve
+from prologue.integrations.frameworks.sglang.abi.native_patch import (
+    activation,
+    native_attribute,
+    require,
+    resolve_native,
+    verify_loaded,
+)
+from prologue.integrations.frameworks.sglang.abi.registry import abi
+
+_logger = getLogger(__name__)
+
+
+@contextmanager
+def _restoring() -> Iterator[ExitStack]:
+    cleanup = ExitStack()
+    try:
+        yield cleanup
+    except BaseException as primary:
+        try:
+            cleanup.close()
+        except BaseException as failure:
+            raise BaseExceptionGroup("hook operation and cleanup failed", [primary, failure]) from None
+        raise
+    else:
+        cleanup.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,9 +43,9 @@ class HookSpec:
 
     target: str
     callback: Callable
-    mode: str = "around"
+    mode: Literal["around", "replace"] = "around"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.mode not in {"around", "replace"} or not callable(self.callback):
             raise ValueError(f"invalid {self.mode} hook for {self.target}")
         if not all(part.isidentifier() for part in self.target.split(".")):
@@ -31,20 +55,20 @@ class HookSpec:
 class HookTable:
     """Install the set of hooks supported by the selected upstream ABI as one profile."""
 
-    def __init__(self, *specs):
+    def __init__(self, *specs: HookSpec) -> None:
         self.specs = specs
 
     @classmethod
-    def group(cls, callbacks):
+    def group(cls, callbacks: Mapping[str, Callable]) -> "HookTable":
         return cls(*(HookSpec(target, callback) for target, callback in callbacks.items()))
 
-    def install(self):
+    def install(self) -> None:
         with activation():
             profile = abi()
-            if "native_hooks" not in profile.capabilities:
-                raise ValueError(f"native hooks are unavailable in revision {profile.revision}")
-            registry = resolve(profile.symbols.hook_registry)
-            modes = resolve(profile.symbols.hook_type)
+            require("native_hooks" in profile.capabilities,
+                    f"native hooks are unavailable in revision {profile.revision}")
+            registry = resolve_native(profile.symbols.hook_registry)
+            modes = resolve_native(profile.symbols.hook_type)
             self.gate_registry(registry)
             verify_loaded()
             for spec in self.specs:
@@ -53,96 +77,107 @@ class HookTable:
                 registry._prologue_targets.add(target)
 
     @staticmethod
-    def gate_registry(registry):
+    def gate_registry(registry: Any) -> None:
         if "_prologue_targets" in vars(registry):
             return
         registry._prologue_targets = set()
-        apply = registry.apply_hooks
+        apply = native_attribute(registry, "apply_hooks")
 
         @wraps(apply)
-        def guarded_apply():
+        def guarded_apply() -> None:
             with activation():
                 verify_loaded()
-                apply()
-                missing = registry._prologue_targets - registry._patched
-                if missing:
-                    raise ValueError(f"native hooks failed to install: {', '.join(sorted(missing))}")
+                required = registry._prologue_targets
+                if required:
+                    hooks = native_attribute(registry, "_hooks")
+                    for target, callbacks in sorted(hooks.items(), key=registry._target_sort_key):
+                        if target in registry._patched:
+                            continue
+                        if target in required:
+                            resolve_native(target)
+                            registry._apply_target(target, callbacks)
+                            registry._patched.add(target)
+                        else:
+                            try:
+                                registry._apply_target(target, callbacks)
+                                registry._patched.add(target)
+                            except Exception:
+                                _logger.exception("Failed to apply foreign hooks to %s", target)
+                else:
+                    apply()
+                missing = required - registry._patched
+                require(not missing, f"native hooks failed to install: {', '.join(sorted(missing))}")
                 verify_loaded()
 
         registry.apply_hooks = staticmethod(guarded_apply)
 
     @staticmethod
-    def gated(callback):
+    def gated(callback: Callable[..., Any]) -> Callable[..., Any]:
         @wraps(callback)
-        def guarded(*args, **kwargs):
+        def guarded(*args: Any, **kwargs: Any) -> Any:
             verify_loaded()
             return callback(*args, **kwargs)
         return guarded
 
     @classmethod
-    def around(cls, target, callback):
+    def around(cls, target: str, callback: Callable) -> None:
         cls(HookSpec(target, callback)).install()
 
     @classmethod
-    def replace(cls, target, callback):
+    def replace(cls, target: str, callback: Callable) -> None:
         cls(HookSpec(target, callback, "replace")).install()
 
     @staticmethod
-    def apply(*, indexed=False):
+    def apply(*, indexed: bool = False) -> None:
         with activation():
             verify_loaded()
             symbols = abi().symbols
-            registry = resolve(symbols.hook_registry)
+            registry = resolve_native(symbols.hook_registry)
             if not indexed:
                 registry.apply_hooks()
                 verify_loaded()
                 return
 
             module, name = symbols.hook_propagation.rsplit(".", 1)
-            owner = resolve(module)
-            propagate = getattr(owner, name)
-            setattr(owner, name, ModuleAliases(propagate, registry._hooks))
-            try:
+            owner = resolve_native(module)
+            propagate = native_attribute(owner, name)
+            with _restoring() as restore:
+                setattr(owner, name, ModuleAliases(propagate, registry._hooks))
+                restore.callback(setattr, owner, name, propagate)
                 registry.apply_hooks()
-            finally:
-                setattr(owner, name, propagate)
             verify_loaded()
 
     @staticmethod
     @contextmanager
-    def scoped(instance, *specs):
-        # Restoring an inherited method means removing the instance override.
-        with ExitStack() as restore:
+    def scoped(instance: Any, *specs: HookSpec) -> Iterator[None]:
+        with _restoring() as restore:
             with activation():
                 verify_loaded()
-                for spec in specs:
+                originals = [(spec, native_attribute(instance, spec.target)) for spec in specs]
+                for spec, original in originals:
+                    require(callable(original), f"missing native scoped hook {spec.target}")
+                for spec, original in originals:
                     name = spec.target
-                    original = getattr(instance, name, None)
-                    if not callable(original):
-                        raise ContractError(ErrorCode.UNSUPPORTED_ABI, f"missing native scoped hook {name}")
-                    local = vars(instance).get(name)
-                    inherited = name not in vars(instance)
+                    local = vars(instance)
                     callback = spec.callback if spec.mode == "replace" else partial(spec.callback, original)
-                    setattr(instance, name, HookTable.gated(callback))
-
-                    if inherited:
-                        restore.callback(delattr, instance, name)
+                    if name in local:
+                        restore.callback(setattr, instance, name, local[name])
                     else:
-                        restore.callback(setattr, instance, name, local)
-
+                        restore.callback(delattr, instance, name)
+                    setattr(instance, name, HookTable.gated(callback))
             yield
 
 
 class ModuleAliases:
     """Index the native registry's identity-based propagation for one child startup."""
 
-    def __init__(self, original_lookup, targets):
+    def __init__(self, original_lookup: Callable, targets: Iterable[str]) -> None:
         self.original_lookup = original_lookup
         self.targets = tuple(target.split(".") for target in targets)
         self.modules = ()
         self.bindings = {}
 
-    def loaded_targets(self):
+    def loaded_targets(self) -> Iterator[Callable]:
         for parts in self.targets:
             for end in range(len(parts) - 1, 0, -1):
                 owner = sys.modules.get(".".join(parts[:end]))
@@ -158,7 +193,7 @@ class ModuleAliases:
                     yield owner
                 break
 
-    def refresh(self, original):
+    def refresh(self, original: Callable) -> None:
         modules = tuple(sys.modules.values())
         if modules == self.modules:
             return
@@ -172,7 +207,7 @@ class ModuleAliases:
                     if (binding := self.bindings.get(id(value))) is not None:
                         binding[1].append((module, name))
 
-    def __call__(self, original, wrapper, source):
+    def __call__(self, original: object, wrapper: Callable, source: object) -> int:
         if not callable(original):
             self.modules = ()
             return self.original_lookup(original, wrapper, source)
@@ -190,10 +225,11 @@ class ModuleAliases:
         for module, name in binding[1]:
             if module is source or vars(module).get(name) is not original:
                 continue
-            try:
-                setattr(module, name, wrapper)
-            except (AttributeError, TypeError):
+            # A foreign module may expose a read-only property backed by a stale namespace entry.
+            descriptor = getattr_static(type(module), name, None)
+            if isinstance(descriptor, property) and descriptor.fset is None:
                 continue
+            setattr(module, name, wrapper)
             updated.append((module, name))
             replaced += 1
 

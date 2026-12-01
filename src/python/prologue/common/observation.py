@@ -1,24 +1,39 @@
 """Record semantic calls, worker observations and calibrated times."""
 
-from __future__ import annotations
-
 import threading
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import pairwise
 from math import ceil, floor
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
+
+from prologue.common.schema import child_pointer, parse_as
+
+Expression: TypeAlias = int | str | tuple["Expression", ...]
 
 
-@dataclass(frozen=True)
+def _expression(value: object, pointer: str = "") -> Expression:
+    if type(value) is str:
+        return value
+    if type(value) in (list, tuple) and value and type(value[0]) is str:
+        return (value[0], *(_expression(term, child_pointer(pointer, index))
+                            for index, term in enumerate(value[1:], 1)))
+    return parse_as(int, value, pointer)
+
+
+@dataclass(frozen=True, slots=True)
 class Parameter:
     scope: int
     name: str
     member: int | None = None
+
+
+BoundExpression: TypeAlias = int | str | Parameter | tuple["BoundExpression", ...]
 
 
 class ScopeParameters:
@@ -26,11 +41,14 @@ class ScopeParameters:
     names alone do not establish that inheritance.
     """
 
-    def __init__(self, scopes) -> None:
+    def __init__(self, scopes: Sequence[dict]) -> None:
         self.scopes = scopes
 
-    def resolve(self, expression, scope, member=None):
-        if isinstance(expression, int):
+    def resolve(self, expression: object, scope: int, member: int | None = None) -> BoundExpression:
+        return self._resolve(_expression(expression), scope, member)
+
+    def _resolve(self, expression: Expression, scope: int, member: int | None = None) -> BoundExpression:
+        if type(expression) is int:
             return expression
         if isinstance(expression, str):
             if member is not None:
@@ -40,39 +58,44 @@ class ScopeParameters:
 
             record = self.scopes[scope]
             if expression in record["constants"]:
-                return record["constants"][expression]
+                return parse_as(int, record["constants"][expression], child_pointer("/constants", expression))
             if expression in record["arguments"]:
-                return self.resolve(
-                    record["arguments"][expression], record["parent"], record.get("row_call", {}).get("member")
+                return self._resolve(
+                    _expression(record["arguments"][expression], child_pointer("/arguments", expression)),
+                    record["parent"], record.get("row_call", {}).get("member"),
                 )
             if expression not in record["parameters"]:
                 raise ValueError(f"shape references undeclared parameter: {scope}:{expression}")
 
             return Parameter(scope, expression)
 
-        return expression[0], *(self.resolve(value, scope, member) for value in expression[1:])
+        return expression[0], *(self._resolve(value, scope, member) for value in expression[1:])
 
-    def bind(self, rule, scope):
+    def bind(self, rule: Iterable[object], scope: int) -> tuple[BoundExpression, ...]:
         return tuple(self.resolve(axis, scope) for axis in rule)
 
-    def local(self, rule, scope):
+    def local(self, rule: Iterable[object], scope: int) -> list:
         names = {}
         for name in self.scopes[scope]["parameters"]:
             expression = self.resolve(name, scope)
 
             # A literal dimension must not become a variable merely because its observed value matches.
-            if not isinstance(expression, int):
+            if type(expression) is not int:
                 names.setdefault(expression, name)
         return [self.render(axis, names) for axis in rule]
 
-    def render(self, expression, names):
-        if isinstance(expression, int):
+    def render(self, expression: BoundExpression, names: Mapping[BoundExpression, str]) -> int | str | list:
+        if type(expression) is int:
             return expression
+        if type(expression) is bool:
+            return parse_as(int, expression)
         if expression in names:
             return names[expression]
         if isinstance(expression, Parameter):
             raise ValueError(f"producer shape parameter is not bound in the consumer: {expression}")
-        return [expression[0], *(self.render(value, names) for value in expression[1:])]
+        if isinstance(expression, tuple):
+            return [expression[0], *(self.render(value, names) for value in expression[1:])]
+        return parse_as(int, expression)
 
 
 class CapturedCall:
@@ -80,14 +103,14 @@ class CapturedCall:
     identity.
     """
 
-    def __init__(self, capture: SemanticCapture, record: dict[str, Any], device: bool, stream: Any) -> None:
+    def __init__(self, capture: "SemanticCapture", record: dict[str, Any], device: bool, stream: Any) -> None:
         self.capture = capture
         self.record = record
         self.identity = record["id"]
         self.device = device
         self.stream = stream
 
-    def __enter__(self) -> CapturedCall:
+    def __enter__(self) -> "CapturedCall":
         self.parent: Token = self.capture.current.set(self.identity)
         try:
             if self.device:
@@ -192,16 +215,19 @@ class SemanticCapture:
             fixed = dict(constants)
 
         supplied = dict(enclosing["parameters"] if inherited else parameters)
+        for name, value in supplied.items():
+            parse_as(int, value, child_pointer("/parameters", name))
         for name, value in fixed.items():
+            parse_as(int, value, child_pointer("/constants", name))
             if name in supplied and supplied[name] != value:
                 raise ValueError(f"fixed parameter differs from the native call: {site}:{name}")
             supplied[name] = value
 
-        relations = {} if arguments is None else dict(arguments)
+        relations = {} if arguments is None else {
+            name: _expression(value, child_pointer("/arguments", name)) for name, value in arguments.items()
+        }
         if inherited and arguments is None:
             relations = {name: name for name in supplied if name not in fixed}
-        if any(not isinstance(value, int) or isinstance(value, bool) for value in supplied.values()):
-            raise TypeError("semantic parameters must be integers")
 
         with self.lock:
             if self.closed:

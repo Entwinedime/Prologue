@@ -4,50 +4,41 @@ import importlib.util
 import io
 import operator
 import os
+import random
 import socket
 import subprocess
 import sys
 from array import array
 from base64 import urlsafe_b64encode
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from copy import deepcopy
-from functools import cache
+from dataclasses import dataclass
 from hashlib import sha256
 from itertools import accumulate, pairwise
 from pathlib import Path
-from runpy import run_path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from prologue.common import io as publication_io
 from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import DigestDomain, content_id, decode_json, encode_json, read_json
+from prologue.common.schema import JsonValue, NonNegInt, OpaqueJson, parse_as, to_wire
 from prologue.common.sglang_contract import parse_contract, sglang_contract
 from prologue.host.acquisition.rules import missing_root
-from prologue.host.libraries.increment import LocalLibraryIncrement
+from prologue.host.libraries.increment import LocalLibraryIncrement, _EvidenceContribution
 from prologue.host.libraries.release import LibraryRelease, TemplateCatalog, template_projection
 from prologue.host.libraries.store import LibraryStore
 from prologue.host.libraries.templates import TemplatePublication
 from prologue.host.performance.requirements import CostRequirements
 from prologue.host.runtime.native import NativeEngineRunner
-from prologue.integrations.frameworks.sglang.abi import native_callbacks as callbacks
-from prologue.integrations.frameworks.sglang.abi import native_patch
-from prologue.integrations.frameworks.sglang.abi import patch_4e155ecc as native
-from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
-from prologue.integrations.frameworks.sglang.shared.calls import CallFrame, CallSegments
-from prologue.integrations.frameworks.sglang.shared.resources import CacheInputs, SourceLayout
-from prologue.integrations.frameworks.sglang.shared.selection import AllocationABI, AllocationCapture
-from prologue.integrations.runtimes.pytorch.shared import gather_copy_predicate
+from prologue.integrations.frameworks.sglang.shared.resources import SourceLayout
+from stage_fixtures import observation as fixture_observation
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-@cache
-def stage1():
-    return run_path(str(Path(__file__).with_name("stage1.py")))
 
 
 def write_json(path, value):
@@ -58,7 +49,7 @@ def write_json(path, value):
 class FixtureCommands(NativeEngineRunner):
     def run_model(self, operation, output, *inputs, options=()):
         argv = [self.binary, operation, *inputs, output, *options]
-        result = subprocess.run(argv, stdout=subprocess.PIPE, timeout=4, check=False)
+        result = subprocess.run(argv, stdout=subprocess.PIPE, close_fds=False, timeout=4, check=False)
         result.check_returncode()
 
 
@@ -356,7 +347,30 @@ def patched_native(build):
             target = copy / native.PREFIX / name
             target.parent.mkdir(parents=True, exist_ok=True)
             copyfile(ROOT / "third_party/sglang" / native.PREFIX / name, target)
+        targets = [copy / native.PREFIX / name for name in native.FILES]
+        for target in targets:
+            target.chmod(0o640)
+        replace = native.os.replace
+        interrupted = OSError("second replacement interrupted")
+        first, second, *_ = targets
+
+        def stop_at_second(staged, destination):
+            if destination == second:
+                raise interrupted
+            replace(staged, destination)
+
+        with patch.object(native.os, "replace", side_effect=stop_at_second):
+            try:
+                native.apply(copy, revision=native.REVISION)
+            except OSError as error:
+                assert error is interrupted
+            else:
+                raise AssertionError("patch staging did not stop at the second replacement")
+        for target, (before, after) in zip(targets, native.FILES.values(), strict=True):
+            assert sha256(target.read_bytes()).hexdigest() == (after if target == first else before)
+        assert set(targets) == {path for path in copy.rglob("*") if path.is_file()}
         subprocess.run([sys.executable, native.__file__, copy, "--repository", ROOT], check=True, timeout=4)
+        assert all(target.stat().st_mode & 0o777 == 0o640 for target in targets)
         for name, (_, expected) in native.FILES.items():
             assert sha256((copy / native.PREFIX / name).read_bytes()).hexdigest() == expected
         native.apply(copy, revision=native.REVISION)
@@ -505,6 +519,224 @@ def native_prebuilt_branches(copy):
         assert released == [req.rid for req, tag in zip(requests, tags, strict=True) if tag == 2]
 
 
+def contract_error(call, code: ErrorCode, pointer: str) -> None:
+    try:
+        call()
+    except ContractError as error:
+        assert (error.code, error.pointer) == (code, pointer), (error.code, error.pointer, str(error))
+    else:
+        raise AssertionError((code, pointer))
+
+
+def transaction_properties(root: Path) -> None:
+    seed = int(os.environ.get("PROLOGUE_PBT_SEED", "0x25C040"), 0)
+    rng = random.Random(seed)
+
+    @dataclass(frozen=True, slots=True, kw_only=True)
+    class Payload:
+        first: NonNegInt
+        second: bool
+        data: OpaqueJson
+
+    def exercise_slot(ordinal: int) -> tuple:
+        size = rng.randrange(2, 6)
+        number = rng.randrange(size)
+        kind = ordinal % 4
+        retired = rng.choice((False, True))
+        failure_at = ("begin", "select", "body", None)[rng.randrange(4)]
+        if kind == 0 and failure_at == "select":
+            failure_at = "body"
+        cleanup_fails = rng.choice((False, True))
+        primary, cleanup = KeyError("listener"), AssertionError("cleanup")
+        scheduler = SimpleNamespace(ps=SimpleNamespace(pp_size=size),
+                                    server_args=SimpleNamespace(pp_async_batch_depth=0))
+        events = []
+        fixture = seed, ordinal, size, number, kind, retired, failure_at, cleanup_fails
+
+        def begin(state):
+            assert state.has_batch is None and callbacks.current_slot(scheduler) is state, fixture
+            events.append(("begin", state))
+            if failure_at == "begin":
+                raise primary
+
+        def select(state):
+            events.append(("select", state))
+            if failure_at == "select":
+                raise primary
+
+        def end(state):
+            assert callbacks.current_slot(scheduler) is state, fixture
+            events.append(("end", state))
+            if cleanup_fails:
+                raise cleanup
+
+        token = callbacks.pp_callbacks.set(SimpleNamespace(slot_begin=begin, slot_selected=select, slot_end=end))
+        try:
+            error = None
+            try:
+                with callbacks.pp_slot(scheduler, ordinal, number, size):
+                    if retired:
+                        callbacks.slot_retired((number + 1) % size)
+                    if kind:
+                        batch = None if kind == 1 else SimpleNamespace(is_empty=lambda: kind == 3)
+                        callbacks.slot_selected(batch)
+                    if failure_at == "body":
+                        raise primary
+            except BaseException as caught:
+                error = caught
+            if failure_at and cleanup_fails:
+                assert isinstance(error, BaseExceptionGroup) and error.exceptions == (primary, cleanup), fixture
+            else:
+                assert error is (primary if failure_at else cleanup if cleanup_fails else None), fixture
+            chosen = kind != 0 and failure_at != "begin"
+            assert [event for event, _ in events] == ["begin", *(["select"] if chosen else []), "end"], fixture
+            state = events[0][1]
+            assert all(slot is state for _, slot in events), fixture
+            assert callbacks.current_slot(scheduler) is None, fixture
+            assert state.has_batch is (None if not chosen else kind > 1), fixture
+            assert state.is_empty_sync is (None if not chosen else kind == 3), fixture
+            assert state.retired_slot == ((number + 1) % size if retired and failure_at != "begin" else None), fixture
+        finally:
+            callbacks.pp_callbacks.reset(token)
+
+        return number, kind, fixture
+
+    for ordinal in range(24):
+        number, kind, fixture = exercise_slot(ordinal)
+        wire = {"first": ordinal, "second": bool(kind), "data": {"~/": [number]}}
+        parsed = parse_as(Payload, MappingProxyType(wire))
+        wire["data"]["~/"][:] = [-1]
+        assert to_wire(parsed.data) == {"~/": [number]}, fixture
+        contract_error(lambda: parse_as(Payload, {"first": ""}), ErrorCode.INVALID_VALUE, "/second")
+        contract_error(lambda: parse_as(Payload, {"first": "", "~/": 0}), ErrorCode.INVALID_VALUE, "/~0~1")
+        contract_error(lambda: parse_as(JsonValue, {"~/": [object()]}), ErrorCode.INVALID_VALUE, "/~0~1/0")
+
+        population = [rng.randbytes(32).hex() for _ in range(5)]
+        parts = [_EvidenceContribution(
+            queries=frozenset(value for value in population if rng.getrandbits(1)),
+            supports=frozenset(value for value in population if rng.getrandbits(1)),
+        ) for _ in range(3)]
+        a, b, c = parts
+        result = a.join(b).join(c)
+        assert result == a.join(b.join(c)) == c.join(a).join(b) == result.join(result), fixture
+        for field in ("queries", "supports"):
+            assert getattr(result, field) == {key for key in population if any(key in getattr(p, field) for p in parts)}
+        query = {"work": ordinal}
+        digest = content_id(DigestDomain.WORK, query)
+        answer = {"status": "qualified", "asset": "asset.json"}
+        recording = SimpleNamespace(session=root, attempt_id="fixture",
+                                    receipt={"rule": "fixture", "queries": [digest], "answers": [answer]})
+        increment = LocalLibraryIncrement(recording, [query], None, None, None)
+        identity = increment.identities["asset.json"]
+        assert not increment.applied({identity: {"queries": []}})
+        assert increment.applied({identity: {"queries": [digest, population[0]], "supports": [population[1]]}})
+        recording.receipt.update(queries=[digest, digest], answers=[answer, answer])
+        contract_error(
+            lambda recording=recording, query=query: LocalLibraryIncrement(recording, [query], None, None, None),
+            ErrorCode.CONFLICT, "/queries/1",
+        )
+        recording.receipt.update(queries=[digest, population[0]],
+                                 answers=[answer, {"status": "untriggered", "missing": "condition"}])
+        LocalLibraryIncrement(recording, [query], None, None, None)
+        recording.receipt["answers"][1]["missing"] = []
+        contract_error(
+            lambda recording=recording, query=query: LocalLibraryIncrement(recording, [query], None, None, None),
+            ErrorCode.INVALID_VALUE, "/answers/1/missing",
+        )
+
+    queries = [{"action": action} for action in ("a", "b")]
+    answers = [{"status": "qualified", "asset": name, "support": support}
+               for name, support in (("a.json", ["x.json", "y.json"]), ("b.json", ["x.json"]))]
+    recording = SimpleNamespace(session=root, attempt_id="replay", receipt={
+        "rule": "fixture", "queries": [content_id(DigestDomain.WORK, query) for query in queries],
+        "answers": answers,
+    })
+    products = dict.fromkeys(("a.json", "b.json", "x.json", "y.json"), {})
+    qualifier = SimpleNamespace()
+    increment = LocalLibraryIncrement(recording, queries, qualifier, None, None)
+    qualifier.requalify = lambda *_: (products, [answers[0] | {"support": ["y.json", "x.json"]}, answers[1]])
+    assert increment.products(root) == products
+    swapped_supports = [answers[0] | {"support": answers[1]["support"]},
+                        answers[1] | {"support": answers[0]["support"]}]
+    for replayed in (list(reversed(answers)), swapped_supports):
+        qualifier.requalify = lambda *_, replayed=replayed: (products, replayed)
+        rejected(increment.products, root)
+
+    owner = sglang_contract()
+    buffer = bytearray(owner.raw)
+    immutable = parse_contract(buffer)
+    for _ in range(12):
+        buffer[rng.randrange(len(buffer))] ^= 1
+        assert immutable.raw == owner.raw and immutable.identity == owner.identity
+        assert immutable.raw_sha256 == sha256(immutable.raw).hexdigest()
+
+    for error_type in (KeyError, TypeError, AttributeError, AssertionError):
+        error = error_type("unexpected")
+        with patch.object(native_patch, "_verification", native_patch._Verification()):
+            try:
+                with native_patch.activation():
+                    raise error
+            except error_type as original:
+                assert original is error and original.__traceback__.tb_frame.f_code is transaction_properties.__code__
+            else:
+                raise AssertionError(error_type)
+            try:
+                native_patch.raise_if_failed()
+            except native_patch.ActivationFailed as failure:
+                assert failure.__cause__ is error
+            else:
+                raise AssertionError("activation restarted")
+
+    store = LibraryStore(root / "store")
+    observed = []
+    increment = SimpleNamespace(applied=lambda _: False, apply=lambda folder, _: publication_io.write_json(
+        folder / "templates/nested/deep/value.json", 1,
+    ))
+    path_before = store.root / "releases"
+    fail_before = OSError("generation parent sync")
+    fsync = publication_io.fsync_directory
+
+    def before(path):
+        if path == path_before and any(path.iterdir()):
+            raise fail_before
+        fsync(path)
+
+    with patch.object(publication_io, "fsync_directory", side_effect=before):
+        try:
+            store.publish(increment)
+        except OSError as original:
+            assert original is fail_before
+        else:
+            raise AssertionError("pre-swap directory sync failure was suppressed")
+    assert store.open().identity is None and not list(path_before.iterdir())
+    sync_directory = publication_io.fsync_directory
+    sync_error = OSError("pointer sync")
+
+    def sync(path):
+        if path.is_relative_to(store.root):
+            observed.append(path)
+        if path == store.root and (path / "current.json").exists():
+            raise sync_error
+        sync_directory(path)
+
+    with patch.object(publication_io, "fsync_directory", side_effect=sync):
+        try:
+            store.publish(increment)
+        except OSError as original:
+            assert original is sync_error
+        else:
+            raise AssertionError("post-swap directory sync failure was suppressed")
+    selected = store.open()
+    generation = selected.directory
+    barrier = observed.index(generation.parent)
+    ordered = observed[:barrier]
+    assert ordered.index(generation / "templates/nested/deep") < ordered.index(generation / "templates/nested")
+    assert ordered.index(generation / "templates/nested") < max(
+        i for i, path in enumerate(ordered) if path == generation / "templates"
+    ) < max(i for i, path in enumerate(ordered) if path == generation)
+    assert observed[barrier + 1] == store.root and (generation / "templates/nested/deep/value.json").is_file()
+
+
 def contract_suite(build):
     subprocess.run([build / "stage2_sglang_consumer"], check=True, timeout=4)
     contract = sglang_contract()
@@ -539,10 +771,11 @@ def contract_suite(build):
             raise AssertionError(f"accepted contract mutation {failure}")
     with TemporaryDirectory(dir=build) as directory:
         cwd = Path(directory)
+        vectors = []
         observed = cwd / "contract.json"
         subprocess.run([build / "prologue", "sglang-contract", observed], cwd=cwd, check=True, timeout=4)
         assert read_json(observed) == contract.identity
-        mutation = cwd / "mutation.json"
+
         for table, field, value, code in (
             ("action_kinds", "id", "", "invalid_value"), ("control_ports", "id", [], "invalid_value"),
             ("control_ports", "use", [], "invalid_value"), ("control_ports", "payload", "tensor", "invalid_value"),
@@ -551,17 +784,50 @@ def contract_suite(build):
         ):
             document = decode_json(contract.raw)
             document[table][0][field] = value
-            write_json(mutation, document)
+            raw = encode_json(document).encode()
             pointer = f"/{table}/{field}"
             try:
-                parse_contract(mutation.read_bytes())
+                parse_contract(raw)
             except ContractError as error:
                 assert (error.code.value, error.pointer) == (code, pointer)
             else:
                 raise AssertionError(f"accepted {pointer}")
-            result = subprocess.run([build / "stage2_sglang_consumer", mutation], capture_output=True, text=True,
-                                    timeout=4, check=False)
-            assert result.returncode == 1 and result.stderr.strip() == f"{code} {pointer}"
+            vectors.append((raw, code, pointer))
+        cases = [
+            (b'{"a/~":{"x":9223372036854775808}}', "overflow", "/a~1~0/x"),
+            (b'{"a/~":{"x":0,"x":1}}', "invalid_value", "/a~1~0/x"),
+        ]
+        for table, fields, pointer in (
+            ("control_ports", {"id": [], "use": []}, "/control_ports/use"),
+            ("control_ports", {"id": [], "use": "control", "payload": "tensor"}, "/control_ports/payload"),
+            ("resource_calls", {"op": "", "operation": ""}, "/resource_calls/operation"),
+        ):
+            document = decode_json(contract.raw)
+            document[table][0].update(fields)
+            cases.append((encode_json(document).encode(), "invalid_value", pointer))
+        missing = decode_json(contract.raw)
+        missing["collective_payload_consistency"][0]["operation"] = ""
+        del missing["collective_payload_consistency"][0]["ports"]
+        cases.append((encode_json(missing).encode(), "invalid_value", "/collective_payload_consistency/0/ports"))
+        for raw, code, pointer in cases:
+            try:
+                parse_contract(raw)
+            except ContractError as error:
+                assert (error.code.value, error.pointer) == (code, pointer)
+            else:
+                raise AssertionError(f"accepted {pointer}")
+            vectors.append((raw, code, pointer))
+        paths = []
+        for index, (raw, _, _) in enumerate(vectors):
+            path = cwd / f"mutation-{index}.json"
+            path.write_bytes(raw)
+            paths.append(path)
+        paths.append(cwd / "valid-contract.json")
+        paths[-1].write_bytes(contract.raw)
+        result = subprocess.run([build / "stage2_sglang_consumer", *paths], capture_output=True, text=True,
+                                timeout=4, check=False)
+        assert result.returncode == 1
+        assert result.stdout.splitlines() == [f"1 {code} {pointer}" for _, code, pointer in vectors] + ["0"]
         module = importlib.import_module("prologue.common.sglang_contract")
         checksum = urlsafe_b64encode(sha256(contract.raw).digest()).decode("ascii").rstrip("=")
         for layout in ("regular", "site-packages", "dist-packages"):
@@ -597,21 +863,32 @@ def contract_suite(build):
         pass
     else:
         raise AssertionError("overflowing gather geometry was accepted")
-    patched_native(build)
-    native_guards()
-    abi_reloads(build)
-    pipeline_configure(build)
-    with TemporaryDirectory(dir=build) as directory:
+    with TemporaryDirectory(dir=build) as directory, ThreadPoolExecutor(max_workers=2) as workers:
         path = Path(directory)
+        dual_path = path / "dual"
+        dual_path.mkdir()
+        independent = workers.submit(dual_worker_publication, build, dual_path)
+        other_path = path / "independent"
+        other_path.mkdir()
+
+        def cost_and_copy() -> None:
+            legacy_cost(build, other_path)
+            copy_guard(build, other_path)
+            overlap_publication(build, other_path)
+            pipeline_configure(build)
+
+        other = workers.submit(cost_and_copy)
+        patched_native(build)
+        native_guards()
+        abi_reloads(build)
+        transaction_properties(path)
         pp_wait_publication(build, path)
-        legacy_cost(build, path)
-        copy_guard(build, path)
-        dual_worker_publication(build, path)
-        overlap_publication(build, path)
+        independent.result()
+        other.result()
 
 
 def pipeline_configure(build):
-    fixture = stage1()["observation"]
+    fixture = fixture_observation
     with TemporaryDirectory(dir=build) as directory:
         path = Path(directory)
         runner = FixtureCommands(build / "prologue", 8)
@@ -728,7 +1005,7 @@ def pp_wait_publication(build, path):
     assert [row["role"] for row in waits] == ["transfer_send_wait", "transfer_receive_wait"]
     runner = FixtureCommands(build / "prologue", 8)
     source, graph_path = path / "source.json", path / "graph.json"
-    facts = stage1()["observation"]()
+    facts = fixture_observation()
     write_json(source, facts)
     runner.run_model("project", graph_path, source)
     graph = read_json(graph_path)
@@ -776,7 +1053,7 @@ def copy_guard(build, path):
     runner = FixtureCommands(build / "prologue", 5)
     files = (path / f"copy-{name}.json" for name in ("source", "graph", "library", "query"))
     source, graph_path, library, query_path = files
-    facts = stage1()["observation"]()
+    facts = fixture_observation()
     write_json(source, facts)
     runner.run_model("project", graph_path, source)
     graph = read_json(graph_path)
@@ -822,7 +1099,7 @@ def overlap_publication(build, path):
     releases = root / "releases"
     releases.mkdir(parents=True)
     source, graph, compiled = (root / f"{part}.json" for part in ("source", "graph", "compiled"))
-    write_json(source, stage1()["observation"]())
+    write_json(source, fixture_observation())
     runner.run_model("project", graph, source)
     runner.run_model("compile-templates", compiled, graph)
     projection = template_projection(read_json(compiled))
@@ -977,22 +1254,22 @@ def native_guards():
         rejected(native_patch.native_function, owner, variant, ("arg",))
     seen = []
     guarded = HookTable.gated(lambda: seen.append(True))
-    with patch.object(native_patch, "_failure", None):
-        with patch.object(native_patch, "_verify_loaded", side_effect=AttributeError("native owner missing")):
-            rejected(guarded)
+    with patch.object(native_patch, "_verification", native_patch._Verification()):
+        failure = AttributeError("native owner missing")
+        with patch.object(native_patch, "_verify_loaded", side_effect=failure):
+            try:
+                guarded()
+            except AttributeError as error:
+                assert error is failure
+            else:
+                raise AssertionError("unexpected activation failure was masked")
         for entrypoint in (guarded, HookTable.apply):
             try:
                 entrypoint()
-            except ContractError as error:
-                assert error.code == ErrorCode.UNSUPPORTED_ABI
+            except native_patch.ActivationFailed as error:
+                assert error.__cause__ is failure
             else:
                 raise AssertionError("failed ABI gate was cleared")
-        with patch.object(native_patch, "_verify_loaded", return_value=None):
-            try:
-                with HookTable.scoped(SimpleNamespace(), HookSpec("missing", guarded, "replace")):
-                    raise AssertionError("scoped activation bypassed the failed ABI gate")
-            except ContractError as error:
-                assert error.code == ErrorCode.UNSUPPORTED_ABI
     assert not seen
 
     class Registry:
@@ -1002,7 +1279,7 @@ def native_guards():
         def apply_hooks():
             pass
 
-    with patch.object(native_patch, "_failure", None), patch.object(native_patch, "_verified", None):
+    with patch.object(native_patch, "_verification", native_patch._Verification()):
         HookTable.gate_registry(Registry)
         Registry._prologue_targets.add("sglang.missing.Target")
         with patch.object(native_patch, "_verify_loaded", return_value=None):
@@ -1060,9 +1337,9 @@ def abi_reloads(build):
                 early, late = (second, first) if reverse else (first, second)
                 seen = []
                 gated = HookTable.gated(lambda seen=seen: seen.append("hook"))
-                with (patch.dict(sys.modules, {early.__name__: early}), patch.object(native_patch, "_failure", None),
-                      patch.object(native_patch, "_verified", None), patch.object(native_patch, "patched_source_root",
-                                                                                   return_value=build)):
+                with (patch.dict(sys.modules, {early.__name__: early}),
+                      patch.object(native_patch, "_verification", native_patch._Verification()),
+                      patch.object(native_patch, "patched_source_root", return_value=build)):
                     with patch.object(native_patch, "_verify_loaded", wraps=native_patch._verify_loaded) as verify:
                         gated()
                         gated()
@@ -1090,7 +1367,8 @@ def abi_reloads(build):
                     assert not seen
 
     with (patch.dict(os.environ, {"PROLOGUE_GRAPH_SESSION": str(build / "unreadable-session")}),
-          patch.object(registry, "_activation_failure", None), patch.object(native_patch, "_failure", None),
+          patch.object(registry, "_activation_failure", None),
+          patch.object(native_patch, "_verification", native_patch._Verification()),
           patch.object(plugin, "read_json", side_effect=ValueError("pre-dispatch failure"))):
         rejected(plugin.install)
         unsupported(HookTable.apply)
@@ -1099,27 +1377,34 @@ def abi_reloads(build):
         assert not seen
 
 
-def template_suite(build):
-    subprocess.run([build / "stage2_templates_consumer"], check=True, timeout=4)
-    with TemporaryDirectory(dir=build) as cwd:
-        for retired in ("supplement-template", "template-evidence", "join-observation"):
-            result = subprocess.run([build / "prologue", retired], cwd=cwd, capture_output=True, text=True, check=False)
+def template_suite(build: Path) -> None:
+    with TemporaryDirectory(dir=build) as cwd, ThreadPoolExecutor(max_workers=5) as pool:
+        native_suite = pool.submit(subprocess.run, [build / "stage2_templates_consumer"], check=True, timeout=4)
+        cli = pool.submit(importlib.import_module, "prologue.host.cli.cli")
+        delegated = Path(cwd) / "delegation"
+        delegated.mkdir()
+        access = pool.submit(verify_delegated_cli, FixtureCommands(build / "prologue", 8), delegated,
+                             delegated_observation(fixture_observation()))
+        directory = Path(cwd) / "prebuilt"
+        directory.mkdir()
+        independent = pool.submit(live_prebuilt_templates, build, directory)
+        retired = [
+            pool.submit(subprocess.run, [build / "prologue", command], cwd=cwd,
+                        capture_output=True, text=True, check=False)
+            for command in ("supplement-template", "template-evidence", "join-observation")
+        ]
+        directory = Path(cwd) / "publication"
+        directory.mkdir()
+        publication(build, directory, pool, cli)
+        for probe in retired:
+            result = probe.result()
             assert result.returncode and "unknown command" in result.stderr
-        stage1()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            independent = []
-            for fixture in (publication, live_prebuilt_templates):
-                directory = Path(cwd) / fixture.__name__
-                directory.mkdir()
-                independent.append(pool.submit(fixture, build, directory))
-            for result in independent:
-                result.result()
+        independent.result()
+        access.result()
+        native_suite.result()
 
 
-def live_prebuilt_templates(build, path):
-    fixture = stage1()["observation"]
-    environment = fixture()["environment"]
-    environment["parallel"]["layer_range"] = [0, 1]
+def live_prebuilt_templates(build: Path, path: Path) -> None:
     runner = FixtureCommands(build / "prologue", 12)
     resources = [{"id": 0, "kind": "thread", "role": "control", "identity": "host", "rank": 0, "serial": True}]
 
@@ -1138,9 +1423,9 @@ def live_prebuilt_templates(build, path):
         return dict(dtype="int64", shape=[size], shape_rule=[rule], value=value, storage=storage, version=0,
                     writer=owner, allocation=allocation, buffer="")
 
-    owners = ("prebuilt_prepare", "prebuilt_commit", "prebuilt_result")
-    trials = [(owner, 4) for owner in owners] + [(owner, 1) for owner in owners[:2]]
-    for owner, size in trials:
+    def trial(path: Path, owner: str, size: int) -> None:
+        environment = fixture_observation()["environment"]
+        environment["parallel"]["layer_range"] = [0, 1]
         preparing = owner == "prebuilt_prepare"
         tags = ([0, 0, 0, 0] if preparing else [0, 2, 1, 1] if owner == "prebuilt_commit" else [0, 1, 1, 0])[:size]
         admitted = members(tags)
@@ -1248,6 +1533,10 @@ def live_prebuilt_templates(build, path):
                                             timeout=4, check=False)
                     assert result.returncode == 1 and b"unmatched_conditions" in result.stderr and not output.exists()
                     continue
+                if preparing and targets:
+                    packed_row_regressions(runner, path, projection, addressed, call, read_json(answer))
+            if preparing and size > 1 and len(targets) == 1:
+                packed_row_coverage(runner, path, projection, call)
             runner.run_model("instantiate", output, library, call)
             graph = read_json(output)
             assert len(graph["work"]) == len(targets)
@@ -1282,7 +1571,7 @@ def live_prebuilt_templates(build, path):
                 rows = [node for node in graph["scopes"] if node["role"] == "row_copy"]
                 assert len(rows) == len(targets) and all(node["row_call"]["packing_depth"] == 2 for node in rows)
         if size == 1:
-            continue
+            return
         if owner == "prebuilt_commit":
             inputs = {"domain": projection["domain"], **invocation}
             for name, value in (("missing", None), ("wrong-type", {}), ("outer-type", {})):
@@ -1351,9 +1640,135 @@ def live_prebuilt_templates(build, path):
             assert rejected_fold.returncode == 1
             assert decode_json(rejected_fold.stderr)["code"] == "unproven_template"
 
+    owners = ("prebuilt_prepare", "prebuilt_commit", "prebuilt_result")
+    trials = [(owner, 4) for owner in owners] + [(owner, 1) for owner in owners[:2]]
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        results = []
+        for index, (owner, size) in enumerate(trials):
+            directory = path / str(index)
+            directory.mkdir()
+            results.append(workers.submit(trial, directory, owner, size))
+        for result in results:
+            result.result()
+
+
+def packed_row_regressions(runner: FixtureCommands, path: Path, projection: dict, addressed: dict,
+                          call: Path, good_answer: dict) -> None:
+    wrong = deepcopy(projection)
+    [entry] = wrong["entries"]
+    root_id = entry["frame"]["definition"]
+    [member_frame] = entry["frame"]["children"]
+    member_id = member_frame["definition"]
+    [row] = wrong["definitions"][member_id]["children"]
+    row["arguments"]["elements"] = ["add", "new_tokens", 1]
+    entry["observations"] = []
+    legacy, output = path / "row-legacy.json", path / "row-regression.json"
+    write_json(legacy, wrong)
+    diagnostics = []
+    for operation in ("query-template", "instantiate"):
+        process = subprocess.run([runner.binary, operation, legacy, call, output], capture_output=True, check=False,
+                                 close_fds=False, timeout=4)
+        assert process.returncode == 1 and not output.exists()
+        diagnostics.append(decode_json(process.stderr))
+    assert diagnostics[0] == diagnostics[1]
+    assert diagnostics[0]["code"] == "invalid_value"
+    assert diagnostics[0]["detail"] == "row call does not own the declared member and destination slice"
+
+    wrong["definitions"].extend([projection["definitions"][root_id], projection["definitions"][member_id]])
+    sibling = deepcopy(projection["entries"][0])
+    sibling["frame"]["definition"] = len(wrong["definitions"]) - 2
+    sibling["frame"]["children"][0]["definition"] = len(wrong["definitions"]) - 1
+    wrong["entries"].append(sibling)
+    write_json(legacy, wrong)
+    runner.run_model("query-template", output, legacy, call)
+    answer = read_json(output)
+    assert (answer["status"], answer["interface_id"]) == ("covered", good_answer["interface_id"])
+    graph = path / "row-regression-graph.json"
+    runner.run_model("instantiate", graph, legacy, call)
+    [copied] = [scope for scope in read_json(graph)["scopes"] if scope["role"] == "row_copy"]
+    assert copied["parameters"]["elements"] == 1
+
+    shards = path / "causality"
+    shard = TemplateCatalog.write_shard(shards, "body.json", projection)
+    catalog = TemplateCatalog(shards, {"observations": {}, "bindings": []})
+    for malformed in ([0], [0, 1, 567]):
+        wrong = deepcopy(projection)
+        causal = wrong["definitions"][member_id]["children"][0]["contract"]["causality"]
+        causal.append(malformed)
+        pointer = f"/definitions/{member_id}/children/0/contract/causality/{len(causal) - 1}"
+        contract_error(lambda wrong=wrong: template_projection(wrong), ErrorCode.INVALID_VALUE, pointer)
+        wrong_addressed = addressed | {"bindings": addressed["bindings"] | {"legacy_projection": wrong}}
+        contract_error(lambda wrong_addressed=wrong_addressed: template_projection(wrong_addressed),
+                       ErrorCode.INVALID_VALUE, "/bindings/legacy_projection" + pointer)
+        wrong["definitions"] = [definition | {"id": index} for index, definition in enumerate(wrong["definitions"])]
+        write_json(shards / shard.body, {key: wrong[key] for key in ("definitions", "entries", "implementations")})
+        contract_error(lambda: catalog.read_shard(shard), ErrorCode.INVALID_VALUE, pointer)
+
+        object_slots = deepcopy(addressed)
+        definitions = object_slots["objects"]["definitions"]
+        address = next(key for key, body in definitions.items()
+                       if body["child_slots"] and "member" in body["child_slots"][0])
+        definitions[address]["child_slots"][0]["contract"]["causality"] = [malformed]
+        pointer = f"/objects/definitions/{address}/child_slots/0/contract/causality/0"
+        contract_error(lambda object_slots=object_slots: template_projection(object_slots),
+                       ErrorCode.INVALID_VALUE, pointer)
+        if malformed == [0]:
+            projected = object_slots["bindings"]["legacy_projection"]
+            projected["entries"][0]["frame"]["definition"] = len(projected["definitions"])
+            contract_error(lambda object_slots=object_slots: template_projection(object_slots),
+                           ErrorCode.INVALID_VALUE, pointer)
+
+
+def packed_row_coverage(runner: FixtureCommands, path: Path, projection: dict, call: Path) -> None:
+    root_id = projection["entries"][0]["frame"]["definition"]
+    legacy, paired = path / "coverage-library.json", path / "coverage-with-sibling.json"
+    wrong = deepcopy(projection)
+    wrong["entries"][0]["observations"] = []
+    wrong["definitions"][root_id]["map_members"]["input"] = "prebuilt_members"
+    write_json(legacy, wrong)
+
+    sibling = deepcopy(wrong["entries"][0])
+    sibling["frame"]["definition"] = len(wrong["definitions"])
+    good = deepcopy(projection["definitions"][root_id])
+    good["map_members"]["input"] = "members"
+    wrong["definitions"].append(good)
+    wrong["entries"].append(sibling)
+    write_json(paired, wrong)
+    reversed_pair = path / "coverage-with-sibling-first.json"
+    write_json(reversed_pair, wrong | {"entries": list(reversed(wrong["entries"]))})
+
+    demand = read_json(call)
+    [first] = demand["work"]["members"]
+    second = first | {"id": first["id"] + "-second"}
+    parameters = demand["parameters"] | {"members": 2, "input_tokens": 2}
+
+    for kind, emitted, detail in (
+        ("duplicate", [first, first], "row call does not own the declared member and destination slice"),
+        ("missing", [first], "packed output has a member without a row writer"),
+        ("zero", [], "packed output has a member without a row writer"),
+    ):
+        work = demand["work"] | {"members": [first, second], "prebuilt_members": emitted}
+        probe = path / f"{kind}-call.json"
+        write_json(probe, demand | {"work": work, "parameters": parameters})
+        failures = []
+        for operation in ("query-template", "instantiate"):
+            failed = subprocess.run([runner.binary, operation, legacy, probe, path / f"invalid-{kind}.json"],
+                                    capture_output=True, check=False, close_fds=False, timeout=4)
+            assert failed.returncode == 1, (operation, failed.stdout, failed.stderr)
+            failures.append(decode_json(failed.stderr))
+        assert failures[0] == failures[1] == {"code": "invalid_value", "pointer": "", "detail": detail}
+
+        libraries = (paired, reversed_pair) if kind == "zero" else (paired,)
+        for order, library in enumerate(libraries):
+            output, graph = path / f"{kind}-{order}-answer.json", path / f"{kind}-{order}-graph.json"
+            runner.run_model("query-template", output, library, probe)
+            assert read_json(output)["status"] == "covered"
+            runner.run_model("instantiate", graph, library, probe)
+            assert sum(scope["role"] == "row_copy" for scope in read_json(graph)["scopes"]) == 2
+
 
 def legacy_cost(build, path):
-    fixture = stage1()["observation"]
+    fixture = fixture_observation
     facts = fixture()
     first = facts["spans"][0]
     first.update(end=3, work_point={"operation": "first", "dtype": "uint8", "shape": []})
@@ -1615,8 +2030,8 @@ def recorded_increment(path, runner, origin, queries, products):
     return LocalLibraryIncrement(recording, list(queries.values()), qualifier, runner, None)
 
 
-def publication(build, path):
-    fixture = stage1()["observation"]
+def publication(build: Path, path: Path, workers: ThreadPoolExecutor, cli: Future[ModuleType]) -> None:
+    fixture = fixture_observation
     runner = FixtureCommands(build / "prologue", 8)
     source, graph, library = (path / name for name in ("observation.json", "graph.json", "library.json"))
     stage = "stage2-observation"
@@ -1629,101 +2044,44 @@ def publication(build, path):
     document = read_json(library)
     projection = template_projection(document)
     [entry] = projection["entries"]
+    contract_error(lambda: template_projection({"entries": [{"action": "output_skip"}]}),
+                   ErrorCode.INVALID_VALUE, "/domain")
+    malformed = deepcopy(document)
+    address, frame = next(iter(malformed["objects"]["frames"].items()))
+    del frame["definition_id"]
+    readdressed = content_id(DigestDomain.TEMPLATE_FRAME, frame)
+    malformed["objects"]["frames"][readdressed] = malformed["objects"]["frames"].pop(address)
+    contract_error(lambda: template_projection(malformed), ErrorCode.INVALID_VALUE,
+                   f"/objects/frames/{readdressed}/definition_id")
     invocation = {"domain": projection["domain"], "action": entry["action"], "condition": entry["condition"],
                   "parameters": {}, "work": facts["scopes"][1]["work"]}
+    delegated = path / "delegated"
+    delegated.mkdir()
+    authority = workers.submit(delegated_publication, build, delegated, invocation, rule)
+    archives = path / "archives"
+    archives.mkdir()
+    archived = workers.submit(publication_formats, build, archives, library, projection, document)
     query, answer, linked = (path / name for name in ("query.json", "answer.json", "linked"))
     write_json(query, invocation)
-    invalid = path / "invalid-frame.json"
-    bad_sources, local_actions = path / "invalid-sources.json", path / "local-actions.json"
-    write_json(bad_sources, [str(invalid)])
-    write_json(local_actions, {"environment": facts["environment"], "actions": []})
-    for field in ("site", "repeat_count"):
-        modified = deepcopy(document)
-        legacy = modified["bindings"]["legacy_projection"]
-        if field == "site":
-            legacy["entries"][0]["frame"]["site"] = "mutated"
-        else:
-            legacy["definitions"][0]["work"][0]["repeat_count"] = 7
-        modified["bindings"]["projection_digest"] = content_id(DigestDomain.SHARED, legacy)
-        rejected(template_projection, modified)
-        write_json(invalid, modified)
-        for argv in ([runner.binary, "query-template", invalid, query],
-                     [build / "prologue_local_graphs", "expand", bad_sources, local_actions]):
-            process = subprocess.run([*argv, path / "invalid-output.json"], capture_output=True, text=True, timeout=4,
-                                     check=False)
-            assert process.returncode == 1 and decode_json(process.stderr)["pointer"] == "/objects"
     runner.run_model("query-template", answer, library, query)
     assert read_json(answer)["status"] == "covered"
-    for name in ("boolean_definition", "boolean_resource", "boolean_guard", "outside", "overlap", "bindings", "receipt",
-                 "receipt_target"):
-        mutated = deepcopy(document)
-        bindings = mutated["bindings"]
-        legacy = bindings["legacy_projection"]
-        first_frame = legacy["entries"][0]["frame"]
-        if name == "boolean_definition":
-            first_frame["definition"] = False
-        elif name == "boolean_resource":
-            first_frame["resources"][0] = False
-        elif name == "boolean_guard":
-            first_frame["guard"]["extents"] = True
-        elif name == "outside":
-            first_frame["resources"][0] = len(legacy["resources"])
-        bindings["projection_digest"] = content_id(DigestDomain.SHARED, legacy)
-        if name == "overlap":
-            bindings["overlaps"] = [{"first": "bad", "second": "worse", "status": "equivalent"}]
-        elif name == "bindings":
-            del bindings["overlaps"]
-        elif name == "receipt":
-            mutated["import_receipts"] = [None]
-        elif name == "receipt_target":
-            fields = ("source_library_digest", "source_entry_id", "target_binding_id", "interface_id",
-                      "certificate_digest", "imported_entry_id")
-            mutated["import_receipts"] = [{"schema_version": 2} | dict.fromkeys(fields, "0" * 64)]
-        rejected(template_projection, mutated)
-        write_json(invalid, mutated)
-        result = subprocess.run([runner.binary, "query-template", invalid, query, path / "invalid-query.json"],
-                                capture_output=True, text=True, check=False, timeout=4)
-        assert result.returncode == 1 and decode_json(result.stderr)["code"]
     write_json(path / "missing-query.json", invocation | {"action": "signal_wait"})
     runner.run_model("query-template", path / "missing-answer.json", library, path / "missing-query.json")
     assert missing_root(read_json(path / "missing-answer.json"))
-    unobserved = deepcopy(projection)
-    unobserved["entries"][0]["observations"] = []
-    unobserved["definitions"][entry["frame"]["definition"]]["empty_members_no_effects"] = True
-    with_empty_flag = deepcopy(document)
-    with_empty_flag["bindings"]["legacy_projection"] = unobserved
-    with_empty_flag["bindings"]["projection_digest"] = content_id(DigestDomain.SHARED, unobserved)
-    for candidate in (unobserved, with_empty_flag):
-        write_json(invalid, candidate)
-        result = subprocess.run([runner.binary, "query-template", invalid, query, path / "invalid-query.json"],
-                                capture_output=True, text=True, check=False, timeout=4)
-        assert result.returncode == 1 and decode_json(result.stderr)["pointer"] == "/empty_members_no_effects"
     call = invocation | {"environment": facts["environment"], "resources": projection["resources"],
                          "identity": "stage2/run", "storage": {}, "pools": {"request-pool": "request-pool"}}
     write_json(path / "call.json", call)
+    invalid_dir = path / "negatives"
+    invalid_dir.mkdir()
+    malformed = workers.submit(
+        publication_negatives, build, invalid_dir, document, projection, query, path / "call.json",
+    )
     runner.run_model("instantiate", path / "instance.json", library, path / "call.json")
     assert len(read_json(path / "instance.json")["work"]) == 1
     write_json(path / "link-input.json", [str(library)])
     runner.run_model("link-templates", linked, path / "link-input.json")
     linked_document = read_json(linked / "0.json")
     assert linked_document == document
-    for field in ("communication", "allocations", "state_slots", "pool_generations"):
-        mutated = deepcopy(projection)
-        mutated["entries"][0]["frame"][field] = None
-        write_json(invalid, mutated)
-        process = subprocess.run([runner.binary, "instantiate", invalid, path / "call.json", path / "invalid.json"],
-                                 capture_output=True, text=True, timeout=4, check=False)
-        assert process.returncode == 1
-        assert decode_json(process.stderr)["pointer"] == f"/entries/0/frame/{field}"
-
-    modified = deepcopy(document)
-    modified["sglang_contract_digest"] = "0" * 64
-    write_json(invalid, modified)
-    process = subprocess.run([build / "prologue_local_graphs", "expand", bad_sources, local_actions,
-                              path / "untrusted.jsonl"], capture_output=True, text=True, timeout=4, check=False)
-    assert process.returncode == 1
-    assert decode_json(process.stderr)["pointer"] == "/sglang_contract_digest"
-
     structure = {"status": "missing_worker_binding", **invocation}
     cost = {"work": "host", "purpose": "exercise cost validation failure"}
     store = LibraryStore(path / "store")
@@ -1734,30 +2092,12 @@ def publication(build, path):
     empty = store.open()
     before = store.publish(initial, expected=empty)
     assert before.identity
-    from prologue.host.cli.cli import main as cli
-
     def inspect(root):
         with redirect_stdout(io.StringIO()) as result:
-            cli(["library", "inspect", "--libraries", str(root)])
+            cli.result().main(["library", "inspect", "--libraries", str(root)])
         return decode_json(result.getvalue())
 
     assert inspect(store.root)["template_count"] == 1
-    legacy = path / "legacy-shard.json"
-    write_json(legacy, projection)
-    deployment = {"acquisition_mode": "cpu-fixture"}
-    bindings = [{"domain": projection["domain"], "workers": "fixture", "imports": []}]
-    archived = LibraryRelease.publish(path / "legacy-release", {"fixture": (deployment, [(legacy, None)] * 2)},
-                                      bindings, None)
-    assert inspect(archived.root)["template_count"] == 1
-    addressed = LibraryRelease.publish(path / "v2-release", {"fixture": (deployment, [(library, None)] * 2)},
-                                       bindings, None, model=runner)
-    assert inspect(addressed.root)["template_count"] == 1
-    [manifest] = (addressed.catalog.parent / "manifests").glob("*.json")
-    write_json(manifest, document | {"import_receipts": [None]})
-    rejected(inspect, addressed.root)
-    unregistered = deepcopy(projection)
-    unregistered["entries"][0]["action"] = "not_registered"
-    rejected(TemplateCatalog.write_shard, path / "bad-legacy", "0.json", unregistered)
     [immutable] = list((before.catalog.parent / "definitions").glob("*.json"))
     before_asset = immutable.read_bytes(), immutable.stat().st_ino
     current = (store.root / "current.json").read_bytes()
@@ -1798,18 +2138,156 @@ def publication(build, path):
     assert before_asset == (immutable.read_bytes(), immutable.stat().st_ino)
     assert list((store.root / "releases").iterdir()) == [before.directory]
 
-    verify_delegated_cli(runner, path, delegated_observation(fixture()))
+    authority.result()
+    archived.result()
+    malformed.result()
+    assert (store.root / "current.json").read_bytes() == current
+    assert before_asset == (immutable.read_bytes(), immutable.stat().st_ino)
+    assert list((store.root / "releases").iterdir()) == [before.directory]
+
+
+def publication_negatives(build: Path, path: Path, document: dict, projection: dict,
+                          query: Path, call_file: Path) -> None:
+    runner = FixtureCommands(build / "prologue", 8)
+    facts = fixture_observation()
+    [entry] = projection["entries"]
+    invalid = path / "invalid-frame.json"
+    bad_sources, local_actions = path / "invalid-sources.json", path / "local-actions.json"
+    write_json(bad_sources, [str(invalid)])
+    write_json(local_actions, {"environment": facts["environment"], "actions": []})
+    for field in ("site", "repeat_count"):
+        modified = deepcopy(document)
+        legacy = modified["bindings"]["legacy_projection"]
+        if field == "site":
+            legacy["entries"][0]["frame"]["site"] = "mutated"
+        else:
+            legacy["definitions"][0]["work"][0]["repeat_count"] = 7
+        modified["bindings"]["projection_digest"] = content_id(DigestDomain.SHARED, legacy)
+        rejected(template_projection, modified)
+        write_json(invalid, modified)
+        for argv in ([runner.binary, "query-template", invalid, query],
+                     [build / "prologue_local_graphs", "expand", bad_sources, local_actions]):
+            process = subprocess.run([*argv, path / "invalid-output.json"], capture_output=True, text=True, timeout=4,
+                                     check=False)
+            assert process.returncode == 1 and decode_json(process.stderr)["pointer"] == "/objects"
+    for name in ("boolean_definition", "boolean_resource", "boolean_guard", "outside", "overlap", "bindings", "receipt",
+                 "receipt_target"):
+        mutated = deepcopy(document)
+        bindings = mutated["bindings"]
+        legacy = bindings["legacy_projection"]
+        first_frame = legacy["entries"][0]["frame"]
+        if name == "boolean_definition":
+            first_frame["definition"] = False
+        elif name == "boolean_resource":
+            first_frame["resources"][0] = False
+        elif name == "boolean_guard":
+            first_frame["guard"]["extents"] = True
+        elif name == "outside":
+            first_frame["resources"][0] = len(legacy["resources"])
+        bindings["projection_digest"] = content_id(DigestDomain.SHARED, legacy)
+        if name == "overlap":
+            bindings["overlaps"] = [{"first": "bad", "second": "worse", "status": "equivalent"}]
+        elif name == "bindings":
+            del bindings["overlaps"]
+        elif name == "receipt":
+            mutated["import_receipts"] = [None]
+        elif name == "receipt_target":
+            fields = ("source_library_digest", "source_entry_id", "target_binding_id", "interface_id",
+                      "certificate_digest", "imported_entry_id")
+            mutated["import_receipts"] = [{"schema_version": 2} | dict.fromkeys(fields, "0" * 64)]
+        rejected(template_projection, mutated)
+        write_json(invalid, mutated)
+        result = subprocess.run([runner.binary, "query-template", invalid, query, path / "invalid-query.json"],
+                                capture_output=True, text=True, check=False, timeout=4)
+        assert result.returncode == 1 and decode_json(result.stderr)["code"]
+    unobserved = deepcopy(projection)
+    unobserved["entries"][0]["observations"] = []
+    unobserved["definitions"][entry["frame"]["definition"]]["empty_members_no_effects"] = True
+    with_empty_flag = deepcopy(document)
+    with_empty_flag["bindings"]["legacy_projection"] = unobserved
+    with_empty_flag["bindings"]["projection_digest"] = content_id(DigestDomain.SHARED, unobserved)
+    for candidate in (unobserved, with_empty_flag):
+        write_json(invalid, candidate)
+        result = subprocess.run([runner.binary, "query-template", invalid, query, path / "invalid-query.json"],
+                                capture_output=True, text=True, check=False, timeout=4)
+        assert result.returncode == 1 and decode_json(result.stderr)["pointer"] == "/empty_members_no_effects"
+    for field in ("communication", "allocations", "state_slots", "pool_generations"):
+        mutated = deepcopy(projection)
+        mutated["entries"][0]["frame"][field] = None
+        write_json(invalid, mutated)
+        process = subprocess.run([runner.binary, "instantiate", invalid, call_file, path / "invalid.json"],
+                                 capture_output=True, text=True, timeout=4, check=False)
+        assert process.returncode == 1
+        assert decode_json(process.stderr)["pointer"] == f"/entries/0/frame/{field}"
+
+    modified = deepcopy(document)
+    modified["sglang_contract_digest"] = "0" * 64
+    write_json(invalid, modified)
+    process = subprocess.run([build / "prologue_local_graphs", "expand", bad_sources, local_actions,
+                              path / "untrusted.jsonl"], capture_output=True, text=True, timeout=4, check=False)
+    assert process.returncode == 1
+    assert decode_json(process.stderr)["pointer"] == "/sglang_contract_digest"
+
+def publication_formats(build: Path, path: Path, library: Path, projection: dict, document: dict) -> None:
+    runner = FixtureCommands(build / "prologue", 8)
+    legacy = path / "legacy-shard.json"
+    unsorted = projection | {"definitions": [dict(reversed(body.items())) for body in projection["definitions"]]}
+    assert any(list(body) != sorted(body) for body in unsorted["definitions"])
+    write_json(legacy, unsorted)
+    sampling = path / "sampling.json"
+    recipe = {"z": {"last": [1], "first": 2}, "a": True}
+    write_json(sampling, recipe)
+    deployment = {"acquisition_mode": "cpu-fixture"}
+    bindings = [{"domain": projection["domain"], "workers": "fixture", "imports": []}]
+    legacy_sources = {"fixture": (deployment, [(legacy, sampling), (legacy, None)])}
+    archived = LibraryRelease.publish(path / "legacy-release", legacy_sources, bindings, None)
+    assert archived.summarize()["template_count"] == 1
+    addressed = LibraryRelease.publish(path / "v2-release", {"fixture": (deployment, [(library, None)] * 2)},
+                                       bindings, None, model=runner)
+    assert addressed.summarize()["template_count"] == 1
+    [manifest] = (addressed.catalog.parent / "manifests").glob("*.json")
+    frozen = path / "frozen"
+    frozen_shard = TemplateCatalog.write_shard(frozen, "body.json", parse_as(JsonValue, document))
+    catalog = TemplateCatalog(frozen, {"observations": {}, "bindings": []})
+    assert frozen_shard.manifest
+    assert (frozen / frozen_shard.manifest).read_bytes() == manifest.read_bytes()
+    assert read_json(frozen / frozen_shard.body) == read_json(addressed.catalog.parent / "bodies/0/0.json")
+    assert catalog.read_shard(frozen_shard)["entries"] == projection["entries"]
+    assert catalog.read_manifest(frozen_shard.manifest) == document
+
+    reused = archived.catalog.parent
+    definitions_before = {file: file.read_bytes() for file in (reused / "definitions").glob("*.json")}
+    assert definitions_before
+    original = reused / "bodies/0/0.json"
+    body_before = original.read_bytes()
+    sample_before = original.with_name("0-sampling.json").read_bytes()
+    for wire, sample in ((unsorted, recipe), (parse_as(JsonValue, unsorted), parse_as(JsonValue, recipe))):
+        shard = TemplateCatalog.write_shard(reused, "bodies/0/0.json", wire, sampling=sample)
+        assert shard.sampling and (reused / shard.sampling).read_bytes() == sample_before
+        assert (reused / shard.body).read_bytes() == body_before
+        assert {file: file.read_bytes() for file in (reused / "definitions").glob("*.json")} == definitions_before
+
+    write_json(manifest, document | {"import_receipts": [None]})
+    rejected(addressed.summarize)
+    unregistered = deepcopy(projection)
+    unregistered["entries"][0]["action"] = "not_registered"
+    rejected(TemplateCatalog.write_shard, path / "bad-legacy", "0.json", unregistered)
+
+
+def delegated_publication(build: Path, path: Path, invocation: dict, rule: str) -> None:
+    fixture = fixture_observation
+    runner = FixtureCommands(build / "prologue", 8)
     read_origin = "stage2-read-delegation"
     authorized = slot_observation(fixture(), "read", effect=True)
     authorized["scopes"][1]["bindings"]["condition"] = {"probe": "read-authority"}
     initialization = authorized | {"native_recordings": [read_origin], "acquisition_rule": rule,
                                    "initial_state": {}, "capacity": {}, "configured_settings": {}}
     read_store = LibraryStore(path / "read-store")
-    initialized = structure | {"action": "initialize_workers"}
+    initialized = invocation | {"status": "missing_worker_binding", "action": "initialize_workers"}
     reader = recorded_increment(path, runner, read_origin, {"read.json": initialized}, {"read.json": initialization})
     verified = read_store.publish(reader, expected=read_store.open())
     assert verified.identity
-    [read_template] = verified.templates.select(projection["domain"]).paths
+    [read_template] = verified.templates.select(invocation["domain"]).paths
     [grant] = template_projection(read_json(read_template))["entries"][0]["frame"]["state_slots"]
     assert grant["permissions"] == ["read"]
     read_state = (read_store.root / "current.json").read_bytes()
@@ -1819,7 +2297,7 @@ def publication(build, path):
     denied = slot_observation(fixture(), "write", effect=True) | {
         "native_recordings": [rejection_origin], "acquisition_rule": rule,
     }
-    question = request | {"condition": invocation["condition"]}
+    question = invocation | {"status": "no_declared_candidates"}
     linked = []
     original_run = runner.run_model
 
@@ -1848,13 +2326,10 @@ def publication(build, path):
     assert (read_store.root / "current.json").read_bytes() == read_state
     assert all((asset.read_bytes(), asset.stat().st_ino) == identity for asset, identity in read_assets.items())
     assert list((read_store.root / "releases").iterdir()) == [verified.directory]
-    assert (store.root / "current.json").read_bytes() == current
-    assert before_asset == (immutable.read_bytes(), immutable.stat().st_ino)
-    assert list((store.root / "releases").iterdir()) == [before.directory]
 
 
 def dual_worker_publication(build, path):
-    fixture = stage1()["observation"]
+    fixture = fixture_observation
     runner = FixtureCommands(build / "prologue", 8)
     rule = "stage2-fixture"
     pair_root = path / "dual-workers"
@@ -1927,4 +2402,14 @@ def dual_worker_publication(build, path):
 
 if __name__ == "__main__":
     suite, path = sys.argv[1:]
+    if suite == "sglang_contract":
+        from prologue.integrations.frameworks.sglang.abi import native_callbacks as callbacks
+        from prologue.integrations.frameworks.sglang.abi import native_patch
+        from prologue.integrations.frameworks.sglang.abi import patch_4e155ecc as native
+        from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
+        from prologue.integrations.frameworks.sglang.shared.calls import CallFrame, CallSegments
+        from prologue.integrations.frameworks.sglang.shared.resources import CacheInputs
+        from prologue.integrations.frameworks.sglang.shared.selection import AllocationABI, AllocationCapture
+        from prologue.integrations.runtimes.pytorch.shared import gather_copy_predicate
+
     {"template_closure": template_suite, "sglang_contract": contract_suite}[suite](Path(path).resolve())

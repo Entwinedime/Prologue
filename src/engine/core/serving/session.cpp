@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include "core/serving/action.hpp"
@@ -67,7 +69,7 @@ nlohmann::json ServingSession::run() {
             communication.insert(graph, events, timing.work_ns, timeline_);
             // Returning the native caller and publishing a storage version are separate effects of one submission.
             const auto & root = graph.scopes.front();
-            const auto returned = events.at(root.port("call.return", Direction::Output).event);
+            const auto returned = events.at((*prologue::unwrap_or_throw(root.port("call.return", Direction::Output))).event);
             auto caller_returned = returned;
             std::map<std::string, StorageBinding> values;
             for (const auto & port : root.ports) {
@@ -113,7 +115,7 @@ nlohmann::json ServingSession::run() {
         for (const auto & output : action.outputs) {
             if (!output.at("emits_output").get<bool>()) continue;
             outputs.push_back({
-                {          "request", control_.request(output.at("request").get<std::size_t>()).id },
+                {          "request", control_.request(unwrap_or_throw(JsonCursor(output, "/outputs").read<std::size_t>("request"))).id },
                 { "generated_tokens",                                output.at("generated_tokens") },
                 {         "finished",                                        output.at("finished") },
                 {          "time_ns",                                          completion->time_ns }

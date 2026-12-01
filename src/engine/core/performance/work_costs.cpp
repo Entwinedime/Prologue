@@ -1,4 +1,5 @@
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include "core/performance/work_costs.hpp"
 
@@ -17,17 +18,17 @@ namespace {
 
 void validate_cost_definition(const nlohmann::json & definition) {
     if (definition.contains("external")) {
-        require_fields(definition.get_ref<const nlohmann::json::object_t &>(), {"external", "work"}, "/definitions");
+        unwrap_or_throw(require_fields(definition.get_ref<const nlohmann::json::object_t &>(), {"external", "work"}, "/definitions"));
     } else {
-        require_fields(definition.get_ref<const nlohmann::json::object_t &>(),
+        unwrap_or_throw(require_fields(definition.get_ref<const nlohmann::json::object_t &>(),
                        {"role", "implementation", "parameters", "fixed", "events", "imports", "exports", "slot_accesses",
-                        "kv_accesses", "resources", "work", "edges", "ports", "children"}, "/definitions");
+                        "kv_accesses", "resources", "work", "edges", "ports", "children"}, "/definitions"));
     }
     for (const auto & item : definition.at("work").get_ref<const nlohmann::json::array_t &>()) {
-        require_fields(item.get_ref<const nlohmann::json::object_t &>(),
-                       {"resource", "kind", "start", "finish", "copy", "repeat_count", "operation"}, "/definitions/work");
-        (void)work_kind(item.at("kind").get<std::string>());
-        if (item.contains("repeat_count")) require_repeat(JsonValue(item.at("repeat_count")).integer());
+        unwrap_or_throw(require_fields(item.get_ref<const nlohmann::json::object_t &>(),
+                                      {"resource", "kind", "start", "finish", "copy", "repeat_count", "operation"}, "/definitions/work"));
+        (void)prologue::unwrap_or_throw(work_kind(item.at("kind").get<std::string>()));
+        if (item.contains("repeat_count")) unwrap_or_throw(require_repeat(JsonValue(item.at("repeat_count")).integer()));
     }
 }
 
@@ -111,7 +112,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
         const auto & work = definition.at("work").get_ref<const nlohmann::json::array_t &>();
         if (definition.contains("external")) {
             if (work.size() != 1) throw std::invalid_argument("external cost definition must declare one work interval");
-            const auto kind = work_kind(work.front().at("kind").get<std::string>());
+            const auto kind = prologue::unwrap_or_throw(work_kind(work.front().at("kind").get<std::string>()));
             if (!external_.emplace(definition.at("external"), std::pair{ index, kind }).second)
                 throw std::invalid_argument("cost asset repeats an external work definition");
         } else if (!known.emplace(definition, index).second) {
@@ -148,7 +149,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
         auto & model = model_indices_[index++];
         if (definition.is_null()) continue;
         if (definition.contains("external")) {
-            const auto kind = work_kind(definition.at("work").at(0).at("kind").get<std::string>());
+            const auto kind = prologue::unwrap_or_throw(work_kind(definition.at("work").at(0).at("kind").get<std::string>()));
             model = external_index(definition.at("external"), kind);
         } else if (const auto source = known.find(definition); source != known.end()) {
             model = source->second;
@@ -158,7 +159,9 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
 
 WorkCosts::WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, JsonValue asset)
     : WorkCosts(std::move(domain), asset, definitions | std::views::transform([](const auto & definition) {
-        if (definition->map_members || std::ranges::any_of(definition->work, [](const auto & work) { return work.repeat.has_value(); }))
+        if (definition->map_members || std::ranges::any_of(definition->work, [](const auto & work) {
+                return std::holds_alternative<SymbolicRepeat>(work.repeat);
+            }))
             return StructuredValue(nullptr);
         return definition->document();
     })) {
@@ -259,7 +262,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
             (*first_gap)["work_index"] = index;
         }
         result.work_ns.push_back(cost.service_ns
-            ? ServiceDuration(repeated_duration(work.repeat_count, *cost.service_ns)) : std::nullopt);
+            ? ServiceDuration(unwrap_or_throw(repeated_duration(work.repeat_count, *cost.service_ns))) : std::nullopt);
         if (record_bindings) result.model_bindings.push_back(cost.model ? std::optional(cost.model->binding) : std::nullopt);
     }
     return result;
@@ -287,7 +290,7 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
             if (new_work) {
                 auto body = definition;
                 body.erase("symbolic_origin");
-                TemplateDefinition::freeze(TemplateDefinition::read(structured_json(body)));
+                unwrap_or_throw(TemplateDefinition::read(structured_json(body)).and_then(TemplateDefinition::freeze));
             } else validate_cost_definition(definition);
             symbolic.push_back(new_work);
         }
@@ -300,16 +303,16 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
             const auto definition = row[0].get<std::size_t>();
             const auto interval = row[1].get<std::size_t>();
             const auto & declared = definitions.at(definition);
-            const auto kind = work_kind(declared.at("work").at(interval).at("kind").get<std::string>());
+            const auto kind = prologue::unwrap_or_throw(work_kind(declared.at("work").at(interval).at("kind").get<std::string>()));
             const auto service = declared.find("external");
             const auto estimate = symbolic.at(definition) ? Estimate{} :
                 costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(row[2]),
                                     service == declared.end() ? nullptr : &*service);
             const auto & work_item = declared.at("work").at(interval);
             const auto count = work_item.contains("repeat_count")
-                ? require_repeat(JsonValue(work_item.at("repeat_count")).integer()) : 1;
+                ? unwrap_or_throw(require_repeat(JsonValue(work_item.at("repeat_count")).integer())) : 1;
             const auto duration = estimate.service_ns
-                ? nlohmann::json(repeated_duration(count, *estimate.service_ns)) : nlohmann::json(nullptr);
+                ? nlohmann::json(unwrap_or_throw(repeated_duration(count, *estimate.service_ns))) : nlohmann::json(nullptr);
             auto result = nlohmann::json::array({estimate.status(), duration});
             if (bindings) result.push_back(estimate.model ? nlohmann::json(estimate.model->binding) : nullptr);
             estimates.push_back(std::move(result));

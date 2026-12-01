@@ -6,7 +6,7 @@
 
 | GIPSim Pattern | Action | Adaptation Rule |
 | :--- | :---: | :--- |
-| **IIFE + Ranges initializing `const` members** (`o3.hpp`, `input.hpp`) | **Adopt** | Compute derived tables once in `static Result<T> parse(...)` (or ctor init-lists after validation) so domain members are `const` and immutable. On GCC 13.3, replace `std::ranges::to<std::vector>()` with `collect_vector(...)`. |
+| **IIFE + Ranges initializing `const` members** (`o3.hpp`, `input.hpp`) | **Adopt** | Compute derived tables once in `static Result<T> parse(...)` (or ctor init-lists after validation) so domain members are `const` and immutable. On GCC 13.3, materialize with a local loop and reserve a known size. |
 | **Concept & `requires` capability gating** (`trace.hpp`, `moment_accumulator.hpp`) | **Adopt** | Gate hot-path polymorphism with `concept`s and gate order/dimension-specific methods (`requires (MaxOrder >= 2)`) at compile time instead of runtime `if (...) throw`. |
 | **Contiguous flat/CSR storage + `std::span<const T>`** (`ir.hpp`) | **Adopt** | Flatten nested `std::vector<std::vector<T>>` into `[offsets, targets]` CSR tables exposing `std::span<const Id> noexcept` on lvalue owners (`const && = delete`). |
 | **`0uz`, domain UDLs, `[[likely]]`/`[[unlikely]]`** (`literal.hpp`, `gipsim.cpp`) | **Adopt** | Use `0uz` for `size_t` loop/iota bounds and `[[likely]]`/`[[unlikely]]` only on genuine hot-path fast/error branches. |
@@ -18,30 +18,15 @@
 
 ---
 
-## 2. GCC 13.3 Range Materializer (`collect_vector`)
+## 2. GCC 13.3 codecs, diagnostics and conversions
 
-Because `std::ranges::to` requires `libstdc++` 14.1+, use this zero-overhead helper to preserve single-expression `const` table construction:
+Use a local pre-reserved vector loop to materialize a sized range. Define hot `JsonCursor::read<T>` instantiations out of line and declare them with `extern template` at the interface. Build with project warnings as errors and `-fstack-protector-strong -ftrivial-auto-var-init=zero`.
 
-```cpp
-#include <concepts>
-#include <ranges>
-#include <vector>
+Keep variable-size error payloads in an immutable cold box. A `Diagnostic` owns a `std::unique_ptr<const Payload>` and implements cloning copy construction and assignment out of line. Constructing a successful `Result` performs zero error allocations. Assert `sizeof(Diagnostic) == 8` and `sizeof(Result<int64_t>) <= 16` on AArch64. Record actual ELF deltas for both static executables.
 
-template<std::ranges::input_range R>
-auto collect_vector(R&& range) {
-    using Value = std::ranges::range_value_t<R>;
-    std::vector<Value> out;
-    if constexpr (std::ranges::sized_range<R>) {
-        out.reserve(std::ranges::size(range));
-    }
-    for (auto&& item : range) {
-        out.emplace_back(std::forward<decltype(item)>(item));
-    }
-    return out;
-}
-```
+A legitimate selection gap is a domain outcome carried by `std::variant<TemplateEntry, SelectionGap>`. Wrap that sum in `Result` for malformed inputs and failed computation.
 
----
+Read dependent fields sequentially and return on the first failure. A variadic reader eagerly creates every result and loses diagnostic precedence. When casting an ordinal, check `std::in_range<Rep>(value)` and the owning table's bound before construction. Release builds elide `assert`; qualify the conversion in executable code.
 
 ## 3. Zone 1 Monadic Readers & Constructed-Valid Value Proofs
 
@@ -137,77 +122,23 @@ inline ResourceId endpoint_resource(const TemplateDef& def, EndpointRef ref) noe
 
 ---
 
-## 5. Private-Constructor Strong IDs & Owner-Scoped CSR Tables
+## 5. Strong IDs, owner-scoped views and proof lifetime
 
-Prevent raw `size_t` mix-ups, narrowing truncation, and dangling `std::span` borrows:
+Mint a private-constructor `Id<Tag, Rep>` only after checked numeric narrowing and bounds validation. The tag names the table domain. The aggregate owns the table and the proof holds until the owner, table identity, or entry layout changes. Resolve external IDs again for a different owner. Consider a reusable `IndexedTable` once two real callers share this invariant and interface.
+
+Provide borrow accessors on `const &` and delete their `const &&` overloads. `expected::operator->` still exposes a pointer when called on a temporary, so a borrow through that pointer can outlive the temporary owner. Bind and check the result by name first.
 
 ```cpp
-#include <algorithm>
-#include <compare>
-#include <cstddef>
-#include <cstdint>
-#include <functional>
-#include <numeric>
-#include <span>
-#include <utility>
-#include <vector>
-
-template<class Key, class T> class IndexedTable;
-
-template<class Tag, class Rep = std::uint32_t>
-class Id {
-public:
-    using rep = Rep;
-    constexpr Rep ordinal() const noexcept { return raw_; }
-    auto operator<=>(const Id&) const = default;
-
-private:
-    template<class, class> friend class IndexedTable;
-    constexpr explicit Id(Rep raw) noexcept : raw_(raw) {}
-    Rep raw_;
-};
-
-template<class Tag, class Rep>
-struct std::hash<Id<Tag, Rep>> {
-    std::size_t operator()(Id<Tag, Rep> id) const noexcept {
-        return std::hash<Rep>{}(id.ordinal());
-    }
-};
-
-template<class Key, class T>
-class IndexedTable {
-    using Rep = typename Key::rep;
-    static_assert(!std::same_as<T, bool>, "vector<bool> breaks contiguous references");
-
-public:
-    static Result<IndexedTable> make(std::vector<T> rows, std::string_view pointer) {
-        if (!rows.empty() && !std::in_range<Rep>(rows.size() - 1)) {
-            return std::unexpected(Diagnostic{
-                ErrorCode::limit, std::string(pointer), "table exceeds ID representation"});
-        }
-        return IndexedTable(std::move(rows));
-    }
-
-    std::size_t size() const noexcept { return rows_.size(); }
-
-    Result<Key> resolve(std::size_t raw_index, std::string_view pointer) const {
-        if (raw_index >= rows_.size()) {
-            return std::unexpected(Diagnostic{
-                ErrorCode::invalid_reference, std::string(pointer), "index out of range"});
-        }
-        // Safe: make() already proved rows_.size() - 1 fits in Rep.
-        return Key(static_cast<Rep>(raw_index));
-    }
-
-    const T& operator[](Key id) const & noexcept { return rows_[id.ordinal()]; }
-    const T& operator[](Key) const && = delete; // Blocks TempTable{}[id]
-
-private:
-    explicit IndexedTable(std::vector<T> rows) noexcept : rows_(std::move(rows)) {}
-    std::vector<T> rows_;
-};
+auto owner = Document::read(bytes);
+if (!owner) return std::unexpected(std::move(owner.error()));
+const auto rows = owner->rows();
+return evaluate(rows);
 ```
 
-### Critical Ownership & Lifetime Caveats
-1. **Cross-Owner ID Hazard**: Two separate `Graph` instances can both mint `EventId{0}`. Keep raw `Id` indexing encapsulated inside the owning aggregate (e.g., `graph.successors(id)` where `id` was minted by `graph`), or validate `id.ordinal() < size()` when crossing owner boundaries.
-2. **Temporary `Result<Owner>` Borrow Hazard**: Deleting `operator[](Key) const &&` blocks `TempOwner{}[id]`, **not** `Owner::freeze(...)->row(id)` because `std::expected::operator->()` dereferences an internal lvalue that dies at the semicolon! **Always bind `auto owner = Owner::freeze(...);` to a named local variable before borrowing `std::span` views.**
+Pair the direct-temporary compile-failure test with a test or review of the expected-arrow lifetime. Prefer owned values where the result must survive the owner.
+
+## 6. Dynamic qualification and cycle witnesses
+
+Qualify dynamic repeat, packing and copy geometry at the selection owner and carry the resulting witness into query and instantiation. Cache a proven match only under the exact context that established it. Route ordinary gaps through the selection sum and arithmetic faults through `Result`.
+
+A possible cycle in a conservative summary calls for a concrete, feasible prefix. Expand a prefix with uniquely selected member rows, qualify child ports, links and serial lanes, then verify the actual cycle. A missing witness yields an unproven result. Include a witnessed cycle and an overlapping or unreachable conservative candidate in tests.

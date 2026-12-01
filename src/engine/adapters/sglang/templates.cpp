@@ -10,7 +10,6 @@
 #include <optional>
 #include <ranges>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,14 +21,14 @@ namespace prologue::sglang {
 
 namespace {
 
-void declare_payload_agreements(GraphScope & scope) {
-    if (!scope.communication) return;
+Result<void> declare_payload_agreements(GraphScope & scope) {
+    if (!scope.communication) return {};
     auto & group = *scope.communication;
     const auto rule = payload_rule(group.operation);
-    if (!rule) throw DiagnosticError({ErrorCode::invalid_value, "/communication/operation", "undeclared collective operation"});
+    if (!rule) return invalid_value("undeclared collective operation", "/communication/operation");
     const bool fixed_shape = *rule == PayloadRule::uniform;
     const bool expert = *rule == PayloadRule::expert;
-    if (*rule == PayloadRule::p2p) return;
+    if (*rule == PayloadRule::p2p) return {};
 
     // Agreement uses observed ports; absent native geometry is not reconstructed from the enclosing model shape.
     group.agreements.clear();
@@ -38,6 +37,7 @@ void declare_payload_agreements(GraphScope & scope) {
         if (expert && port.name != "hidden_states") continue;
         group.agreements.push_back({ port.name, port.direction, fixed_shape });
     }
+    return {};
 }
 
 using NativeOperation = std::pair<std::string, std::string>;
@@ -48,9 +48,11 @@ NativeOperation native_operation(const TemplateLibrary & library, const Template
 
 bool batch_array(const TemplateEntry & entry) {
     if (entry.action != "batch_transform") return false;
-    const auto & transform = entry.condition.at("transformation");
-    return (transform.at("operation") == "merge" && transform.at("effect") == "merge")
-        || (transform.at("operation") == "filter" && transform.at("effect") == "subset");
+    const auto * transform = entry.condition.find("transformation");
+    const auto * operation = transform ? transform->find("operation") : nullptr;
+    const auto * effect = transform ? transform->find("effect") : nullptr;
+    return operation && effect && ((*operation == "merge" && *effect == "merge")
+        || (*operation == "filter" && *effect == "subset"));
 }
 
 class ActionDeclarations {
@@ -60,8 +62,8 @@ public:
     explicit ActionDeclarations(const TemplateLibrary & library) : library_(library) {
         for (const auto & entry : library.entries) {
             operations_[native_operation(library, entry)].insert(entry.frame.resources.begin(), entry.frame.resources.end());
-            const auto owner = entry.condition.get_or("owner", std::string{});
-            if (entry.action == "batch_transform" || (entry.action == "segment" && (owner == "preparation" || owner == "allocation")))
+            const auto * owner = entry.condition.find("owner");
+            if (entry.action == "batch_transform" || (entry.action == "segment" && owner && (*owner == "preparation" || *owner == "allocation")))
                 foreground_.insert(entry.frame.resources.begin(), entry.frame.resources.end());
         }
     }
@@ -107,7 +109,7 @@ private:
 
 class ActionConditions {
 public:
-    explicit ActionConditions(const CoarseGraph & graph)
+    explicit ActionConditions(const GraphBuilder & graph)
         : graph_(graph),
           children_(graph.scopes.size()),
           host_work_(graph.scopes.size()),
@@ -122,34 +124,45 @@ public:
         }
     }
 
-    StructuredValue segment(std::size_t scope, const StructuredValue & segment) const {
+    Result<StructuredValue> segment(std::size_t scope, const JsonCursor & segment) const {
         const auto & info = graph_.scopes[scope].info;
-        const auto & continuation = info.work->at("continuation");
-        if (continuation.at("owner") != segment.at("owner"))
-            throw std::invalid_argument("segment continuation names a different native owner: " + info.site);
-        const auto returned = graph_.scopes[scope].port("call.return", Direction::Output).event;
+        const auto work_path = "/scopes/" + std::to_string(scope) + "/work";
+        const auto continuation = JsonCursor(*info.work, work_path).field("continuation");
+        if (!continuation) return std::unexpected(continuation.error());
+        const auto owner = segment.read<std::string>("owner");
+        if (!owner) return std::unexpected(owner.error());
+        const auto declared_owner = continuation->read<std::string>("owner");
+        if (!declared_owner) return std::unexpected(declared_owner.error());
+        if (*declared_owner != *owner)
+            return invalid_value("segment continuation names a different native owner: " + info.site);
+        const auto returned_port = graph_.scopes[scope].port("call.return", Direction::Output);
+        if (!returned_port) return std::unexpected(returned_port.error());
+        const auto returned = (*returned_port)->event;
         if (std::ranges::any_of(graph_.scopes[scope].ports, [&](const auto & port) {
                 return port.direction == Direction::Input && port.use == PortUse::Data && port.event == returned;
             }))
-            throw std::invalid_argument("completed host reads require their own materialization action: " + info.site);
-        StructuredValue condition{
-            { "owner", segment.at("owner") }
-        };
-        if (segment.get_or("host_only", false)) {
-            validate_host(scope, graph_.scopes[scope].info.bindings.contains("prebuilt_map"));
+            return invalid_value("completed host reads require their own materialization action: " + info.site);
+        StructuredValue condition{{"owner", *owner}};
+        const auto host_only = segment.read_or("host_only", false);
+        if (!host_only) return std::unexpected(host_only.error());
+        if (*host_only) {
+            if (auto status = validate_host(scope, graph_.scopes[scope].info.bindings.contains("prebuilt_map")); !status)
+                return std::unexpected(std::move(status.error()));
             return condition;
         }
 
         // Capture and control already share these semantic cuts; observer scopes cannot redefine them.
         for (const auto name : { "entry", "exit" }) {
-            const auto & boundary = std::get<std::string>(continuation.at(name).value);
-            if (boundary.empty()) throw std::invalid_argument("segment has an unfinished native continuation: " + info.site);
-            condition[name] = boundary;
+            auto boundary = continuation->read<std::string>(name);
+            if (!boundary) return std::unexpected(std::move(boundary.error()));
+            if (boundary->empty()) return invalid_value("segment has an unfinished native continuation: " + info.site,
+                                                        append_json_pointer(continuation->pointer(), name));
+            condition[name] = *std::move(boundary);
         }
         return condition;
     }
 
-    std::set<std::string> bind_state(std::size_t scope, ScopeInfo & info) const {
+    Result<std::set<std::string>> bind_state(std::size_t scope, ScopeInfo & info) const {
         std::set<std::string> accesses;
         std::vector<std::size_t> pending{ scope };
         std::shared_ptr<StructuredValue> updated;
@@ -167,7 +180,7 @@ public:
                 const auto & work = updated ? *updated : *info.work;
                 if (const auto member = work.find(value.members); member != nullptr) {
                     if (*member != value.requests)
-                        throw std::invalid_argument("action children disagree on request-state member binding: " + value.members);
+                        return invalid_value("action children disagree on request-state member binding: " + value.members);
                     continue;
                 }
                 if (!updated) updated = std::make_shared<StructuredValue>(work);
@@ -178,15 +191,22 @@ public:
         return accesses;
     }
 
-    void validate(std::size_t scope, std::string_view action, const StructuredValue & condition) const {
-        if (action == "query") graph_.scopes[scope].port("caller.return", Direction::Output);
-        const bool control_transform = action == "batch_transform" && condition.at("transformation").at("effect") == "control";
-        const bool result_continuation = action == "segment" && condition.at("owner") == "result";
-        if (control_transform || result_continuation) validate_host(scope);
+    Result<void> validate(std::size_t scope, std::string_view action, const StructuredValue & condition) const {
+        if (action == "query") {
+            const auto port = graph_.scopes[scope].port("caller.return", Direction::Output);
+            if (!port) return std::unexpected(port.error());
+        }
+        const auto * transformation = condition.find("transformation");
+        const auto * effect = transformation ? transformation->find("effect") : nullptr;
+        const auto * owner = condition.find("owner");
+        const bool control_transform = action == "batch_transform" && effect && *effect == "control";
+        const bool result_continuation = action == "segment" && owner && *owner == "result";
+        if (control_transform || result_continuation) return validate_host(scope);
+        return {};
     }
 
 private:
-    void validate_host(std::size_t scope, bool mapped_members = false) const {
+    Result<void> validate_host(std::size_t scope, bool mapped_members = false) const {
         const auto & observed = graph_.scopes[scope];
         const bool host_ports = observed.ports.size() == 2 && std::ranges::all_of(observed.ports, [&](const auto & port) {
                                     const auto & resource = graph_.resources[graph_.events[port.event].resource];
@@ -203,10 +223,11 @@ private:
         if ((!mapped_members && host_work_[scope] != 1) || other_work_[scope] || !children_allowed || !host_ports || observed.communication
             || !observed.kv_accesses.empty()
             || !observed.slot_accesses.empty())
-            throw std::invalid_argument("host-only control fragment contains an undeclared execution boundary: " + observed.info.site);
+            return invalid_value("host-only control fragment contains an undeclared execution boundary: " + observed.info.site);
+        return {};
     }
 
-    const CoarseGraph & graph_;
+    const GraphBuilder & graph_;
     std::vector<std::vector<std::size_t>> children_;
     std::vector<std::size_t> host_work_;
     std::vector<bool> other_work_;
@@ -214,8 +235,12 @@ private:
 
 } // namespace
 
-TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
-    if (graph.environment->at("framework") != "sglang") throw std::invalid_argument("source framework has no SGLang template recipe");
+Result<TemplateDeclarations> NativeTemplates::describe(CoarseGraph source) {
+    auto graph = source.edit();
+    if (!graph.environment) return invalid_value("source requires an environment", "/environment");
+    const auto framework = JsonCursor(*graph.environment, "/environment").read<std::string>("framework");
+    if (!framework) return std::unexpected(framework.error());
+    if (*framework != "sglang") return invalid_value("source framework has no SGLang template recipe", "/environment/framework");
     const ActionConditions conditions(graph);
     std::vector<EntrySpecification> entries;
     std::map<std::size_t, std::map<std::string, std::size_t>> transfer_peers;
@@ -223,24 +248,38 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
     // Read initialized parent implementations before deriving the parent's own expert-call binding.
     for (std::size_t scope = graph.scopes.size(); scope-- > 0;) {
         auto & observed = graph.scopes[scope];
+        const auto binding_path = "/scopes/" + std::to_string(scope) + "/bindings";
+        if (!observed.info.bindings.is_object()) return invalid_value("expected an object", binding_path);
         const auto & communication = observed.communication;
         if (observed.info.role == "expert_compute" || (communication && (communication->operation == "dispatch" || communication->operation == "combine"))) {
-            const auto & owner = graph.scopes.at(observed.info.parent.value()).info;
-            observed.info.bindings["local_implementation"] = owner.bindings.at("local_implementation");
+            if (!observed.info.parent)
+                return invalid_value("expert or collective scope requires a parent", "/scopes/" + std::to_string(scope) + "/parent");
+            const auto parent = *observed.info.parent;
+            const auto & owner = graph.scopes[parent].info;
+            const auto implementation = JsonCursor(owner.bindings, "/scopes/" + std::to_string(parent) + "/bindings")
+                .as<StructuredValue::SortedObject>("local_implementation");
+            if (!implementation) return std::unexpected(implementation.error());
+            observed.info.bindings["local_implementation"] = **implementation;
         }
     }
 
     for (std::size_t scope = 0; scope < graph.scopes.size(); ++scope) {
-        declare_payload_agreements(graph.scopes[scope]);
+        if (auto declared = declare_payload_agreements(graph.scopes[scope]); !declared)
+            return std::unexpected(std::move(declared.error()));
         auto & info = graph.scopes[scope].info;
-        auto bindings = std::move(info.bindings);
+        const auto bindings = std::move(info.bindings);
+        const auto scope_path = "/scopes/" + std::to_string(scope);
+        const JsonCursor binding(bindings, scope_path + "/bindings");
+        const auto declared_bindings = binding.as<StructuredValue::SortedObject>();
+        if (!declared_bindings) return std::unexpected(declared_bindings.error());
 
         // Entry selection is separate from per-worker model and collective bindings.
-        info.bindings = StructuredValue::object();
-        for (const auto name : { "weights", "collective_group", "local_implementation", "required_peers",
-                                 "rebinding", "participant_role", "direction", "prebuilt_map", "prebuilt_member" }) {
-            if (bindings.contains(name)) info.bindings[name] = std::move(bindings.at(name));
-        }
+        constexpr std::string_view worker_fields[]{"weights", "collective_group", "local_implementation", "required_peers",
+            "rebinding", "participant_role", "direction", "prebuilt_map", "prebuilt_member"};
+        StructuredValue::SortedObject retained;
+        for (const auto & [name, value] : **declared_bindings)
+            if (std::ranges::find(worker_fields, name) != std::end(worker_fields)) retained.emplace(name, value);
+        info.bindings = std::move(retained);
 
         if (info.role == "kv_transfer") {
             std::set<std::string> peers;
@@ -251,40 +290,72 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
                 if (access.value.access == StateAccess::Write) peers.insert(access.value.pool);
             }
             if (!peers.empty()) {
-                if (peers.size() != 1) throw std::invalid_argument("native transport service requires one destination pool");
-                auto & ordered = transfer_peers[info.parent.value()];
+                if (peers.size() != 1) return invalid_value("native transport service requires one destination pool");
+                if (!info.parent) return invalid_value("native transport scope requires a parent", scope_path + "/parent");
+                auto & ordered = transfer_peers[*info.parent];
                 const auto position = ordered.try_emplace(*peers.begin(), ordered.size()).first->second;
                 info.bindings["state_input"] = std::string(graph.scopes[scope].kv_accesses.empty() ? "slot/" : "kv/") + std::to_string(position);
             }
         }
 
         // Native selection can run between PD caller segments while remaining an independently submitted action.
-        const bool action = info.role == "segment" || bindings.get_or("action", false) || (info.parent == 0 && info.role != "invocation");
-        if (scope == 0 || !action) continue;
-        require_action(info.role);
+        const auto action = binding.read_or("action", false);
+        if (!action) return std::unexpected(action.error());
+        if (scope == 0 || !(info.role == "segment" || *action || (info.parent == 0 && info.role != "invocation"))) continue;
+        if (auto valid = require_action(info.role); !valid) return std::unexpected(std::move(valid.error()));
 
-        StructuredValue condition{
-            { "phase", info.work->get_or("phase", std::string("idle")) }
-        };
-        condition["state_accesses"] = conditions.bind_state(scope, info);
-        if (bindings.contains("condition")) for (const auto & [key, value] : bindings.at("condition").members()) condition[key] = value;
+        if (!info.work) return invalid_value("expected an object", scope_path + "/work");
+        const auto phase = JsonCursor(*info.work, scope_path + "/work").read_or("phase", std::string("idle"));
+        if (!phase) return std::unexpected(phase.error());
+        StructuredValue condition{{"phase", *phase}};
+        auto accesses = conditions.bind_state(scope, info);
+        if (!accesses) return std::unexpected(std::move(accesses.error()));
+        condition["state_accesses"] = *std::move(accesses);
+        if (bindings.contains("condition")) {
+            const auto facts = binding.as<StructuredValue::SortedObject>("condition");
+            if (!facts) return std::unexpected(facts.error());
+            for (const auto & [key, value] : **facts) condition[key] = value;
+        }
         if (info.role == "segment") {
-            const auto segment = conditions.segment(scope, bindings.at("segment"));
-            for (const auto & [key, value] : segment.members()) condition[key] = value;
+            const auto declaration = binding.field("segment");
+            if (!declaration) return std::unexpected(declaration.error());
+            const auto segment = conditions.segment(scope, *declaration);
+            if (!segment) return std::unexpected(segment.error());
+            for (const auto & [key, value] : segment->members()) condition[key] = value;
         }
+        const auto bind_stream = [&](std::string_view name) -> Result<void> {
+            const auto context = JsonCursor(*info.work, scope_path + "/work").field("context");
+            if (!context) return std::unexpected(context.error());
+            auto stream = context->read<std::string>(name);
+            if (!stream) return std::unexpected(std::move(stream.error()));
+            condition["stream"] = *std::move(stream);
+            return {};
+        };
         if (info.role == "signal_wait") {
-            const bool device = bindings.at("device_wait").get<bool>();
-            condition["device_wait"] = device;
-            if (device) condition["stream"] = info.work->at("context").at("wait_stream").get<std::string>();
+            const auto device = binding.read<bool>("device_wait");
+            if (!device) return std::unexpected(device.error());
+            condition["device_wait"] = *device;
+            if (*device) if (auto stream = bind_stream("wait_stream"); !stream) return std::unexpected(std::move(stream.error()));
         }
-        if (info.role == "signal_record") condition["stream"] = info.work->at("context").at("record_stream").get<std::string>();
-        if (info.role == "stream_wait") condition["streams"] = bindings.at("streams");
-        if (info.role == "gather") condition["collective"] = bindings.at("collective");
-        if (info.role == "transfer_send" || info.role == "transfer_receive") condition["dtype"] = bindings.at("dtype");
+        if (info.role == "signal_record")
+            if (auto stream = bind_stream("record_stream"); !stream) return std::unexpected(std::move(stream.error()));
+        if (info.role == "stream_wait" || info.role == "gather") {
+            const auto field = info.role == "stream_wait" ? "streams" : "collective";
+            const auto value = binding.as<StructuredValue::SortedObject>(field);
+            if (!value) return std::unexpected(value.error());
+            condition[field] = **value;
+        }
+        if (info.role == "transfer_send" || info.role == "transfer_receive") {
+            auto dtype = binding.read<std::string>("dtype");
+            if (!dtype) return std::unexpected(std::move(dtype.error()));
+            condition["dtype"] = *std::move(dtype);
+        }
 
-        condition = NativeTemplates::condition(info.role, std::move(condition));
-        conditions.validate(scope, info.role, condition);
-        entries.push_back({ scope, info.role, std::move(condition) });
+        auto normalized = NativeTemplates::condition(info.role, std::move(condition));
+        if (!normalized) return std::unexpected(std::move(normalized.error()));
+        if (auto checked = conditions.validate(scope, info.role, *normalized); !checked)
+            return std::unexpected(std::move(checked.error()));
+        entries.push_back({scope, info.role, *std::move(normalized)});
     }
     for (const auto & [scope, peers] : transfer_peers) {
         std::vector<std::string> order(peers.size());
@@ -301,93 +372,144 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         work["pools"] = std::move(pools);
         info.work = std::make_shared<const StructuredValue>(std::move(work));
     }
-    return { std::move(graph), std::move(entries) };
+    auto frozen = std::move(graph).freeze();
+    if (!frozen) return std::unexpected(std::move(frozen.error()));
+    return TemplateDeclarations{*std::move(frozen), std::move(entries)};
 }
 
-ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations & source) {
+Result<ObservedTemplateWork> NativeTemplates::observed_work(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     std::vector<TemplateInterval> origins;
-    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(StructuredValue(*graph.environment)), &origins);
+    auto domain = NativeTemplates::domain(*graph.environment);
+    if (!domain) return std::unexpected(std::move(domain.error()));
+    auto observed = TemplateCompiler::extract(graph, entries, *std::move(domain), &origins);
 
     // Each cost belongs to the implementation that actually ran at this position in the graph.
-    observed.validate_observations();
-    return {std::move(observed.domain), std::move(observed.definitions), std::move(origins)};
+    if (!observed) return std::unexpected(std::move(observed.error()));
+    if (auto valid = observed->validate_observations(); !valid) return std::unexpected(std::move(valid.error()));
+    return ObservedTemplateWork{std::move(observed->domain), std::move(observed->definitions), std::move(origins)};
 }
 
-TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
+Result<TemplateLibrary> NativeTemplates::compile(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     const auto environment = StructuredValue(*graph.environment);
-    auto library = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(environment));
+    auto domain = NativeTemplates::domain(environment);
+    if (!domain) return std::unexpected(std::move(domain.error()));
+    auto library = TemplateCompiler::extract(graph, entries, *std::move(domain));
 
+    if (!library) return library;
     // All candidate libraries belong to one initialized model/layout; PD mode and capacity remain caller-owned.
-    library.local_domain = StructuredValue::object();
-    for (const auto field : { "framework", "device", "torch" }) library.local_domain[field] = environment.at(field);
+    library->local_domain = StructuredValue::object();
+    const JsonCursor env(environment, "/environment");
+    for (const auto field : {"framework", "device", "torch"}) {
+        auto value = env.read<std::string>(field);
+        if (!value) return std::unexpected(std::move(value.error()));
+        library->local_domain[field] = *std::move(value);
+    }
 
     // A declared key is authoritative. Existing recordings declare their runtime by a single versioned extension.
-    const auto declared_key = environment.get_or("runtime_domain_key", std::string());
+    const auto declared_key = env.read_or("runtime_domain_key", std::string{});
+    if (!declared_key) return std::unexpected(declared_key.error());
     const auto & fields = environment.members();
     auto extensions = fields | std::views::filter([&declared_key](const auto & field) {
-        return (declared_key.empty() ? field.first.starts_with("torch_") : field.first == declared_key)
+        return (declared_key->empty() ? field.first.starts_with("torch_") : field.first == *declared_key)
             && std::holds_alternative<std::string>(field.second.value);
     });
-    if (std::ranges::distance(extensions) != 1) throw std::invalid_argument("expected one accelerator runtime version");
+    if (std::ranges::distance(extensions) != 1) return invalid_value("expected one accelerator runtime version");
     const auto & [key, version] = *extensions.begin();
-    library.local_domain[key] = version;
+    library->local_domain[key] = version;
 
-    const auto & implementation = environment.at("implementation");
-    for (const auto field : { "model", "dtype", "load_format", "framework_revision" }) library.local_domain[field] = implementation.at(field);
-    library.local_domain["expert_layout"] = implementation.get_or("expert_layout", StructuredValue());
-    library.local_domain["expert_layers"] = environment.get_or("expert_layers", StructuredValue::array());
-    for (const auto field : { "logical_tp", "logical_pp", "logical_ep" }) library.local_domain[field] = environment.at("parallel").at(field);
-    library.collect_local_implementations();
-    library.validate();
+    const auto implementation = env.field("implementation");
+    if (!implementation) return std::unexpected(implementation.error());
+    const auto model = implementation->as<StructuredValue::SortedObject>("model");
+    if (!model) return std::unexpected(model.error());
+    library->local_domain["model"] = **model;
+    for (const auto field : {"dtype", "load_format", "framework_revision"}) {
+        auto value = implementation->read<std::string>(field);
+        if (!value) return std::unexpected(std::move(value.error()));
+        library->local_domain[field] = *std::move(value);
+    }
+    auto layout = implementation->read_or("expert_layout", StructuredValue{});
+    if (!layout) return std::unexpected(std::move(layout.error()));
+    library->local_domain["expert_layout"] = *std::move(layout);
+    auto layers = env.read_or("expert_layers", StructuredValue::array());
+    if (!layers) return std::unexpected(std::move(layers.error()));
+    library->local_domain["expert_layers"] = *std::move(layers);
+    const auto parallel = env.field("parallel");
+    if (!parallel) return std::unexpected(parallel.error());
+    for (const auto field : {"logical_tp", "logical_pp", "logical_ep"}) {
+        auto value = parallel->read<std::int64_t>(field);
+        if (!value) return std::unexpected(std::move(value.error()));
+        library->local_domain[field] = *value;
+    }
+    if (auto collected = library->collect_local_implementations(); !collected) return std::unexpected(std::move(collected.error()));
+    if (auto valid = library->validate(); !valid) return std::unexpected(std::move(valid.error()));
     return library;
 }
 
-StructuredValue NativeTemplates::condition(std::string_view action, StructuredValue facts) {
+Result<StructuredValue> NativeTemplates::condition(std::string_view action, StructuredValue facts) {
+    if (!facts.is_object()) return invalid_value("expected native action condition object", "/condition");
     constexpr std::array<std::string_view, 7> resource_calls{
         "eviction", "cache.finished", "cache.unfinished", "pages.free", "pages.flush", "pages.sort", "slots.free"
     };
 
     // Scalar reads use their declared read contract; serving phase remains in the caller's work identity.
-    if (action == "query" && facts.contains("read")) facts.members().erase("phase");
+    if (action == "query" && facts.contains("read")) facts = without_fields(facts, {"phase"});
     if (action == "segment") {
-        const auto & owner = facts.at("owner").get<std::string>();
-        if (owner == "prebuilt_commit" || owner == "prebuilt_result") facts.members().erase("state_accesses");
+        auto parsed = JsonCursor(facts, "/condition").read<std::string>("owner");
+        if (!parsed) return std::unexpected(std::move(parsed.error()));
+        const auto & owner = *parsed;
+        if (owner == "prebuilt_commit" || owner == "prebuilt_result") facts = without_fields(facts, {"state_accesses"});
 
         // Result reads, resource calls and publication are separate actions; the residual has only CPU work.
         if (owner == "result") {
-            facts.members().erase("entry");
-            facts.members().erase("exit");
+            facts = without_fields(facts, {"entry", "exit"});
         }
 
         // These resource ABIs consume request/pool inputs, not the caller batch's forward mode.
-        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) facts.members().erase("phase");
+        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) facts = without_fields(facts, {"phase"});
     }
     if (action != "batch_transform") return facts;
-    auto & transformation = facts.at("transformation");
-    const auto outcome = transformation.at("outcome").get<std::string>();
+    const auto transformation = JsonCursor(facts, "/condition").field("transformation");
+    if (!transformation) return std::unexpected(transformation.error());
+    auto outcome = transformation->read<std::string>("outcome");
+    if (!outcome) return std::unexpected(std::move(outcome.error()));
+    const auto operation = transformation->read<std::string>("operation");
+    if (!operation) return std::unexpected(operation.error());
 
     // Native filter returns before tensor operations for both empty and unchanged membership.
-    const bool control_only = transformation.at("operation") == "filter" && (outcome == "empty" || outcome == "unchanged");
-    transformation["effect"] = control_only ? "control" : outcome;
-    transformation.members().erase("outcome");
+    const bool control_only = *operation == "filter" && (*outcome == "empty" || *outcome == "unchanged");
+    auto projected = without_fields(transformation->value(), {"outcome"});
+    projected["effect"] = control_only ? "control" : *outcome;
+    facts["transformation"] = std::move(projected);
     return facts;
 }
 
-StructuredValue NativeTemplates::domain(const StructuredValue & environment) {
-    if (environment.at("framework") != "sglang") throw std::invalid_argument("target framework has no SGLang implementation domain");
-    if (environment.at("implementation").at("framework_revision").get<std::string>().empty())
-        throw std::invalid_argument("SGLang implementation domain requires its upstream revision");
-    auto result = environment;
+Result<StructuredValue> NativeTemplates::domain(const StructuredValue & environment) {
+    const JsonCursor cursor(environment, "/environment");
+    const auto framework = cursor.read<std::string>("framework");
+    if (!framework) return std::unexpected(framework.error());
+    if (*framework != "sglang") return invalid_value("target framework has no SGLang implementation domain");
+    const auto revision = cursor.field("implementation").and_then([](const JsonCursor & implementation) {
+        return implementation.field("framework_revision").and_then([](const JsonCursor & node) { return node.as<std::string>(); });
+    });
+    if (!revision) return std::unexpected(revision.error());
+    if ((**revision).empty()) return invalid_value("SGLang implementation domain requires its upstream revision");
+    const auto parallel = cursor.field("parallel");
+    if (!parallel) return std::unexpected(parallel.error());
+    if (!parallel->value().is_object()) return invalid_value("expected an object", parallel->pointer());
+    if (parallel->value().contains("rank")) {
+        const auto rank = parallel->read<std::int64_t>("rank");
+        if (!rank) return std::unexpected(rank.error());
+    }
 
     // Placement and initial state are target bindings; implementation and worker layout still require matching evidence.
-    for (const auto field : { "device_index", "initial_state", "closure", "pool_generations" }) result.members().erase(field);
-    result.at("parallel").members().erase("rank");
+    auto result = without_fields(environment, {"device_index", "initial_state", "closure", "pool_generations", "parallel"});
+    result["parallel"] = without_fields(parallel->value(), {"rank"});
     return result;
 }
 
-StructuredValue link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries) {
+Result<StructuredValue> link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries) {
     struct Candidate {
         std::size_t source;
         std::size_t entry;
@@ -396,12 +518,15 @@ StructuredValue link_serving_libraries(std::map<std::size_t, TemplateLibrary> & 
     std::map<std::size_t, StructuredValue> domains;
     std::map<std::size_t, ActionDeclarations> declarations;
     for (const auto & [index, library] : libraries) {
-        auto environment = library.domain;
-
         // The initialized implementation stays fixed; an operation's closed ABI qualifies reuse across worker layouts.
-        for (const auto field : { "worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers" }) environment.members().erase(field);
-        environment.at("implementation").members().erase("disaggregation_mode");
-        environment.at("implementation").members().erase("expert_layout");
+        const JsonCursor domain(library.domain, "/domain");
+        const auto implementation = domain.as<StructuredValue::SortedObject>("implementation");
+        if (!implementation) return std::unexpected(implementation.error());
+        auto environment = without_fields(library.domain, {"worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers", "implementation"});
+        StructuredValue::SortedObject projected;
+        for (const auto & [name, value] : **implementation)
+            if (name != "disaggregation_mode" && name != "expert_layout") projected.emplace(name, value);
+        environment["implementation"] = std::move(projected);
         domains.emplace(index, environment);
 
         // Imported entries cannot authorize more native methods or change the recipient's original lane declarations.
@@ -435,13 +560,22 @@ StructuredValue link_serving_libraries(std::map<std::size_t, TemplateLibrary> & 
             for (std::size_t slot = 0; classes_match && slot < bindings->size(); ++slot)
                 classes_match = body->resources[slot] == static_cast<const ResourceClass &>(library.resources.at(bindings->at(slot)));
             if (!classes_match) continue;
-            if (const auto entry = leaves.add(body, call, *bindings, source.resources))
-                imports.push_back({ { "recipient", index }, { "entry", *entry }, { "source", candidate.source }, { "source_entry", candidate.entry } });
+            const auto entry = leaves.add(body, call, *bindings, source.resources);
+            if (!entry) return std::unexpected(entry.error());
+            if (*entry) {
+                const auto recipient = StructuredValue::checked_integer(index, "/imports/recipient");
+                if (!recipient) return std::unexpected(recipient.error());
+                const auto origin = StructuredValue::checked_integer(candidate.source, "/imports/source");
+                if (!origin) return std::unexpected(origin.error());
+                imports.push_back({{"recipient", *recipient}, {"entry", wire_ordinal(**entry)}, {"source", *origin},
+                                   {"source_entry", wire_ordinal(candidate.entry)} });
+            }
         }
     }
     std::vector<TemplateLibrary *> sources;
     for (auto & [_, library] : libraries) sources.push_back(&library);
-    TemplateLibrary::link_local_implementations(sources);
+    if (auto linked = TemplateLibrary::link_local_implementations(sources); !linked)
+        return std::unexpected(std::move(linked.error()));
     return imports;
 }
 

@@ -28,9 +28,10 @@ public:
 
     std::size_t size() const { return offsets_.size() - 1; }
 
-    std::span<const std::size_t> operator[](std::size_t event) const {
+    std::span<const std::size_t> operator[](std::size_t event) const & {
         return std::span(targets_).subspan(offsets_[event], offsets_[event + 1] - offsets_[event]);
     }
+    std::span<const std::size_t> operator[](std::size_t) const && = delete;
 
 private:
     std::vector<std::size_t> offsets_;

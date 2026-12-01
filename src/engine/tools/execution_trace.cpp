@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 #include "core/legacy/context_values.hpp"
 #include "core/legacy/json_io.hpp"
 #include "core/graph/graph.hpp"
@@ -62,7 +63,7 @@ void ExecutionTrace::prepare_contexts(const std::set<nlohmann::json, ContextOrde
     if (record_values.size() > max_context_entries)
         throw std::length_error("execution trace record exceeds context entry budget");
     if (extra_values > max_context_entries - context_indices_.size() || extra_bytes > max_context_bytes - context_bytes_) {
-        const auto next = checked_add(generation_, 1, "/trace/generation");
+        const auto next = unwrap_or_throw(checked_add(generation_, 1, "/trace/generation"));
         record(nlohmann::json{{"kind", "context_retire"}, {"generation", generation_}});
         generation_ = next;
         context_indices_.clear();
@@ -74,7 +75,7 @@ nlohmann::json ExecutionTrace::context_value(const nlohmann::json & value) {
     if (const auto found = context_indices_.find(value); found != context_indices_.end())
         return {{"context_ref", found->second}};
     const auto id = next_context_;
-    next_context_ = checked_add(next_context_, 1, "/trace/id");
+    next_context_ = unwrap_or_throw(checked_add(next_context_, 1, "/trace/id"));
     context_bytes_ += context_size(value);
     context_indices_.emplace(value, id);
     record({{"kind", "context_def"}, {"id", id}, {"generation", generation_}, {"value", value}});

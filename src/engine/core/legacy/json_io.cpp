@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include <algorithm>
@@ -157,7 +159,7 @@ StructuredValue structured_json(const Json & value) {
 }
 
 Json diagnostic_json(const Diagnostic & diagnostic) {
-    return {{ "code", error_name(diagnostic.code) }, { "pointer", diagnostic.pointer }, { "detail", diagnostic.detail }};
+    return {{ "code", error_name(diagnostic.code()) }, { "pointer", diagnostic.pointer() }, { "detail", diagnostic.detail() }};
 }
 
 JsonFile::JsonFile(const std::filesystem::path & path) : value_(read_json(path)) {}

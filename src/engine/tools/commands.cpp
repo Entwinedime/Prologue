@@ -1,4 +1,5 @@
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include "tools/commands.hpp"
 
@@ -55,10 +56,10 @@ JsonDocument read_document(const std::filesystem::path & path) {
 struct ObservedSource {
     explicit ObservedSource(const char * path) : ObservedSource(read_document(path)) {}
     explicit ObservedSource(const JsonDocument & file) : ObservedSource(root_view(file)) {}
-    explicit ObservedSource(const StructuredValue & input) : ObservedSource(CoarseGraph::read(input), input) {}
+    explicit ObservedSource(const StructuredValue & input) : ObservedSource(prologue::unwrap_or_throw(CoarseGraph::read(input)), input) {}
 
     ObservedSource(CoarseGraph graph, const StructuredValue & input)
-        : adapter(framework(*graph.environment)), declarations(adapter.describe(std::move(graph))) {
+        : adapter(*unwrap_or_throw(framework(*graph.environment))), declarations(unwrap_or_throw(adapter.describe(std::move(graph)))) {
         if (const auto * evidence = input.find("evidence")) {
             if (const auto * time = evidence->find("window_ns")) window = legacy_json(*time);
         }
@@ -70,7 +71,7 @@ struct ObservedSource {
 };
 
 nlohmann::json work_identities(const ObservedSource & source, const nlohmann::json & observation_window) {
-    const auto observed = source.adapter.observed_work(source.declarations);
+    const auto observed = unwrap_or_throw(source.adapter.observed_work(source.declarations));
     prologue::WorkCoordinates coordinates(source.declarations.graph);
     auto features = nlohmann::json::array();
     auto intervals = nlohmann::json::array();
@@ -89,7 +90,7 @@ nlohmann::json work_identities(const ObservedSource & source, const nlohmann::js
 }
 
 nlohmann::json work_costs(const ObservedSource & source, JsonValue costs, bool bindings) {
-    const auto observed = source.adapter.observed_work(source.declarations);
+    const auto observed = unwrap_or_throw(source.adapter.observed_work(source.declarations));
     nlohmann::json missing;
     const prologue::WorkCosts service(observed.domain, observed.definitions, costs);
     auto result = prologue::service_estimates(service.timing(source.declarations.graph, observed.origins, &missing, bindings));
@@ -117,7 +118,7 @@ nlohmann::json replay(const nlohmann::json & plan, const nlohmann::json & scenar
         if (!values.is_array() || values.size() != work.size()) throw std::invalid_argument("fixed replay needs one service value per declared work interval");
         for (std::size_t index = 0; index < work.size(); ++index) {
             const auto service = prologue::read_nonnegative_integer(values[index], "service duration");
-            work[index].delay_ns = prologue::checked_add(fixed_delays[index], service, "/work/delay_ns");
+            work[index].delay_ns = prologue::unwrap_or_throw(prologue::checked_add(fixed_delays[index], service, "/work/delay_ns"));
         }
         times[name] = prologue::Timeline::replay(releases, edges);
     }
@@ -125,7 +126,8 @@ nlohmann::json replay(const nlohmann::json & plan, const nlohmann::json & scenar
 }
 
 nlohmann::json execute(const prologue::CoarseGraph & graph, const nlohmann::json & timing, prologue::ExecutionObserver * observer) {
-    prologue::require_fields(timing.get_ref<const nlohmann::json::object_t &>(), {"initial_inputs", "work_ns", "boundaries"}, "");
+    unwrap_or_throw(prologue::require_fields(timing.get_ref<const nlohmann::json::object_t &>(),
+                                            {"initial_inputs", "work_ns", "boundaries"}, ""));
     std::vector<prologue::ServiceDuration> work_ns;
     for (const auto & value : timing.at("work_ns").get_ref<const nlohmann::json::array_t &>()) {
         if (value.is_null()) work_ns.push_back(std::nullopt);
@@ -137,7 +139,7 @@ nlohmann::json execute(const prologue::CoarseGraph & graph, const nlohmann::json
             const auto fields = prologue::read_parameters(value);
             if (fields.size() != 3 || fields.at("event") < 0)
                 throw std::invalid_argument("completion condition requires event, begin_ns and end_ns");
-            boundaries.push_back({ graph.input_event_index(fields.at("event")), prologue::TimeWindow{ fields.at("begin_ns"), fields.at("end_ns") } });
+            boundaries.push_back({ prologue::unwrap_or_throw(graph.input_event_index(fields.at("event"))), prologue::TimeWindow{ fields.at("begin_ns"), fields.at("end_ns") } });
         }
     }
 
@@ -176,14 +178,14 @@ using CommandResult = std::optional<Json>;
 TemplateLibrary read_template_library(const std::filesystem::path & path) {
     const JsonFile file(path);
     const auto document = structured_json(root_view(file).materialize());
-    return sglang::read_library(document);
+    return unwrap_selection_or_throw(sglang::read_library(document));
 }
 
 CommandResult project(const Arguments & args) {
     const auto file = read_document(args.files[0]);
-    auto projected = prologue::CoarseProjection::project(prologue::NativeObservation::read(root_view(file)), args.options.contains("--evidence"));
+    auto projected = prologue::unwrap_or_throw(prologue::CoarseProjection::project(prologue::unwrap_or_throw(prologue::NativeObservation::read(root_view(file))), args.options.contains("--evidence")));
     Publication(args.files.back()).encode([&](std::ostream & output) {
-        projected.graph.write(output, projected.evidence ? &*projected.evidence : nullptr);
+        unwrap_or_throw(projected.graph.write(output, projected.evidence ? &*projected.evidence : nullptr));
     });
     return std::nullopt;
 }
@@ -195,12 +197,12 @@ TemplateLibrary compile_observation(const Arguments & args) {
         std::erase_if(entries, [&](const auto & entry) { return graph.scopes.at(entry.scope).info.site != root->second; });
         if (entries.empty()) throw std::invalid_argument("requested root site has no observed template entry");
     }
-    return source.adapter.compile(source.declarations);
+    return unwrap_or_throw(source.adapter.compile(source.declarations));
 }
 
 CommandResult templates_command(const Arguments & args) {
     const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
-    return compile_observation(args).addressed_document(digest);
+    return unwrap_or_throw(compile_observation(args).addressed_document(digest));
 }
 
 CommandResult compile_templates(const Arguments & args) {
@@ -239,8 +241,8 @@ CommandResult action_layouts(const Arguments & args) {
     std::map<std::tuple<std::optional<std::size_t>, std::string, std::string>, std::size_t> occurrences;
     for (const auto & entry : source.entries) {
         std::vector<std::size_t> origins;
-        const auto action = extraction.extract(entry.scope, &origins);
-        auto layout = action.action_layout();
+        const auto action = unwrap_or_throw(extraction.extract(entry.scope, &origins));
+        auto layout = prologue::unwrap_or_throw(action.action_layout());
         auto bindings = bindings_for(layout, origins);
         auto tails = nlohmann::json::array();
         for (auto & tail : action.action_host_tails())
@@ -263,7 +265,8 @@ CommandResult action_layouts(const Arguments & args) {
         if (extraction.has_nested_actions(entry.scope)) {
             std::vector<std::size_t> nested_actions;
             origins.clear();
-            auto combined = extraction.extract(entry.scope, &origins, &nested_actions).action_layout(nested_actions);
+            auto cut = unwrap_or_throw(extraction.extract(entry.scope, &origins, &nested_actions));
+            auto combined = unwrap_or_throw(cut.action_layout(nested_actions));
             const auto combined_id = content_id(DigestDomain::layout, combined.identity);
             if (!combined_id) throw DiagnosticError(combined_id.error());
             published["nested_layout"] = {{"layout_id", *combined_id}, {"identity", std::move(combined.identity)},
@@ -279,13 +282,13 @@ CommandResult link_templates(const Arguments & args) {
     if (libraries.empty()) throw std::invalid_argument("template linking requires a source library set");
     std::vector<prologue::TemplateLibrary *> sources;
     for (auto & library : libraries) sources.push_back(&library);
-    prologue::TemplateLibrary::link_local_implementations(sources);
+    unwrap_or_throw(prologue::TemplateLibrary::link_local_implementations(sources));
     const std::filesystem::path directory(args.files[1]);
     if (!std::filesystem::create_directory(directory)) throw std::invalid_argument("template output directory already exists");
     try {
         const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
         for (const auto & library : libraries)
-            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(library.addressed_document(digest));
+            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(unwrap_or_throw(library.addressed_document(digest)));
     }
     catch (...) {
 
@@ -299,14 +302,15 @@ CommandResult link_templates(const Arguments & args) {
 
 CommandResult query_template(const Arguments & args) {
     const auto library = read_template_library(args.files[0]);
-    return TemplateSelection(library).query(read_json(args.files[1]));
+    const auto selection = unwrap_or_throw(TemplateSelection::build(library));
+    return unwrap_or_throw(selection.query(read_json(args.files[1])));
 }
 
 CommandResult import_templates(const Arguments & args) {
     auto worker = read_template_library(args.files[0]);
     const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
-    worker.import_closed_entries(read_template_library(args.files[1]), digest);
-    return worker.addressed_document(digest);
+    unwrap_or_throw(worker.import_closed_entries(read_template_library(args.files[1]), digest));
+    return unwrap_or_throw(worker.addressed_document(digest));
 }
 
 CommandResult sglang_contract_identity(const Arguments &) {
@@ -317,26 +321,26 @@ CommandResult instantiate(const Arguments & args) {
     const auto library = read_template_library(args.files[0]);
     const auto source = read_json(args.files[1]);
     const auto environment = std::make_shared<const StructuredValue>(structured_json(source.at("environment")));
-    const auto domain = framework(*environment).domain(*environment);
+    const auto domain = unwrap_or_throw(unwrap_or_throw(framework(*environment))->domain(*environment));
     const auto parameters = read_parameters(source.at("parameters"));
     std::vector<Resource> resources;
     for (const auto & resource : source.at("resources").get_ref<const Json::array_t &>())
-        resources.push_back(Resource::read(resource));
+        resources.push_back(prologue::unwrap_or_throw(Resource::read(resource)));
 
     GraphInvocation call{ parameters, resources, std::make_shared<const StructuredValue>(structured_json(source.at("work"))),
                           source.at("identity").get<std::string>(), environment, domain, {} };
     call.pools = source.at("pools").get<std::map<std::string, std::string>>();
     if (source.contains("signals")) call.signals = source.at("signals").get<std::map<std::string, std::string>>();
     if (source.contains("state_inputs")) {
-        for (const auto & [name, value] : source.at("state_inputs").items()) call.state_inputs.emplace(name, StateBindings::read(value));
+        for (const auto & [name, value] : source.at("state_inputs").items()) call.state_inputs.emplace(name, unwrap_or_throw(StateBindings::read(value)));
     }
     for (const auto & [name, storage] : source.at("storage").get_ref<const Json::object_t &>()) {
         const auto version = read_integer(storage.at("version"), "version");
         call.storage.emplace(name, StorageBinding{ storage.at("identity").get<std::string>(), version });
     }
-    const TemplateSelection selection(library);
+    const auto selection = unwrap_or_throw(TemplateSelection::build(library));
     const auto & action = source.at("action").get_ref<const std::string &>();
-    return library.instantiate(selection.select(action, source.at("condition"), parameters, call.state_inputs, *call.work), call).document();
+    return unwrap_or_throw(library.instantiate(unwrap_selection_or_throw(selection.select_result(action, source.at("condition"), parameters, call.state_inputs, *call.work)), call)).document();
 }
 
 CommandResult replay_command(const Arguments & args) {
@@ -347,7 +351,7 @@ CommandResult execute_command(const Arguments & args) {
     std::unique_ptr<ExecutionTrace> trace;
     if (args.options.contains("--trace")) trace = std::make_unique<ExecutionTrace>(args.options.at("--trace"));
     const auto file = read_document(args.files[0]);
-    auto output = execute(CoarseGraph::read(root_view(file)), read_json(args.files[1]), trace.get());
+    auto output = execute(prologue::unwrap_or_throw(CoarseGraph::read(root_view(file))), read_json(args.files[1]), trace.get());
     if (trace) trace->finish();
     return output;
 }

@@ -3,11 +3,12 @@
 import os
 from pathlib import Path
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import read_json
 from prologue.workers.registry import deactivate, entry
 
 
-def install():
+def install() -> None:
     """Register the installed framework observation plugin inside the native process selected by the worker."""
 
     session = os.environ.get("PROLOGUE_GRAPH_SESSION")
@@ -16,8 +17,11 @@ def install():
 
     # The upstream plugin can load outside any capture, including a CPU-only worker.
     try:
-        description = read_json(Path(session))
+        try:
+            description = read_json(Path(session))
+        except (OSError, ValueError) as error:
+            raise ContractError(ErrorCode.UNSUPPORTED_ABI, "cannot read native activation session") from error
         entry("observation.plugin", description).install(description)
-    except Exception as error:
+    except BaseException as error:
         deactivate(error)
         raise

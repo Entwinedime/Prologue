@@ -1,3 +1,4 @@
+#include "core/legacy/result_bridge.hpp"
 #include "core/legacy/json_io.hpp"
 
 #include "core/serving/sglang_session.hpp"
@@ -18,6 +19,7 @@
 #include "adapters/sglang/actions.hpp"
 #include "adapters/sglang/templates.hpp"
 #include "core/contracts/serving.hpp"
+#include "core/serving/action_graphs.hpp"
 #include "core/serving/controller/control_peer.hpp"
 #include "core/serving/controller/native.hpp"
 #include "core/serving/execution/dependencies.hpp"
@@ -31,6 +33,31 @@
 namespace prologue::sglang {
 namespace {
 
+class SessionActionGraphs final : public ActionGraphs {
+public:
+    SessionActionGraphs(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
+                        std::string group, std::string instance)
+        : native_(unwrap_or_throw(NativeActionGraphs::make(selection, std::move(environment), std::move(resources),
+                                                          std::move(group), std::move(instance)))) {}
+
+    CoarseGraph build(const ServingAction & action, const StructuredValue & bindings,
+                      std::vector<TemplateInterval> * origins) override {
+        return unwrap_selection_or_throw(native_.build(action, bindings, origins));
+    }
+
+    std::map<std::string, TensorLayout> outputs(std::string_view action, const StructuredValue & condition,
+                                                const Parameters & parameters) const override {
+        return unwrap_selection_or_throw(native_.outputs(action, condition, parameters));
+    }
+
+    void append_retained_bindings(std::vector<std::string_view> & bindings) const override {
+        native_.append_retained_bindings(bindings);
+    }
+
+private:
+    NativeActionGraphs native_;
+};
+
 struct Participant {
     Participant(const TemplateSelection & selection, const nlohmann::json & environment, std::vector<Resource> execution_resources, const std::string & group,
                 const std::string & instance, const ServingSettings & capacity, std::span<const Request> requests, ResourceObserver * observer)
@@ -41,7 +68,7 @@ struct Participant {
 
     KvPool pool;
     ResourceService resources;
-    NativeActionGraphs graphs;
+    SessionActionGraphs graphs;
     GraphDependencies dependencies;
 };
 
@@ -78,10 +105,10 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
         const auto id = description.at("id").get<std::string>();
         if (id.empty() || !instance_ids.insert(id).second) throw std::invalid_argument("serving instance identities must be unique and nonempty");
         const auto settings = read_parameters(description.at("settings"));
-        const ServingSettings capacity(settings.at("max_running_requests"),
+        const auto capacity = unwrap_or_throw(ServingSettings::make(settings.at("max_running_requests"),
                                        settings.at("max_total_tokens"),
                                        settings.at("page_size"),
-                                       settings.at("max_prefill_tokens"));
+                                       settings.at("max_prefill_tokens")));
         const auto & policy = description.at("control");
         std::optional<std::int64_t> microbatch_requests;
         if (const auto found = settings.find("microbatch_requests"); found != settings.end()) {
@@ -109,7 +136,7 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
             const auto group = binding.at("id").get<std::string>();
             if (group.empty() || participants.contains(group)) throw std::invalid_argument("serving participant identities must be unique and nonempty");
             const auto template_source = binding.at("template").get<std::size_t>();
-            const auto & selection = selections.get(template_source);
+            const auto & selection = *unwrap_or_throw(selections.get(template_source));
             const auto & library = selection.library();
             const auto & environment = binding.at("environment");
             const auto & parallel = environment.at("parallel");
@@ -164,7 +191,7 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
             instance.participants.push_back({ group, static_cast<std::size_t>(rank), control_thread,
                                                participant.resources, participant.graphs, participant.dependencies });
             if (service_times.modeled())
-                service_times.bind(group, costs.bind(template_source, NativeTemplates::domain(environment), library.definitions));
+                service_times.bind(group, costs.bind(template_source, unwrap_or_throw(NativeTemplates::domain(environment)), library.definitions));
             execution.emplace(group, ServingParticipant{ participant.graphs, participant.dependencies });
         }
         if ((tp == 0 || ranks.size() % static_cast<std::size_t>(tp) != 0 || ranks.size() / static_cast<std::size_t>(tp) != static_cast<std::size_t>(pp))

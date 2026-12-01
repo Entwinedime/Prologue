@@ -1,4 +1,5 @@
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include "core/legacy/json_io.hpp"
 
@@ -23,7 +24,7 @@ nlohmann::json WorkFeatures::transport_operand(const GraphScope & scope) {
         const auto axis = "collective." + direction + "." + port.name + ".elements";
         std::int64_t elements = 1;
         for (const auto extent : port.tensor->shape) {
-            elements = checked_mul(elements, extent, "/collective/elements");
+            elements = unwrap_or_throw(checked_mul(elements, extent, "/collective/elements"));
         }
         axes_.emplace(axis, elements);
         ports[direction][port.name] = {
@@ -62,7 +63,7 @@ WorkFeatures::WorkFeatures(Parameters parameters) {
 WorkFeatures::WorkFeatures(const TensorCopy & copy, const GraphScope & scope, const Resource & resource)
     : transport_({{ "operation", "local_copy" }, { "caller", copy.caller }, { "implementation", copy.implementation },
                   { "direction", copy.direction }, { "resource", { resource_name(resource.kind), resource.role }} }),
-      copy_bytes_(copy.bytes(scope.info.parameters)) {}
+      copy_bytes_(unwrap_or_throw(copy.bytes(scope.info.parameters))) {}
 
 WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     if (kind == WorkKind::Collective) transport_ = transport_operand(scope);
@@ -97,8 +98,9 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     });
     batch_axis_count_ = reads_kv ? BatchAxisCount : ContextTokens;
     for (const auto & member : batch->elements()) {
-        const auto query = member.at("new_tokens").get<double>();
-        const auto context = member.at("context_tokens").get<double>();
+        const JsonCursor row(member, "/work/members");
+        const auto query = unwrap_or_throw(row.read<double>("new_tokens"));
+        const auto context = unwrap_or_throw(row.read<double>("context_tokens"));
         if (query < 0 || context < 0) throw std::invalid_argument("cost geometry has negative token lengths");
 
         ++batch_[Members];

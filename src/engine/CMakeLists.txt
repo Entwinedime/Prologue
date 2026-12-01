@@ -16,6 +16,7 @@ string(REGEX REPLACE "(..)" "0x\\1," sglang_contract_hex "${sglang_catalog_hex}"
 configure_file("${sglang_embedding}" generated/adapters/sglang/contract_bytes.hpp @ONLY)
 
 add_library(prologue_contracts STATIC
+    core/contracts/diagnostic.cpp
     core/contracts/json.cpp
     core/contracts/sha256.cpp
     core/contracts/expression.cpp
@@ -131,7 +132,7 @@ foreach(executable prologue prologue_local_graphs)
 endforeach()
 
 if(BUILD_TESTING)
-    find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
     set(audit_header "${CMAKE_BINARY_DIR}/stage1_headers.hpp")
     configure_file(tests/stage1_headers.hpp "${audit_header}" COPYONLY)
     file(GLOB_RECURSE contract_headers CONFIGURE_DEPENDS
@@ -165,7 +166,7 @@ if(BUILD_TESTING)
     endforeach()
 
     add_executable(stage2_templates_consumer tests/stage2_templates.cpp)
-    target_link_libraries(stage2_templates_consumer PRIVATE prologue_templates)
+    target_link_libraries(stage2_templates_consumer PRIVATE prologue_sglang)
     add_executable(stage2_sglang_consumer tests/stage2_sglang.cpp)
     target_link_libraries(stage2_sglang_consumer PRIVATE prologue_sglang)
     foreach(target stage2_templates_consumer stage2_sglang_consumer)

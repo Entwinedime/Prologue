@@ -2,6 +2,7 @@
 
 #include "core/serving/action.hpp"
 #include "core/serving/controller/native.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include <algorithm>
 #include <map>
@@ -598,7 +599,7 @@ void NativeController::finish(const ServingAction & action, std::size_t returned
     auto & completed = completed_.at(action.task.group);
     auto & input = inputs_.at(instances_.at(action.task.group));
     for (const auto & output : action.outputs) {
-        const auto request = output.at("request").get<std::size_t>();
+        const auto request = unwrap_or_throw(JsonCursor(output, "/outputs").read<std::size_t>("request"));
         if (!input.delivery.delivered().contains(request))
             throw std::invalid_argument("native action published an undelivered request");
 

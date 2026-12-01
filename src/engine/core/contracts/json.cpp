@@ -1,6 +1,7 @@
 #include "core/contracts/json.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <charconv>
 #include <cmath>
 #include <fstream>
@@ -13,17 +14,6 @@
 
 namespace prologue {
 namespace {
-
-std::string pointer_child(const std::string & parent, std::string_view key) {
-    std::string result = parent + "/";
-    for (const auto character : key) {
-        if (character == '~') result += "~0";
-        else if (character == '/') result += "~1";
-        else if (character == '\0') result += "\\u0000";
-        else result += character;
-    }
-    return result;
-}
 
 Result<StructuredValue> raw_number(std::string_view token, const std::string & pointer) {
     if (token.find_first_of(".eE") == token.npos) {
@@ -62,7 +52,7 @@ Result<StructuredValue> decode(yyjson_val * node, const std::string & pointer, s
         array.reserve(count);
         auto iter = yyjson_arr_iter_with(node);
         while (auto * child = yyjson_arr_iter_next(&iter)) {
-            auto value = decode(child, pointer_child(pointer, std::to_string(array.size())), depth + 1, remaining);
+            auto value = decode(child, append_json_pointer(pointer, std::to_string(array.size())), depth + 1, remaining);
             if (!value) return value;
             array.push_back(std::move(*value));
         }
@@ -72,7 +62,7 @@ Result<StructuredValue> decode(yyjson_val * node, const std::string & pointer, s
     auto iter = yyjson_obj_iter_with(node);
     while (auto * name = yyjson_obj_iter_next(&iter)) {
         const std::string_view key(yyjson_get_str(name), yyjson_get_len(name));
-        const auto child_pointer = pointer_child(pointer, key);
+        const auto child_pointer = append_json_pointer(pointer, key);
         if (depth >= max_json_depth || remaining == 0)
             return std::unexpected(Diagnostic{ErrorCode::limit, child_pointer, "JSON exceeds depth or node budget"});
         --remaining;
@@ -258,7 +248,9 @@ bool release_preimage(const StructuredValue & value) {
 
 StructuredValue::StructuredValue(std::initializer_list<SortedObject::value_type> fields) : value(SortedObject{}) {
     for (const auto & field : fields) {
-        if (!members().insert(field).second) throw std::invalid_argument("duplicate structured object key");
+        const bool inserted = members().insert(field).second;
+        assert(inserted);
+        (void)inserted;
     }
 }
 
@@ -274,7 +266,7 @@ const StructuredValue * StructuredValue::find(std::string_view key) const {
 
 const StructuredValue & StructuredValue::at(std::string_view key) const {
     if (const auto * field = find(key)) return *field;
-    throw std::out_of_range("missing structured field: " + std::string(key));
+    return members().at(std::string(key));
 }
 
 bool StructuredValue::operator<(const StructuredValue & other) const {
@@ -339,15 +331,65 @@ Result<std::string> content_id(DigestDomain domain, const StructuredValue & valu
 Result<void> validate_release(const StructuredValue & release, std::span<const std::string> capture_ids) {
     if (!release.is_object() || release.size() != 2 || !release.contains("release_id") || !release.contains("preimage"))
         return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "release requires release_id and preimage"});
-    const auto & preimage = release.at("preimage");
-    const auto digest = content_id(DigestDomain::release, preimage);
+    const auto preimage = JsonCursor(release).field("preimage");
+    if (!preimage) return std::unexpected(preimage.error());
+    const auto digest = content_id(DigestDomain::release, preimage->value());
     if (!digest) return std::unexpected(digest.error());
-    if (release.at("release_id") != StructuredValue(*digest))
+    if (*release.find("release_id") != StructuredValue(*digest))
         return std::unexpected(Diagnostic{ErrorCode::conflict, "/release_id", "release digest mismatch"});
-    const auto actual = preimage.at("capture_ids").get<std::vector<std::string>>();
-    if (!std::ranges::equal(actual, capture_ids))
+    const auto actual = preimage->read<std::vector<std::string>>("capture_ids");
+    if (!actual) return std::unexpected(actual.error());
+    if (!std::ranges::equal(*actual, capture_ids))
         return std::unexpected(Diagnostic{ErrorCode::conflict, "/preimage/capture_ids", "release capture closure differs"});
     return {};
 }
+
+Result<JsonCursor> JsonCursor::field(std::string_view key) const {
+    auto found = optional_field(key);
+    if (!found) return std::unexpected(std::move(found.error()));
+    if (!*found)
+        return std::unexpected(Diagnostic{ErrorCode::invalid_value, append_json_pointer(pointer_, key), "missing required field"});
+    return std::move(**found);
+}
+
+Result<std::optional<JsonCursor>> JsonCursor::optional_field(std::string_view key) const {
+    const auto * fields = std::get_if<StructuredValue::SortedObject>(&value_->value);
+    if (!fields) return std::unexpected(Diagnostic{ErrorCode::invalid_value, pointer_, "expected an object"});
+    const auto found = fields->find(key);
+    if (found == fields->end()) return std::nullopt;
+    return JsonCursor(found->second, append_json_pointer(pointer_, key));
+}
+
+Result<JsonCursor> JsonCursor::element(std::size_t index) const {
+    const auto * items = std::get_if<StructuredValue::Array>(&value_->value);
+    if (!items) return std::unexpected(Diagnostic{ErrorCode::invalid_value, pointer_, "expected an array"});
+    auto pointer = append_json_pointer(pointer_, std::to_string(index));
+    if (index >= items->size())
+        return std::unexpected(Diagnostic{ErrorCode::invalid_reference, std::move(pointer), "array index out of range"});
+    return JsonCursor((*items)[index], std::move(pointer));
+}
+
+
+template Result<bool> JsonCursor::read<bool>() const;
+template Result<std::int64_t> JsonCursor::read<std::int64_t>() const;
+template Result<std::size_t> JsonCursor::read<std::size_t>() const;
+template Result<double> JsonCursor::read<double>() const;
+template Result<std::string> JsonCursor::read<std::string>() const;
+template Result<std::vector<std::string>> JsonCursor::read<std::vector<std::string>>() const;
+template Result<std::vector<std::size_t>> JsonCursor::read<std::vector<std::size_t>>() const;
+template Result<std::set<std::string>> JsonCursor::read<std::set<std::string>>() const;
+template Result<std::set<std::size_t>> JsonCursor::read<std::set<std::size_t>>() const;
+template Result<std::map<std::string, std::int64_t>> JsonCursor::read<std::map<std::string, std::int64_t>>() const;
+
+template Result<bool> JsonCursor::read<bool>(std::string_view) const;
+template Result<std::int64_t> JsonCursor::read<std::int64_t>(std::string_view) const;
+template Result<std::size_t> JsonCursor::read<std::size_t>(std::string_view) const;
+template Result<double> JsonCursor::read<double>(std::string_view) const;
+template Result<std::string> JsonCursor::read<std::string>(std::string_view) const;
+template Result<std::vector<std::string>> JsonCursor::read<std::vector<std::string>>(std::string_view) const;
+template Result<std::vector<std::size_t>> JsonCursor::read<std::vector<std::size_t>>(std::string_view) const;
+template Result<std::set<std::string>> JsonCursor::read<std::set<std::string>>(std::string_view) const;
+template Result<std::set<std::size_t>> JsonCursor::read<std::set<std::size_t>>(std::string_view) const;
+template Result<std::map<std::string, std::int64_t>> JsonCursor::read<std::map<std::string, std::int64_t>>(std::string_view) const;
 
 } // namespace prologue

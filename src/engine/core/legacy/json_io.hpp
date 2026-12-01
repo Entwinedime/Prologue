@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/legacy/result_bridge.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -92,7 +94,7 @@ Parameters read_parameters(const nlohmann::json & value);
 std::span<const nlohmann::json> admitted_members(const nlohmann::json & work);
 
 inline Expression read_expression(const nlohmann::json & value) {
-    return Expression::read(structured_json(value));
+    return unwrap_or_throw(Expression::parse(structured_json(value)));
 }
 std::string content_id(DigestDomain domain, const nlohmann::json & value);
 nlohmann::json diagnostic_json(const Diagnostic & diagnostic);

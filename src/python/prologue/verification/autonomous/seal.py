@@ -1,10 +1,29 @@
 """Bind an autonomous result to its input, placement and immutable release."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from prologue.common.io import DigestDomain, content_id, decode_json, read_json
+from prologue.common.schema import NonEmptyStr, Sha256Hex, parse_as
+from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.workspace import file_digest
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Seal:
+    input_sha256: Sha256Hex
+    deployment_sha256: Sha256Hex
+    release_id: NonEmptyStr
+    release_sha256: Sha256Hex
+    result: NonEmptyStr
+    result_sha256: Sha256Hex
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Prediction:
+    duration_basis: Literal["independent_service_costs"]
 
 
 class PredictionSeal:
@@ -32,18 +51,17 @@ class PredictionSeal:
         }
 
     @classmethod
-    def read(cls, path, source, deployment, release):
-        seal = read_json(path)
+    def read(cls, path: Path, source: Path, deployment: dict, release: LibraryRelease) -> tuple[Path, dict]:
+        seal = parse_as(_Seal, read_json(path))
         expected = cls.inputs(source, deployment, release)
-        if any(seal.get(field) != value for field, value in expected.items()):
+        if any(getattr(seal, field) != value for field, value in expected.items()):
             raise ValueError("sealed prediction input, deployment or library release differs")
 
-        result = Path(seal["result"]).resolve(strict=True)
+        result = Path(seal.result).resolve(strict=True)
         data = result.read_bytes()
-        if sha256(data).hexdigest() != seal["result_sha256"]:
+        if sha256(data).hexdigest() != seal.result_sha256:
             raise ValueError("sealed prediction result digest differs")
 
         document = decode_json(data)
-        if document["duration_basis"] != "independent_service_costs":
-            raise ValueError("sealed prediction requires independently modeled service costs")
+        parse_as(_Prediction, document, allow_extra=True)
         return result, document

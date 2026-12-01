@@ -9,7 +9,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -130,29 +129,40 @@ public:
         }
     }
 
-    TemplateEntry compile(const EntrySpecification & entry, std::span<const std::size_t> original_events,
+    Result<TemplateEntry> compile(const EntrySpecification & entry, std::span<const std::size_t> original_events,
                           ObservedIntervals * evidence) {
 
         // Compile children first to derive their call interfaces before sharing the caller's structure.
         for (std::size_t scope = scopes_.size(); scope-- > 0;) {
-            compile_scope(scope);
+            if (auto compiled = compile_scope(scope); !compiled) return std::unexpected(std::move(compiled.error()));
             if (!evidence) continue;
             const auto & compiled = scopes_[scope];
             for (std::size_t interval = 0; interval < compiled.work.size(); ++interval) {
                 const auto & piece = source_.work[compiled.work[interval]];
                 const auto bounds = std::pair{original_events[piece.start], original_events[piece.finish]};
                 if (!evidence->try_emplace(bounds, compiled.frame.definition, interval).second)
-                    throw std::invalid_argument("compiled work repeats an observed interval");
+                    return invalid_value("compiled work repeats an observed interval");
             }
         }
-        const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) { return bool(scope.info.row_call); });
+        const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) {
+            return scope.info.row_call || std::ranges::any_of(scope.ports, [](const auto & port) {
+                return port.tensor && port.tensor->packing;
+            });
+        }) || std::ranges::any_of(source_.work, [](const auto & piece) {
+            return piece.copy && piece.copy->tensor.packing;
+        });
         const auto & root = source_.scopes[0].info;
         const auto work = uses_members ? StructuredValue(*root.work) : StructuredValue::object();
-        auto point = ObservedArguments::capture(root.parameters, admitted_members(work));
+        const auto members = admitted_members(work);
+        if (!members) return std::unexpected(members.error());
+        auto point = ObservedArguments::capture(root.parameters, *members);
+        if (!point) return std::unexpected(std::move(point.error()));
         const auto & frame = scopes_[0].frame;
         if (const auto & map = library_.definitions.at(frame.definition)->map_members) {
-            auto & rows = point.member_inputs[map->input_name()];
-            for (const auto & member : map->input(*root.work)) {
+            auto & rows = point->member_inputs[map->input_name()];
+            const auto input = map->input(*root.work);
+            if (!input) return std::unexpected(input.error());
+            for (const auto & member : *input) {
                 Parameters features;
                 for (const auto & [name, value] : member.members()) {
                     if (const auto * integer = std::get_if<std::int64_t>(&value.value)) features.emplace(name, *integer);
@@ -161,7 +171,7 @@ public:
                 rows.push_back(std::move(features));
             }
         }
-        return { entry.action, entry.condition, std::move(scopes_[0].frame), {point} };
+        return TemplateEntry{entry.action, entry.condition, std::move(scopes_[0].frame), {*std::move(point)}};
     }
 
 private:
@@ -203,21 +213,21 @@ private:
 
     TemplateReference reference(std::size_t scope, std::size_t event, TemplateDefinition & definition, TemplateFrame & frame) {
         const auto owner = source_.events[event].scope;
-        if (owner == scope) return { event_positions_[event], std::nullopt, false };
+        if (owner == scope) return LocalEventRef{event_positions_[event]};
         if (source_.contains(scope, owner)) {
             auto child = owner;
             while (*source_.scopes[child].info.parent != scope) child = *source_.scopes[child].info.parent;
-            return { scopes_[child].exports.at(event), child_positions_[child], false };
+            return ChildExportRef{scopes_[child].exports.at(event), child_positions_[child]};
         }
 
         auto & imports = scopes_[scope].imports;
         for (std::size_t index = 0; index < imports.size(); ++index) {
-            if (imports[index] == event) return { index, {}, true };
+            if (imports[index] == event) return ImportedSlotRef{index};
         }
         const auto index = imports.size();
         imports.push_back(event);
         definition.imports.push_back(resource(source_.events[event].resource, definition, frame));
-        return { index, {}, true };
+        return ImportedSlotRef{index};
     }
 
     TensorBinding tensor_binding(const TensorObservation & tensor) {
@@ -235,11 +245,16 @@ private:
                  external_.contains(tensor.storage) ? tensor.buffer : std::string{} };
     }
 
-    void lower_member_calls(std::size_t scope, TemplateDefinition & body, TemplateFrame & frame, const StructuredValue & declaration) {
+    Result<void> lower_member_calls(std::size_t scope, TemplateDefinition & body, TemplateFrame & frame, const StructuredValue & declaration) {
         body.empty_members_no_effects = true;
-        const auto input = declaration.at("input").get<std::string>();
-        const auto branch_field = declaration.get_or("branch_field", std::string());
-        const auto flags = declaration.get_or("flags", StructuredValue::object());
+        const auto scope_path = "/scopes/" + std::to_string(scope);
+        const JsonCursor map(declaration, scope_path + "/bindings/prebuilt_map");
+        const auto input = map.read<std::string>("input");
+        if (!input) return std::unexpected(input.error());
+        const auto branch_field = map.read_or("branch_field", std::string{});
+        if (!branch_field) return std::unexpected(branch_field.error());
+        const auto flags = map.read_or("flags", StructuredValue::SortedObject{});
+        if (!flags) return std::unexpected(flags.error());
         auto branches = StructuredValue::array();
         std::map<std::int64_t, std::size_t> variants;
         std::map<std::int64_t, std::size_t> representatives;
@@ -247,7 +262,10 @@ private:
         std::map<std::size_t, std::size_t> occurrences;
         std::vector<TemplateCall> calls;
         std::vector<TemplateFrame> bindings;
-        const auto & members = source_.scopes[scope].info.work->at(input).elements();
+        const auto members = JsonCursor(*source_.scopes[scope].info.work, scope_path + "/work").field(*input);
+        if (!members) return std::unexpected(members.error());
+        const auto member_rows = members->as<StructuredValue::Array>();
+        if (!member_rows) return std::unexpected(member_rows.error());
         const auto path_for = [&](std::size_t index) {
             std::vector<std::size_t> path{index};
             for (auto owner = scope; owner != 0; owner = *source_.scopes[owner].info.parent)
@@ -257,7 +275,9 @@ private:
         };
         const auto prototype_document = [&](const auto & visit, const TemplateFrame & binding,
                                             const std::vector<std::size_t> & path) -> StructuredValue {
-            auto local = binding.local_document();
+            auto local = binding.pool_document();
+            local["definition"] = wire_ordinal(binding.definition);
+            if (binding.communication) local["communication"] = binding.communication->document();
             auto prefix = std::string("scope/");
             for (const auto component : path) prefix += std::to_string(component) + "/";
             const auto relative = [&](const std::string & name) {
@@ -271,13 +291,13 @@ private:
             for (std::size_t index = 0; index < binding.tensors.size(); ++index) {
                 const auto & tensor = binding.tensors[index];
                 if (!tensor) continue;
-                auto & value = local.at("tensors").at(index);
+                auto & value = local["tensors"].elements()[index];
                 value["value"] = relative(tensor->value);
                 value["storage"] = relative(tensor->storage);
                 if (tensor->writer && tensor->writer->size() >= path.size() &&
                     std::ranges::equal(path, std::span(*tensor->writer).first(path.size()))) {
                     const auto writer = std::span(*tensor->writer).subspan(path.size());
-                    value["writer"] = std::vector(writer.begin(), writer.end());
+                    value["writer"] = wire_ordinals(writer);
                 }
             }
             auto children = StructuredValue::array();
@@ -296,10 +316,15 @@ private:
                 bindings.push_back(std::move(child));
                 continue;
             }
-            const auto position = call.row ? call.row->member : member->get<std::size_t>();
-            occurrences.emplace(index, position);
-            const auto & sample = members.at(position);
-            const auto tag = branch_field.empty() ? 0 : sample.at(branch_field).get<std::int64_t>();
+            const auto position = call.row ? Result<std::size_t>(call.row->member)
+                : JsonCursor(*member, "/scopes/" + std::to_string(scopes_[scope].children[index]) + "/bindings/prebuilt_member").read<std::size_t>();
+            if (!position) return std::unexpected(position.error());
+            occurrences.emplace(index, *position);
+            const auto sample = members->element(*position);
+            if (!sample) return std::unexpected(sample.error());
+            const auto branch = branch_field->empty() ? Result<std::int64_t>(0) : sample->read<std::int64_t>(*branch_field);
+            if (!branch) return std::unexpected(branch.error());
+            const auto tag = *branch;
             if (call.row) {
                 auto row = std::make_shared<RowCall>(*call.row);
                 row->member = 0;
@@ -323,11 +348,11 @@ private:
                     bool(first.row) != bool(call.row) || (first.row && first.row->document() != call.row->document()) ||
                     prototype_document(prototype_document, prototype, path_for(representatives.at(tag))) !=
                     prototype_document(prototype_document, child, path_for(index)))
-                    throw DiagnosticError({ErrorCode::unproven_template, "/map_members/body", "member branch has inconsistent observed structure"});
+                    return std::unexpected(Diagnostic{ErrorCode::unproven_template, "/map_members/body", "member branch has inconsistent observed structure"});
             }
         }
         const auto relocate = [&](TemplateReference & reference) {
-            if (reference.child) reference.child = relocations.at(*reference.child);
+            if (auto * child = std::get_if<ChildExportRef>(&reference)) child->child = relocations.at(child->child);
         };
         for (auto & child : calls)
             for (auto & endpoint : child.imports) relocate(endpoint);
@@ -367,10 +392,12 @@ private:
         rewrite_writers(rewrite_writers, frame, true);
         for (auto & binding : bindings) rewrite_writers(rewrite_writers, binding, false);
         std::vector<TemplateEdge> ordinary;
-        std::set<std::tuple<StructuredValue, StructuredValue, Relation>> seen;
+        std::set<std::tuple<TemplateReference, TemplateReference, Relation>> seen;
         for (auto edge : body.edges) {
-            const auto from = edge.source.child ? occurrences.find(*edge.source.child) : occurrences.end();
-            const auto to = edge.target.child ? occurrences.find(*edge.target.child) : occurrences.end();
+            const auto * source = std::get_if<ChildExportRef>(&edge.source);
+            const auto * target = std::get_if<ChildExportRef>(&edge.target);
+            const auto from = source ? occurrences.find(source->child) : occurrences.end();
+            const auto to = target ? occurrences.find(target->child) : occurrences.end();
             relocate(edge.source);
             relocate(edge.target);
             if (from == occurrences.end() && to == occurrences.end()) {
@@ -379,34 +406,37 @@ private:
             }
             const bool adjacent = from != occurrences.end() && to != occurrences.end();
             if (adjacent && to->second != from->second + 1)
-                throw DiagnosticError({ErrorCode::unproven_template, "/map_members/body", "nonlocal relation between observed members"});
-            if (seen.emplace(edge.source.document(), edge.target.document(), edge.kind).second)
+                return std::unexpected(Diagnostic{ErrorCode::unproven_template, "/map_members/body", "nonlocal relation between observed members"});
+            if (seen.emplace(edge.source, edge.target, edge.kind).second)
                 body.member_edges.push_back({edge, adjacent});
         }
         body.edges = std::move(ordinary);
         body.children = std::move(calls);
         frame.children = std::move(bindings);
         auto results = StructuredValue{{"tokens", "int64"}, {"active", "bool"}};
-        for (const auto & [name, flag] : flags.members()) results[name] = "bool";
+        for (const auto & [name, flag] : *flags) results[name] = "bool";
         const auto member_results = [&](std::int64_t tag, bool active) {
             auto values = StructuredValue{{"tokens", "member.new_tokens"}, {"active", active ? 1 : 0}};
-            for (const auto & [name, flag] : flags.members()) values[name] = active && flag == StructuredValue(tag) ? 1 : 0;
+            for (const auto & [name, flag] : *flags) values[name] = active && flag == StructuredValue(tag) ? 1 : 0;
             return values;
         };
         for (const auto & [tag, slot] : variants) {
-            const auto guard = branch_field.empty() ? StructuredValue(1) : StructuredValue::array({"eq", "member." + branch_field, tag});
-            branches.push_back({{"child_slot", slot}, {"guard", guard}, {"results", member_results(tag, true)}});
+            const auto guard = branch_field->empty() ? StructuredValue(1) : StructuredValue::array({"eq", "member." + *branch_field, tag});
+            branches.push_back({{"child_slot", wire_ordinal(slot)}, {"guard", guard}, {"results", member_results(tag, true)}});
         }
         if (branches.empty())
             branches.push_back({{"child_slot", nullptr}, {"guard", 0}, {"results", member_results(0, false)}});
-        body.map_members = MapMembers::read({{"input", input}, {"member_slot", "member"}, {"index_slot", "index"}, {"body", std::move(branches)},
+        auto compiled = MapMembers::read({{"input", *input}, {"member_slot", "member"}, {"index_slot", "index"}, {"body", std::move(branches)},
             {"results", std::move(results)},
             {"reductions", {{"count", {{"op", "count"}, {"result", "tokens"}}}, {"sum", {{"op", "sum"}, {"result", "tokens"}}},
                             {"min", {{"op", "min"}, {"result", "tokens"}}}, {"max", {{"op", "max"}, {"result", "tokens"}}},
                             {"all", {{"op", "all"}, {"result", "active"}}}, {"any", {{"op", "any"}, {"result", "active"}}}}}});
+        if (!compiled) return std::unexpected(compiled.error());
+        body.map_members = *std::move(compiled);
+        return {};
     }
 
-    void compile_scope(std::size_t scope) {
+    Result<void> compile_scope(std::size_t scope) {
         auto & compiled = scopes_[scope];
         const auto & observed = source_.scopes[scope];
         TemplateDefinition definition;
@@ -430,8 +460,7 @@ private:
         const auto nonnegative = [&](const Expression & extent) {
             if (!extent.parameterized()) return;
             const auto rule = StructuredValue::array({"le", 0, extent.document()});
-            try { require_linear_guard(rule); }
-            catch (const DiagnosticError &) { return; }
+            if (!require_linear_guard(rule)) return;
             predicates.insert(rule);
         };
         const auto packing_extents = [&](const TensorRule & tensor) {
@@ -441,7 +470,9 @@ private:
             }
         };
         for (const auto & predicate : observed.info.guards) {
-            if (predicate.evaluate(observed.info.parameters) == 0) throw std::invalid_argument("native guard contradicts source at " + observed.info.site);
+            const auto valid = predicate.evaluate_checked(observed.info.parameters);
+            if (!valid) return std::unexpected(valid.error());
+            if (!*valid) return invalid_value("native guard contradicts source at " + observed.info.site);
             frame.guard.branches.push_back(predicate);
         }
         frame.site = observed.info.site;
@@ -449,25 +480,35 @@ private:
 
         // A template retains the binding site; observed row counts belong to a concrete invocation.
         if (frame.communication) frame.communication->peer_rows.reset();
-        frame.bindings = observed.info.bindings;
-        if (const auto * certificate = frame.bindings.find("rebinding")) {
-            frame.rebinding = RebindingCertificate::read(*certificate);
-            frame.bindings.members().erase("rebinding");
+        const auto scope_path = "/scopes/" + std::to_string(scope);
+        const JsonCursor bindings(observed.info.bindings, scope_path + "/bindings");
+        frame.bindings = without_fields(observed.info.bindings, {"rebinding", "state_input", "prebuilt_map", "prebuilt_member"});
+        if (const auto * certificate = observed.info.bindings.find("rebinding")) {
+            auto parsed = RebindingCertificate::read(*certificate);
+            if (!parsed) return std::unexpected(std::move(parsed.error()));
+            frame.rebinding = *std::move(parsed);
         }
-        if (frame.bindings.contains("state_input")) {
-            frame.state_input = frame.bindings.at("state_input").get<std::string>();
-            frame.bindings.members().erase("state_input");
+        if (observed.info.bindings.contains("state_input")) {
+            auto name = bindings.read<std::string>("state_input");
+            if (!name) return std::unexpected(name.error());
+            frame.state_input = *std::move(name);
         }
         frame.constants = observed.info.constants;
         frame.state_slots = observed.info.state_slots;
         for (auto & slot : frame.state_slots) slot.owner_scope = 0;
         if (const auto * epochs = source_.environment->find("pool_generations")) {
-            for (const auto & slot : frame.state_slots)
-                frame.pool_generations.try_emplace(slot.state_domain, epochs->at(slot.state_domain).get<std::int64_t>());
+            const JsonCursor generations(*epochs, "/environment/pool_generations");
+            for (const auto & slot : frame.state_slots) {
+                const auto generation = generations.read<std::int64_t>(slot.state_domain);
+                if (!generation) return std::unexpected(generation.error());
+                frame.pool_generations.try_emplace(slot.state_domain, *generation);
+            }
         }
         for (const auto & access : observed.slot_accesses) {
-            if (observed.info.work->at(access.value.members).get<std::vector<std::string>>() != access.value.requests)
-                throw std::invalid_argument("slot member binding differs from observation at " + frame.site);
+            const auto requests = JsonCursor(*observed.info.work, scope_path + "/work").read<std::vector<std::string>>(access.value.members);
+            if (!requests) return std::unexpected(requests.error());
+            if (*requests != access.value.requests)
+                return invalid_value("slot member binding differs from observation at " + frame.site);
             frame.state.slots.push_back(access.value.pool);
             definition.slot_accesses.push_back({ access.value.field,
                                                  access.value.access,
@@ -477,9 +518,11 @@ private:
                                                  access.value.publication });
         }
         for (const auto & access : observed.kv_accesses) {
-            if (!access.value.rule) throw std::invalid_argument("KV access has no declared member range rule at " + frame.site);
-            if (access.value.rule->evaluate(*observed.info.work) != access.value.regions)
-                throw std::invalid_argument("declared KV range differs from observation at " + frame.site);
+            if (!access.value.rule) return invalid_value("KV access has no declared member range rule at " + frame.site);
+            const auto regions = access.value.rule->evaluate(*observed.info.work);
+            if (!regions) return std::unexpected(regions.error());
+            if (*regions != access.value.regions)
+                return invalid_value("declared KV range differs from observation at " + frame.site);
 
             definition.kv_accesses.push_back({ access.value.access,
                                                *access.value.rule,
@@ -499,7 +542,7 @@ private:
             definition.work.push_back({ resource(piece.resource, definition, frame),
                                         piece.kind,
                                         reference(scope, piece.start, definition, frame),
-                                        reference(scope, piece.finish, definition, frame), piece.copy, piece.repeat_count });
+                                        reference(scope, piece.finish, definition, frame), piece.copy, FixedRepeat{piece.repeat_count} });
         }
         for (const auto edge : compiled.edges) {
             const auto & link = source_.edges[edge];
@@ -507,7 +550,7 @@ private:
         }
 
         for (const auto & port : observed.ports) {
-            if (port.use == PortUse::Signal && scope != 0) throw std::invalid_argument("cross-action signals must be exposed on the action boundary");
+            if (port.use == PortUse::Signal && scope != 0) return invalid_value("cross-action signals must be exposed on the action boundary");
             TemplatePort boundary{ port.name, port.direction, port.use, port.relation, reference(scope, port.event, definition, frame), std::nullopt };
             if (port.wait)
                 boundary.wait =
@@ -515,15 +558,17 @@ private:
             std::optional<TensorBinding> binding;
             if (port.tensor) {
                 const auto & tensor = *port.tensor;
-                if (!tensor.shape_rule) throw std::invalid_argument("template boundary requires a declared shape rule at " + frame.site + ":" + port.name);
+                if (!tensor.shape_rule) return invalid_value("template boundary requires a declared shape rule at " + frame.site + ":" + port.name);
                 boundary.tensor = TensorRule{ tensor.dtype, *tensor.shape_rule };
                 if (tensor.packing) boundary.tensor->packing = tensor.packing->rule;
                 packing_extents(*boundary.tensor);
                 for (std::size_t axis = 0; axis < tensor.shape.size(); ++axis) {
                     const auto & dimension = (*tensor.shape_rule)[axis];
                     nonnegative(dimension);
-                    if (dimension.evaluate(observed.info.parameters) != tensor.shape[axis])
-                        throw std::invalid_argument("declared boundary shape differs from observation at " + frame.site + ":" + port.name);
+                    const auto extent = dimension.evaluate_checked(observed.info.parameters);
+                    if (!extent) return std::unexpected(extent.error());
+                    if (*extent != tensor.shape[axis])
+                        return invalid_value("declared boundary shape differs from observation at " + frame.site + ":" + port.name);
 
                     // Empty dimensions can omit work and child calls; resizing cannot invent the missing structure.
                     const auto axes = dimension.variables();
@@ -541,32 +586,43 @@ private:
 
         auto guard = StructuredValue::array({"and", 1});
         for (const auto & predicate : predicates) guard.push_back(predicate);
-        frame.guard.extents = Expression::read(guard);
+        auto compiled_guard = Expression::parse(guard);
+        if (!compiled_guard) return std::unexpected(std::move(compiled_guard.error()));
+        frame.guard.extents = *std::move(compiled_guard);
 
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
             const auto & info = source_.scopes[child].info;
             const auto & child_definition = *library_.definitions[result.frame.definition];
-            TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
-            const auto work = StructuredValue(*observed.info.work);
-            auto bound = call.bind(observed.info.parameters, admitted_members(work));
-            if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
-                throw std::invalid_argument("declared call arguments differ from observation at " + info.site);
+            auto interface = library_.call_interface(result.frame);
+            if (!interface) return std::unexpected(std::move(interface.error()));
+            TemplateCall call{*std::move(interface), info.arguments, {}, info.row_call};
+            const auto members = admitted_members(*observed.info.work);
+            if (!members) return std::unexpected(members.error());
+            auto bound = call.bind(observed.info.parameters, *members);
+            if (!bound) return std::unexpected(std::move(bound.error()));
+            auto parameters = result.frame.bind(child_definition, std::move(bound->parameters));
+            if (!parameters) return std::unexpected(std::move(parameters.error()));
+            if (*parameters != info.parameters)
+                return invalid_value("declared call arguments differ from observation at " + info.site);
             for (const auto imported : result.imports) call.imports.push_back(reference(scope, imported, definition, frame));
             definition.children.push_back(std::move(call));
             frame.children.push_back(std::move(result.frame));
         }
         if (const auto * map = observed.info.bindings.find("prebuilt_map")) {
-            lower_member_calls(scope, definition, frame, *map);
-            frame.bindings.members().erase("prebuilt_map");
+            if (auto lowered = lower_member_calls(scope, definition, frame, *map); !lowered) return lowered;
         }
-        frame.bindings.members().erase("prebuilt_member");
 
         // Equality uses the normalized structure only; source sites, resources and tensor identities stay in the frame.
         const auto key = definition.document();
         const auto [found, inserted] = shared_.try_emplace(key, library_.definitions.size());
         frame.definition = found->second;
-        if (inserted) library_.definitions.push_back(TemplateDefinition::freeze(std::move(definition)));
+        if (inserted) {
+            auto frozen = TemplateDefinition::freeze(std::move(definition));
+            if (!frozen) return std::unexpected(std::move(frozen.error()));
+            library_.definitions.push_back(*std::move(frozen));
+        }
+        return {};
     }
 
     const CoarseGraph & source_;
@@ -583,9 +639,8 @@ private:
 
 } // namespace
 
-TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, StructuredValue domain,
+Result<TemplateLibrary> TemplateCompiler::extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, StructuredValue domain,
                                           std::vector<TemplateInterval> * origins) {
-    source.validate();
     TemplateLibrary library;
     library.domain = std::move(domain);
     library.resources = source.resources;
@@ -598,11 +653,13 @@ TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<
     for (const auto & specification : entries) {
         std::vector<std::size_t> original_events;
         const auto cut = extraction.extract(specification.scope, origins ? &original_events : nullptr);
-        auto entry = LibraryCompilation(cut, library, shared).compile(specification, original_events, origins ? &evidence : nullptr);
-        auto key = std::tuple{ entry.action, entry.condition, entry.frame.document() };
+        if (!cut) return std::unexpected(cut.error());
+        auto entry = LibraryCompilation(*cut, library, shared).compile(specification, original_events, origins ? &evidence : nullptr);
+        if (!entry) return std::unexpected(std::move(entry.error()));
+        auto key = std::tuple{entry->action, entry->condition, entry->frame.document()};
         const auto [found, inserted] = shared_entries.try_emplace(std::move(key), library.entries.size());
-        if (inserted) library.entries.push_back(std::move(entry));
-        else library.entries[found->second].observations.merge(entry.observations);
+        if (inserted) library.entries.push_back(*std::move(entry));
+        else library.entries[found->second].observations.merge(entry->observations);
     }
 
     // Definitions may be shared across calls. Consumers index costs by the original graph's work order.
@@ -611,10 +668,10 @@ TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<
         origins->reserve(source.work.size());
         for (const auto & work : source.work) {
             auto binding = evidence.extract({work.start, work.finish});
-            if (binding.empty()) throw std::invalid_argument("observed work has no unique template interval");
+            if (binding.empty()) return invalid_value("observed work has no unique template interval");
             origins->push_back(binding.mapped());
         }
-        if (!evidence.empty()) throw std::invalid_argument("template contains work outside the observed intervals");
+        if (!evidence.empty()) return invalid_value("template contains work outside the observed intervals");
     }
     return library;
 }

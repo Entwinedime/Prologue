@@ -13,71 +13,64 @@ namespace {
 
 using Integer = std::int64_t;
 
-[[noreturn]] void invalid() {
-    throw DiagnosticError({ErrorCode::invalid_value, "/guard", "expected a finite linear integer predicate"});
+std::unexpected<Diagnostic> invalid() {
+    return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/guard", "expected a finite linear integer predicate"});
 }
 
-[[noreturn]] void overflow() {
-    throw DiagnosticError({ErrorCode::overflow, "/guard", "linear coefficient exceeds int64"});
-}
-
-Integer add(Integer a, Integer b) {
-    Integer value;
-    if (__builtin_add_overflow(a, b, &value)) overflow();
-    return value;
-}
-
-Integer times(Integer a, Integer b) {
-    Integer value;
-    if (__builtin_mul_overflow(a, b, &value)) overflow();
-    return value;
+std::unexpected<Diagnostic> overflow() {
+    return std::unexpected(Diagnostic{ErrorCode::overflow, "/guard", "linear coefficient exceeds int64"});
 }
 
 struct Linear {
     Parameters factors;
     Integer offset = 0;
 
-    void scale(Integer coefficient) {
-        offset = times(offset, coefficient);
+    Result<void> scale(Integer coefficient) {
+        if (__builtin_mul_overflow(offset, coefficient, &offset)) return overflow();
         if (coefficient == 0) factors.clear();
-        for (auto & [_, value] : factors) value = times(value, coefficient);
+        for (auto & [_, value] : factors)
+            if (__builtin_mul_overflow(value, coefficient, &value)) return overflow();
+        return {};
     }
 
-    void combine(const Linear & term) {
-        offset = add(offset, term.offset);
+    Result<void> combine(const Linear & term) {
+        if (__builtin_add_overflow(offset, term.offset, &offset)) return overflow();
         for (const auto & [name, value] : term.factors) {
             auto & current = factors[name];
-            current = add(current, value);
+            if (__builtin_add_overflow(current, value, &current)) return overflow();
             if (!current) factors.erase(name);
         }
+        return {};
     }
 };
 
 std::string_view operation(const StructuredValue & value) {
-    if (!value.is_array() || value.elements().empty()) invalid();
+    if (!value.is_array() || value.elements().empty()) return {};
     const auto * op = std::get_if<std::string>(&value.at(0).value);
-    if (!op) invalid();
-    return *op;
+    return op ? std::string_view(*op) : std::string_view{};
 }
 
-Linear linear(const StructuredValue & value) {
-    if (const auto * integer = std::get_if<Integer>(&value.value)) return {{}, *integer};
+Result<Linear> linear(const StructuredValue & value) {
+    if (const auto * integer = std::get_if<Integer>(&value.value)) return Linear{{}, *integer};
     if (const auto * variable = std::get_if<std::string>(&value.value); variable && !variable->empty())
-        return {{{*variable, 1}}, 0};
+        return Linear{{{*variable, 1}}, 0};
     const auto op = operation(value);
-    if (op != "add" && op != "mul") invalid();
+    if (op != "add" && op != "mul") return invalid();
     Linear result{{}, op == "add" ? 0 : 1};
     bool variable_factor = false;
     for (std::size_t i = 1; i < value.size(); ++i) {
         auto term = linear(value.at(i));
-        if (op == "add") result.combine(term);
-        else if (term.factors.empty()) result.scale(term.offset);
+        if (!term) return term;
+        Result<void> combined;
+        if (op == "add") combined = result.combine(*term);
+        else if (term->factors.empty()) combined = result.scale(term->offset);
         else {
-            if (variable_factor) invalid();
+            if (variable_factor) return invalid();
             variable_factor = true;
-            term.scale(result.offset);
-            result = std::move(term);
+            combined = term->scale(result.offset);
+            result = *std::move(term);
         }
+        if (!combined) return std::unexpected(std::move(combined.error()));
     }
     return result;
 }
@@ -97,19 +90,23 @@ struct Constraints {
     std::vector<std::pair<Linear, Integer>> upper_bounds;
 };
 
-void constraints(const StructuredValue & value, Constraints & result) {
-    if (!boolean_node(value)) return;
+Result<void> constraints(const StructuredValue & value, Constraints & result) {
+    if (!boolean_node(value)) return {};
     const auto op = operation(value);
     if (op == "and") {
-        for (std::size_t i = 1; i < value.size(); ++i) constraints(value.at(i), result);
+        for (std::size_t i = 1; i < value.size(); ++i)
+            if (auto collected = constraints(value.at(i), result); !collected) return collected;
     } else if ((op == "eq" || op == "lt" || op == "le") && !boolean_node(value.at(1)) && !boolean_node(value.at(2))) {
         auto lhs = linear(value.at(1));
+        if (!lhs) return std::unexpected(std::move(lhs.error()));
         auto rhs = linear(value.at(2));
-        rhs.scale(-1);
-        lhs.combine(rhs);
-        if (op == "eq") result.equalities.push_back(std::move(lhs));
-        else result.upper_bounds.emplace_back(std::move(lhs), op == "lt" ? -1 : 0);
+        if (!rhs) return std::unexpected(std::move(rhs.error()));
+        if (auto scaled = rhs->scale(-1); !scaled) return scaled;
+        if (auto combined = lhs->combine(*rhs); !combined) return combined;
+        if (op == "eq") result.equalities.push_back(*std::move(lhs));
+        else result.upper_bounds.emplace_back(*std::move(lhs), op == "lt" ? -1 : 0);
     }
+    return {};
 }
 
 bool impossible(const Linear & equation) {
@@ -118,11 +115,11 @@ bool impossible(const Linear & equation) {
     return divisor ? magnitude(equation.offset) % divisor != 0 : equation.offset != 0;
 }
 
-bool reduce_bounds(const Constraints & constraints, GuardBounds & bounds) {
+Result<bool> reduce_bounds(const Constraints & constraints, GuardBounds & bounds) {
     for (const auto & [line, threshold] : constraints.upper_bounds) {
         if (line.factors.empty() && line.offset > threshold) return false;
         if (line.factors.size() != 1) continue;
-        Integer limit;
+        Integer limit{};
         if (__builtin_sub_overflow(threshold, line.offset, &limit)) continue;
         const auto & [name, coefficient] = *line.factors.begin();
         if (coefficient == -1 && limit == INT64_MIN) return false;
@@ -156,9 +153,10 @@ bool reduce_bounds(const Constraints & constraints, GuardBounds & bounds) {
             if (right == other.factors.end()) continue;
             auto a = first;
             auto b = other;
-            a.scale(right->second);
-            b.scale(times(left, -1));
-            a.combine(b);
+            if (auto scaled = a.scale(right->second); !scaled) return std::unexpected(std::move(scaled.error()));
+            if (left == INT64_MIN) return overflow();
+            if (auto scaled = b.scale(-left); !scaled) return std::unexpected(std::move(scaled.error()));
+            if (auto combined = a.combine(b); !combined) return std::unexpected(std::move(combined.error()));
             if (impossible(a)) return false;
         }
     }
@@ -167,57 +165,60 @@ bool reduce_bounds(const Constraints & constraints, GuardBounds & bounds) {
 
 } // namespace
 
-void require_linear_guard(const StructuredValue & value) {
-    if (const auto * integer = std::get_if<Integer>(&value.value); integer && (*integer == 0 || *integer == 1)) return;
+Result<void> require_linear_guard(const StructuredValue & value) {
+    if (const auto * integer = std::get_if<Integer>(&value.value); integer && (*integer == 0 || *integer == 1)) return {};
     const auto op = operation(value);
     if (op == "and" || op == "or") {
-        if (value.size() < 2) invalid();
-        for (std::size_t i = 1; i < value.size(); ++i) require_linear_guard(value.at(i));
+        if (value.size() < 2) return invalid();
+        for (std::size_t i = 1; i < value.size(); ++i)
+            if (auto guard = require_linear_guard(value.at(i)); !guard) return guard;
     } else if ((op == "eq" || op == "le" || op == "lt") && value.size() == 3) {
         const auto & left = value.at(1);
         const auto & right = value.at(2);
         if (op == "eq" && boolean_node(left) && (right == StructuredValue(0) || right == StructuredValue(1)))
-            require_linear_guard(left);
-        else if (op == "eq" && boolean_node(right) && (left == StructuredValue(0) || left == StructuredValue(1)))
-            require_linear_guard(right);
-        else {
-            linear(left);
-            linear(right);
-        }
-    } else invalid();
+            return require_linear_guard(left);
+        if (op == "eq" && boolean_node(right) && (left == StructuredValue(0) || left == StructuredValue(1)))
+            return require_linear_guard(right);
+        if (auto expression = linear(left); !expression) return std::unexpected(std::move(expression.error()));
+        if (auto expression = linear(right); !expression) return std::unexpected(std::move(expression.error()));
+    } else return invalid();
+    return {};
 }
 
-GuardProof prove_overlap(const Expression & first, const Expression & second, GuardBounds bounds,
-                         const std::function<std::optional<bool>(const Parameters &)> & equivalent, std::size_t budget) {
+Result<GuardProof> prove_overlap(const Expression & first, const Expression & second, GuardBounds bounds,
+                         const std::function<Result<std::optional<bool>>(const Parameters &)> & equivalent, std::size_t budget) {
     const auto left = first.document(), right = second.document();
-    require_linear_guard(left);
-    require_linear_guard(right);
+    for (const auto * expression : {&left, &right})
+        if (auto guard = require_linear_guard(*expression); !guard) return std::unexpected(std::move(guard.error()));
     for (const auto * expression : {&first, &second})
         for (const auto & variable : expression->variables())
-            if (!bounds.contains(variable)) throw std::invalid_argument("missing finite guard bound: " + variable);
-    try {
-        Constraints required;
-        constraints(left, required);
-        constraints(right, required);
-        if (!reduce_bounds(required, bounds)) return {GuardOverlap::disjoint};
-    } catch (const DiagnosticError & failure) {
-        if (failure.diagnostic().code != ErrorCode::overflow) throw;
-    }
+            if (!bounds.contains(variable))
+                return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "missing finite guard bound: " + variable});
+    Constraints required;
+    auto reduced = constraints(left, required).and_then([&] { return constraints(right, required); })
+        .and_then([&] { return reduce_bounds(required, bounds); });
+    if (reduced == false) return GuardProof{GuardOverlap::disjoint};
+    if (!reduced && reduced.error().code() != ErrorCode::overflow) return std::unexpected(std::move(reduced.error()));
 
     Parameters point;
     for (const auto & [name, interval] : bounds) {
-        if (interval.first > interval.second) return {GuardOverlap::disjoint};
+        if (interval.first > interval.second) return GuardProof{GuardOverlap::disjoint};
         point.emplace(name, interval.first);
     }
     bool shared = false;
     bool unresolved = false;
     while (budget > 0) {
         --budget;
-        if (first.evaluate(point) && second.evaluate(point)) {
+        const auto first_match = first.evaluate_checked(point);
+        if (!first_match) return std::unexpected(first_match.error());
+        const auto matches = *first_match ? second.evaluate_checked(point) : Result<Integer>(0);
+        if (!matches) return std::unexpected(matches.error());
+        if (*matches) {
             const auto comparison = equivalent(point);
-            if (comparison == false) return {GuardOverlap::ambiguous_template, point};
-            shared |= comparison.has_value();
-            unresolved |= !comparison.has_value();
+            if (!comparison) return std::unexpected(comparison.error());
+            if (*comparison == false) return GuardProof{GuardOverlap::ambiguous_template, point};
+            shared |= comparison->has_value();
+            unresolved |= !comparison->has_value();
         }
 
         auto next = point.rbegin();
@@ -225,11 +226,11 @@ GuardProof prove_overlap(const Expression & first, const Expression & second, Gu
             next->second = bounds.at(next->first).first;
             ++next;
         }
-        if (next == point.rend()) return {unresolved ? GuardOverlap::unproven_template :
+        if (next == point.rend()) return GuardProof{unresolved ? GuardOverlap::unproven_template :
                                         shared ? GuardOverlap::equivalent : GuardOverlap::disjoint};
         ++next->second;
     }
-    return {GuardOverlap::unproven_template};
+    return GuardProof{GuardOverlap::unproven_template};
 }
 
 } // namespace prologue

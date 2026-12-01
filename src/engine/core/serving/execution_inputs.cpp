@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/serving/action.hpp"
 #include "core/serving/execution_inputs.hpp"
 #include "core/serving/execution/observer.hpp"
@@ -53,13 +55,13 @@ void validate_layout(const nlohmann::json & envelope) {
         auto [where, inserted] = declared.try_emplace(identity(slot));
         if (!inserted) throw std::invalid_argument("duplicate action layout state slot");
         for (const auto & permission : slot.at("permissions").get_ref<const nlohmann::json::array_t &>()) {
-            if (!where->second.insert(state_access(permission.get<std::string>())).second)
+            if (!where->second.insert(prologue::unwrap_or_throw(state_access(permission.get<std::string>()))).second)
                 throw std::invalid_argument("duplicate action layout state permission");
         }
     }
     for (const auto & access : layout.at("state_accesses").get_ref<const nlohmann::json::array_t &>()) {
         const auto found = declared.find(identity(access.at("state_slot")));
-        const auto kind = state_access(access.at("kind").get<std::string>());
+        const auto kind = prologue::unwrap_or_throw(state_access(access.at("kind").get<std::string>()));
         if (found == declared.end() || access.at("permission") != state_access_name(kind) || !found->second.contains(kind))
             throw DiagnosticError({ErrorCode::invalid_reference, "/layouts/state_accesses",
                                    "undeclared or unauthorized action layout state access"});
@@ -204,7 +206,7 @@ std::optional<std::size_t> boundary(const CoarseGraph & graph, const nlohmann::j
         throw std::invalid_argument("execution boundary requires a named port or a semantic resource interface");
     std::optional<std::size_t> resource;
     if (identity.contains("port")) {
-        const auto & port = root.port(identity.at("port").get<std::string>(), direction_kind(identity.at("direction").get<std::string>()));
+        const auto & port = (*prologue::unwrap_or_throw(root.port(identity.at("port").get<std::string>(), prologue::unwrap_or_throw(direction_kind(identity.at("direction").get<std::string>())))));
         if (!selector.contains("resource")) return port.event;
         resource = graph.events[port.event].resource;
     }
@@ -221,7 +223,7 @@ std::optional<std::size_t> boundary(const CoarseGraph & graph, const nlohmann::j
         const auto & descriptor = graph.resources[index];
         const bool matches =
             resource ? *resource == index
-                     : descriptor.kind == resource_kind(identity.at("kind").get<std::string>()) && descriptor.role == identity.at("role").get<std::string>();
+                     : descriptor.kind == prologue::unwrap_or_throw(resource_kind(identity.at("kind").get<std::string>())) && descriptor.role == identity.at("role").get<std::string>();
         if (!matches) continue;
         if (result) throw std::invalid_argument("execution resource tail has an ambiguous semantic interface");
         result = port.event;
@@ -292,7 +294,7 @@ void bind_host_tails(const CoarseGraph & graph, const nlohmann::json & observed,
 
 GraphTiming InvocationInput::timing(const CoarseGraph & graph, ExecutionObserver * observer) const {
     if (layouts) {
-        const auto layout = graph.action_layout();
+        const auto layout = prologue::unwrap_or_throw(graph.action_layout());
         if (layout.identity == layouts->at(record.at("layout").get<std::size_t>()).at("identity")) return measured_timing(graph, layout, record);
         if (!record.contains("boundaries")) {
             if (observer) observer->rejected_layout(graph, position.group, position.step);
@@ -309,7 +311,7 @@ GraphTiming InvocationInput::timing(const CoarseGraph & graph, ExecutionObserver
         if (!selectors.insert(selector).second) throw std::invalid_argument("execution input repeats a boundary selector");
         if (layouts && (!selector.contains("port") || selector.at("port").get_ref<const std::string &>().starts_with("resource.")))
             throw std::invalid_argument("different action layouts require semantic port timing");
-        if (selector.contains("port")) names.emplace(selector.at("port").get<std::string>(), direction_kind(selector.at("direction").get<std::string>()));
+        if (selector.contains("port")) names.emplace(selector.at("port").get<std::string>(), prologue::unwrap_or_throw(direction_kind(selector.at("direction").get<std::string>())));
 
         const auto value = window(condition.at("window"));
         const auto event = boundary(graph, selector);

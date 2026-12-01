@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <cstdint>
 #include <initializer_list>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -24,13 +26,25 @@ inline constexpr std::size_t max_json_bytes = 64 * 1024 * 1024;
 inline constexpr std::size_t max_json_depth = 128;
 inline constexpr std::size_t max_json_nodes = 1'000'000;
 
+inline std::string append_json_pointer(std::string_view base, std::string_view token) {
+    std::string pointer(base);
+    pointer += '/';
+    for (char ch : token) {
+        if (ch == '~') pointer += "~0";
+        else if (ch == '/') pointer += "~1";
+        else pointer += ch;
+    }
+    return pointer;
+}
+
 template<class Object>
-void require_fields(const Object & fields, std::initializer_list<std::string_view> allowed, std::string_view pointer) {
+[[nodiscard]] Result<void> require_fields(const Object & fields, std::initializer_list<std::string_view> allowed, std::string_view pointer) {
     for (const auto & [name, _] : fields) {
         bool known = false;
         for (const auto field : allowed) known |= name == field;
-        if (!known) throw DiagnosticError({ErrorCode::invalid_value, std::string(pointer) + "/" + name, "unknown field"});
+        if (!known) return invalid_value("unknown field", append_json_pointer(pointer, name));
     }
+    return {};
 }
 
 struct StructuredValue {
@@ -43,8 +57,19 @@ struct StructuredValue {
     StructuredValue() = default;
     StructuredValue(std::nullptr_t) {}
     StructuredValue(bool input) : value(input) {}
-    template<std::integral Integer> requires (!std::same_as<Integer, bool>)
-    StructuredValue(Integer input) : value(integer(input)) {}
+    template<std::integral Integer>
+        requires (!std::same_as<Integer, bool> && std::numeric_limits<Integer>::digits <= 63)
+    StructuredValue(Integer input) : value(static_cast<std::int64_t>(input)) {}
+
+    template<std::unsigned_integral Integer> requires (std::numeric_limits<Integer>::digits > 63)
+    StructuredValue(Integer) = delete;
+
+    template<std::unsigned_integral Integer> requires (!std::same_as<Integer, bool>)
+    [[nodiscard]] static Result<StructuredValue> checked_integer(Integer input, std::string pointer = {}) {
+        if (!std::in_range<std::int64_t>(input))
+            return std::unexpected(Diagnostic{ErrorCode::overflow, std::move(pointer), "JSON integer exceeds int64"});
+        return StructuredValue(static_cast<std::int64_t>(input));
+    }
     StructuredValue(double input) : value(input) {}
     StructuredValue(std::string input) : value(std::move(input)) {}
     StructuredValue(std::string_view input) : value(std::string(input)) {}
@@ -101,22 +126,15 @@ struct StructuredValue {
     StructuredValue & at(std::size_t index) { return elements().at(index); }
     const StructuredValue & at(std::size_t index) const { return elements().at(index); }
 
-    template<class T>
+    template<class T> requires (!std::integral<T> || std::same_as<T, bool> || std::same_as<T, std::int64_t>)
     T get() const {
         if constexpr (std::same_as<T, StructuredValue>) return *this;
         else if constexpr (std::same_as<T, bool> || std::same_as<T, std::string>) {
             return std::get<T>(value);
         } else if constexpr (std::same_as<T, double>) {
-            if (const auto * real = std::get_if<double>(&value)) return *real;
-            const auto stored = std::get<std::int64_t>(value);
-            const auto converted = static_cast<double>(stored);
-            if (converted >= 0x1p63 || static_cast<std::int64_t>(converted) != stored)
-                throw std::out_of_range("JSON integer not exactly representable as binary64");
-            return converted;
+            return std::get<double>(value);
         } else if constexpr (std::integral<T>) {
-            const auto stored = std::get<std::int64_t>(value);
-            if (!std::in_range<T>(stored)) throw std::out_of_range("JSON integer out of range");
-            return static_cast<T>(stored);
+            return std::get<std::int64_t>(value);
         } else if constexpr (requires { typename T::mapped_type; }) {
             T result;
             for (const auto & [key, entry] : members()) result.emplace(key, entry.get<typename T::mapped_type>());
@@ -150,29 +168,140 @@ struct StructuredValue {
     Array::const_iterator begin() const { return elements().begin(); }
     Array::const_iterator end() const { return elements().end(); }
 
-private:
-    template<std::integral Integer>
-    static std::int64_t integer(Integer input) {
-        if (!std::in_range<std::int64_t>(input)) throw std::out_of_range("JSON integer out of int64 range");
-        return static_cast<std::int64_t>(input);
-    }
 };
 
-inline std::int64_t read_integer(const StructuredValue & value, std::string_view name) {
-    if (const auto * number = std::get_if<std::int64_t>(&value.value)) return *number;
-    throw std::invalid_argument("expected int64: " + std::string(name));
+// For table ordinals already bounded by a validated wire integer or an allocated table.
+constexpr std::int64_t wire_ordinal(std::size_t value) noexcept {
+    return static_cast<std::int64_t>(value);
 }
 
-inline std::int64_t read_nonnegative_integer(const StructuredValue & value, std::string_view name) {
-    const auto number = read_integer(value, name);
-    if (number < 0) throw std::invalid_argument("expected nonnegative int64: " + std::string(name));
-    return number;
+inline StructuredValue wire_ordinals(std::span<const std::size_t> values) {
+    StructuredValue::Array items;
+    items.reserve(values.size());
+    for (const auto ordinal : values) items.emplace_back(wire_ordinal(ordinal));
+    return items;
 }
+
+inline StructuredValue without_fields(const StructuredValue & value, std::initializer_list<std::string_view> excluded) {
+    StructuredValue::SortedObject projected;
+    for (const auto & [key, row] : value.members())
+        if (std::ranges::find(excluded, key) == excluded.end()) projected.emplace(key, row);
+    return projected;
+}
+
+class JsonCursor {
+public:
+    explicit JsonCursor(const StructuredValue & value, std::string pointer = {})
+        : value_(&value), pointer_(std::move(pointer)) {}
+    JsonCursor(const StructuredValue &&, std::string = {}) = delete;
+
+    [[nodiscard]] Result<JsonCursor> field(std::string_view key) const;
+    [[nodiscard]] Result<std::optional<JsonCursor>> optional_field(std::string_view key) const;
+    [[nodiscard]] Result<JsonCursor> element(std::size_t index) const;
+
+    template<class T>
+    [[nodiscard]] Result<const T *> as() const {
+        if (const auto * value = std::get_if<T>(&value_->value)) return value;
+        return std::unexpected(Diagnostic{ErrorCode::invalid_value, pointer_, "unexpected JSON type"});
+    }
+
+    template<class T>
+    [[nodiscard]] Result<const T *> as(std::string_view key) const {
+        return field(key).and_then([](const JsonCursor & node) { return node.as<T>(); });
+    }
+
+    template<class T>
+    [[nodiscard]] Result<T> read() const {
+        if constexpr (std::same_as<T, StructuredValue>) return *value_;
+        else if constexpr (std::same_as<T, bool> || std::same_as<T, std::string>) {
+            return as<T>().transform([](const T * field) { return *field; });
+        } else if constexpr (std::same_as<T, double>) {
+            if (const auto * real = std::get_if<double>(&value_->value)) return *real;
+            auto number = as<std::int64_t>();
+            if (!number) return std::unexpected(std::move(number.error()));
+            const auto converted = static_cast<double>(**number);
+            if (converted >= 0x1p63 || static_cast<std::int64_t>(converted) != **number)
+                return invalid_value("JSON integer not exactly representable as binary64", pointer_);
+            return converted;
+        } else if constexpr (std::integral<T>) {
+            auto number = as<std::int64_t>();
+            if (!number) return std::unexpected(std::move(number.error()));
+            if (!std::in_range<T>(**number)) return invalid_value("JSON integer out of range", pointer_);
+            return static_cast<T>(**number);
+        } else if constexpr (requires { typename T::mapped_type; }) {
+            const auto fields = as<StructuredValue::SortedObject>();
+            if (!fields) return std::unexpected(fields.error());
+            T result;
+            for (const auto & [key, value] : **fields) {
+                auto field = JsonCursor(value, append_json_pointer(pointer_, key)).read<typename T::mapped_type>();
+                if (!field) return std::unexpected(std::move(field.error()));
+                result.emplace(key, *std::move(field));
+            }
+            return result;
+        } else {
+            const auto items = as<StructuredValue::Array>();
+            if (!items) return std::unexpected(items.error());
+            T result;
+            if constexpr (requires { result.reserve((**items).size()); }) result.reserve((**items).size());
+            for (std::size_t i = 0; i < (**items).size(); ++i) {
+                auto item = JsonCursor((**items)[i], append_json_pointer(pointer_, std::to_string(i))).read<typename T::value_type>();
+                if (!item) return std::unexpected(std::move(item.error()));
+                if constexpr (requires { result.push_back(*std::move(item)); }) result.push_back(*std::move(item));
+                else if (!result.emplace(*std::move(item)).second)
+                    return std::unexpected(Diagnostic{ErrorCode::conflict, append_json_pointer(pointer_, std::to_string(i)), "duplicate set element"});
+            }
+            return result;
+        }
+    }
+
+    template<class T>
+    [[nodiscard]] Result<T> read(std::string_view key) const {
+        auto node = field(key);
+        if (!node) return std::unexpected(std::move(node.error()));
+        return node->read<T>();
+    }
+
+    template<class T>
+    [[nodiscard]] Result<T> read_or(std::string_view key, T fallback) const {
+        return optional_field(key).and_then([&](const std::optional<JsonCursor> & node) -> Result<T> {
+            if (node) return node->read<T>();
+            return std::move(fallback);
+        });
+    }
+
+    const StructuredValue & value() const noexcept { return *value_; }
+    std::string pointer() const { return pointer_; }
+
+private:
+    const StructuredValue * value_;
+    std::string pointer_;
+};
+
+extern template Result<bool> JsonCursor::read<bool>() const;
+extern template Result<std::int64_t> JsonCursor::read<std::int64_t>() const;
+extern template Result<std::size_t> JsonCursor::read<std::size_t>() const;
+extern template Result<double> JsonCursor::read<double>() const;
+extern template Result<std::string> JsonCursor::read<std::string>() const;
+extern template Result<std::vector<std::string>> JsonCursor::read<std::vector<std::string>>() const;
+extern template Result<std::vector<std::size_t>> JsonCursor::read<std::vector<std::size_t>>() const;
+extern template Result<std::set<std::string>> JsonCursor::read<std::set<std::string>>() const;
+extern template Result<std::set<std::size_t>> JsonCursor::read<std::set<std::size_t>>() const;
+extern template Result<std::map<std::string, std::int64_t>> JsonCursor::read<std::map<std::string, std::int64_t>>() const;
+extern template Result<bool> JsonCursor::read<bool>(std::string_view) const;
+extern template Result<std::int64_t> JsonCursor::read<std::int64_t>(std::string_view) const;
+extern template Result<std::size_t> JsonCursor::read<std::size_t>(std::string_view) const;
+extern template Result<double> JsonCursor::read<double>(std::string_view) const;
+extern template Result<std::string> JsonCursor::read<std::string>(std::string_view) const;
+extern template Result<std::vector<std::string>> JsonCursor::read<std::vector<std::string>>(std::string_view) const;
+extern template Result<std::vector<std::size_t>> JsonCursor::read<std::vector<std::size_t>>(std::string_view) const;
+extern template Result<std::set<std::string>> JsonCursor::read<std::set<std::string>>(std::string_view) const;
+extern template Result<std::set<std::size_t>> JsonCursor::read<std::set<std::size_t>>(std::string_view) const;
+extern template Result<std::map<std::string, std::int64_t>> JsonCursor::read<std::map<std::string, std::int64_t>>(std::string_view) const;
 
 class JsonDocument {
 public:
-    static Result<JsonDocument> parse(std::string_view input);
-    static Result<JsonDocument> read(const std::filesystem::path & path);
+    [[nodiscard]] static Result<JsonDocument> parse(std::string_view input);
+    [[nodiscard]] static Result<JsonDocument> read(const std::filesystem::path & path);
     JsonDocument(JsonDocument &&) = default;
     JsonDocument & operator=(JsonDocument &&) = default;
 
@@ -183,6 +312,24 @@ private:
     std::unique_ptr<StructuredValue> root_;
 };
 
+template<class Reader>
+auto parse_field(const JsonCursor & owner, std::string_view name, Reader read) {
+    return owner.field(name).and_then([&](const JsonCursor & field) { return read(field.value()); });
+}
+
+template<class T, class Reader>
+[[nodiscard]] Result<void> read_rows(const JsonCursor & owner, std::string_view name, std::vector<T> & result, Reader read) {
+    const auto rows = owner.as<StructuredValue::Array>(name);
+    if (!rows) return std::unexpected(rows.error());
+    result.reserve((**rows).size());
+    for (const auto & row : **rows) {
+        auto parsed = read(row);
+        if (!parsed) return std::unexpected(std::move(parsed.error()));
+        result.push_back(*std::move(parsed));
+    }
+    return {};
+}
+
 const StructuredValue & root_view(const JsonDocument & document) noexcept;
 const StructuredValue & root_view(JsonDocument &&) = delete;
 const StructuredValue & root_view(const JsonDocument &&) = delete;
@@ -190,9 +337,9 @@ const StructuredValue & root_view(const JsonDocument &&) = delete;
 enum class DigestDomain { template_definition, template_frame, interface, layout, action, primitive, work,
                           manifest, release, build_step, shared };
 
-Result<std::string> wire_json(const StructuredValue & value);
-Result<std::string> canonical_utf8(const StructuredValue & value);
-Result<std::string> content_id(DigestDomain domain, const StructuredValue & value);
-Result<void> validate_release(const StructuredValue & release, std::span<const std::string> capture_ids);
+[[nodiscard]] Result<std::string> wire_json(const StructuredValue & value);
+[[nodiscard]] Result<std::string> canonical_utf8(const StructuredValue & value);
+[[nodiscard]] Result<std::string> content_id(DigestDomain domain, const StructuredValue & value);
+[[nodiscard]] Result<void> validate_release(const StructuredValue & release, std::span<const std::string> capture_ids);
 
 } // namespace prologue

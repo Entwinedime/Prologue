@@ -2,14 +2,33 @@
 
 import json
 from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
 
 from prologue.common.io import read_jsonl
+from prologue.common.schema import JsonValue, NonEmptyStr, NonNegInt, parse_as
 from prologue.verification.core.action_identity import ActionIdentity
 from prologue.verification.core.action_order import ActionBoundaries
 from prologue.verification.core.graph_contents import GraphContents
 from prologue.verification.core.graph_ids import root_scope
 from prologue.verification.core.native_case import NativeCase
-from prologue.verification.engine import CausalIndex
+from prologue.verification.engine import CausalIndex, require_graph, require_object
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _LocalSummary:
+    kind: Literal["local_summary"]
+    attempted: NonNegInt
+    built: NonNegInt
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _LocalGraph:
+    kind: Literal["local_graph"]
+    source_scope: NonNegInt
+    graph: Mapping[str, JsonValue] | None = None
+    error: JsonValue = None
 
 
 class LocalActionComparison:
@@ -87,27 +106,30 @@ class LocalComparison(LocalActionComparison):
         super().__init__()
         self.capture, self.graphs, self.expanded, self.output = capture, graphs, expanded, output
 
-    def worker(self, case, rank):
+    def worker(self, case: NativeCase, rank: int) -> None:
         expected = case.sources[rank][2]
         seen, built, summary = set(), 0, None
-        for record in read_jsonl(self.expanded / f"rank-{rank}.jsonl"):
+        for index, record in enumerate(read_jsonl(self.expanded / f"rank-{rank}.jsonl")):
+            at = f"/{index}"
+            record_kind = require_object(record, at).get("kind")
+            parse_as(NonEmptyStr, record_kind, at + "/kind")
             if summary is not None:
                 raise ValueError("local graph output continues after its summary")
 
-            if record["kind"] == "local_summary":
-                summary = record
+            if record_kind == "local_summary":
+                summary = parse_as(_LocalSummary, record, at, allow_extra=True)
                 continue
-            scope = record["source_scope"]
-
-            if record["kind"] != "local_graph" or type(scope) is not int or scope not in expected or scope in seen:
+            row = parse_as(_LocalGraph, record, at, allow_extra=True)
+            scope = row.source_scope
+            if scope not in expected or scope in seen:
                 raise ValueError("local output has an unknown or duplicate action")
             seen.add(scope)
-            if "error" in record:
+            if row.error is not None:
                 self.finding("generation", rank, scope, {"reason": record["error"]})
                 continue
 
             built += 1
-            graph = record["graph"]
+            graph = require_graph(record.get("graph"), at + "/graph", evidence=False)
             supplied = case.sources[rank][0].scope_by_id[scope]
             group = case.groups[rank]
 
@@ -119,7 +141,7 @@ class LocalComparison(LocalActionComparison):
 
             self.compare(case, rank, scope, graph)
 
-        if summary is None or summary["attempted"] != len(seen) or summary["built"] != built or seen != expected.keys():
+        if summary is None or summary.attempted != len(seen) or summary.built != built or seen != expected.keys():
             raise ValueError("local output is incomplete or omits actual actions")
         self.counts["given_actions"] += len(seen)
         self.counts["built_actions"] += built
@@ -138,7 +160,7 @@ class LocalComparison(LocalActionComparison):
             for rank in sorted(case.observed_roles):
                 try:
                     self.worker(case, rank)
-                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                except (OSError, ValueError) as error:
                     self.finding("output_evidence", rank, None, {"reason": str(error)})
 
             issues = self.counts.keys() - {
@@ -148,7 +170,7 @@ class LocalComparison(LocalActionComparison):
             report["status"] = (
                 "differences" if issues - {"output_evidence"} else "incomplete" if issues else "local_actions_matched"
             )
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        except (OSError, ValueError) as error:
             report["error"] = str(error)
 
         report.update(

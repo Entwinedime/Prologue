@@ -2,8 +2,12 @@
 
 import json
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import MAX_JSON_BYTES, canonical_utf8, decode_json, read_json, write_json
+from prologue.common.schema import NonEmptyStr, NonNegInt, parse_as
 
 
 class FindingLedger:
@@ -48,6 +52,73 @@ class FindingLedger:
         return {"status": status, "coverage": "partial" if partial else "checked_scope"}
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Resource:
+    id: NonNegInt
+    kind: NonEmptyStr
+    role: NonEmptyStr
+    serial: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Scope:
+    id: NonNegInt
+    parent: NonNegInt | None
+    role: NonEmptyStr
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Event:
+    id: NonNegInt
+    scope: NonNegInt
+    resource: NonNegInt
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Work:
+    scope: NonNegInt
+    resource: NonNegInt
+    start: NonNegInt
+    finish: NonNegInt
+
+
+def require_object(raw: object, pointer: str) -> dict:
+    if type(raw) is not dict:
+        raise ContractError(ErrorCode.INVALID_VALUE, "expected an evidence object", pointer)
+    return raw
+
+
+def _rows(document: dict, name: str, pointer: str) -> list:
+    raw = document.get(name)
+    if type(raw) is not list:
+        raise ContractError(ErrorCode.INVALID_VALUE, "expected an evidence array", f"{pointer}/{name}")
+    return raw
+
+
+def require_graph(raw: object, pointer: str = "", *, evidence: bool = True) -> dict:
+    graph = require_object(raw, pointer)
+    for name, shape in (("resources", _Resource), ("scopes", _Scope), ("events", _Event), ("work", _Work)):
+        for index, row in enumerate(_rows(graph, name, pointer)):
+            parse_as(shape, row, f"{pointer}/{name}/{index}", allow_extra=True)
+    _rows(graph, "edges", pointer)
+    require_object(graph.get("environment"), pointer + "/environment")
+    if evidence:
+        anchors = require_object(graph.get("evidence"), pointer + "/evidence")
+        for table in ("events", "work"):
+            _rows(anchors, table, pointer + "/evidence")
+    return graph
+
+
+def read_facts(raw: object) -> dict:
+    facts = require_object(raw, "")
+    environment = require_object(facts.get("environment"), "/environment")
+    require_object(environment.get("implementation"), "/environment/implementation")
+    for name in ("resources", "scopes", "spans", "dependencies"):
+        for index, row in enumerate(_rows(facts, name, "")):
+            require_object(row, f"/{name}/{index}")
+    return facts
+
+
 class TraceReader:
     """Read raw workers separately; decode complete predicted records in their declaration order."""
 
@@ -57,8 +128,14 @@ class TraceReader:
         self.terminal_records = 0
 
     @staticmethod
-    def worker(capture, graphs, rank):
-        return read_json(graphs / f"{rank}-graph.json"), read_json(capture / f"rank-{rank}.json")
+    def worker(capture: Path, graphs: Path, rank: int) -> tuple[dict, dict]:
+        graph = require_graph(read_json(graphs / f"{rank}-graph.json"))
+        raw = require_object(read_json(capture / f"rank-{rank}.json"), "")
+        environment = require_object(raw.get("environment"), "/environment")
+        implementation = require_object(environment.get("implementation"), "/environment/implementation")
+        revision = implementation.get("framework_revision")
+        parse_as(NonEmptyStr, revision, "/environment/implementation/framework_revision")
+        return graph, raw
 
     def __iter__(self):
         contexts = TraceContexts()

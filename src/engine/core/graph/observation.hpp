@@ -100,7 +100,7 @@ struct NativeMeasurements {
     std::int64_t window_end_ns;
     std::vector<std::vector<Coordinate>> coordinates;
 
-    std::optional<std::int64_t> time(std::size_t resource, NativeOrder order) const;
+    [[nodiscard]] Result<std::optional<std::int64_t>> time(std::size_t resource, NativeOrder order) const;
 };
 
 // The adapter summarizes native payload presence; no kernel graph or operator ownership table is required.
@@ -112,7 +112,7 @@ struct NativeObservation {
     std::vector<NativeDependency> dependencies;
     std::optional<NativeMeasurements> measurements;
 
-    static NativeObservation read(const StructuredValue & source);
+    [[nodiscard]] static Result<NativeObservation> read(const StructuredValue & source);
 };
 
 } // namespace prologue

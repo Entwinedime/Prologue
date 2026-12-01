@@ -14,8 +14,8 @@ public:
     static constexpr auto max_bytes = UINT64_MAX / 8;
     using Digest = std::array<std::uint8_t, 32>;
 
-    Result<void> update(std::string_view bytes);
-    Result<Digest> finalize();
+    [[nodiscard]] Result<void> update(std::string_view bytes);
+    [[nodiscard]] Result<Digest> finalize();
 
 private:
     void compress() noexcept;
@@ -30,6 +30,6 @@ private:
     bool finalized_ = false;
 };
 
-std::string sha256(std::string_view bytes);
+[[nodiscard]] Result<std::string> sha256(std::string_view bytes);
 
 } // namespace prologue

@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/legacy/json_io.hpp"
+#include "core/legacy/result_bridge.hpp"
 #include "adapters/registry.hpp"
 #include "adapters/sglang/contract.hpp"
 #include "core/graph/graph.hpp"
@@ -28,27 +29,29 @@ using prologue::read_json;
 class LocalGraphs {
 public:
     LocalGraphs(const prologue::Framework & adapter, const prologue::TemplateLibrary & library, prologue::StructuredValue environment)
-        : library_(library), selection_(library), environment_(std::make_shared<const prologue::StructuredValue>(std::move(environment))),
-          worker_(adapter.local_bindings(library, *environment_)) {}
+        : library_(library), selection_(prologue::unwrap_or_throw(prologue::TemplateSelection::build(library))),
+          environment_(std::make_shared<const prologue::StructuredValue>(std::move(environment))),
+          worker_(prologue::unwrap_or_throw(adapter.local_bindings(library, *environment_))) {}
 
     prologue::CoarseGraph build(const prologue::EntrySpecification & action, const prologue::Parameters & parameters,
                              const prologue::StructuredValue & work) const {
-        const auto states = worker_->state_inputs(work.get_or("bindings", prologue::StructuredValue::object()), work);
-        auto entry = selection_.select(action.action, action.condition, parameters, states, work);
+        const auto states = prologue::unwrap_or_throw(
+            worker_->state_inputs(work.get_or("bindings", prologue::StructuredValue::object()), work));
+        auto entry = prologue::unwrap_selection_or_throw(selection_.select_result(action.action, action.condition, parameters, states, work));
         auto graph_work = work;
-        worker_->bind(entry.frame, "local", graph_work);
+        prologue::unwrap_or_throw(worker_->bind(entry.frame, "local", graph_work));
         auto resources = library_.resources;
         for (auto & resource : resources) resource.rank = environment_->at("parallel").at("rank").get<std::int64_t>();
         prologue::GraphInvocation call{ parameters, resources, std::make_shared<const prologue::StructuredValue>(std::move(graph_work)),
                                       "local/" + std::to_string(action.scope), environment_, library_.domain, {} };
         if (!states.empty()) {
-            for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, states.at(name));
+            for (const auto & [name, state] : unwrap_or_throw(entry.frame.state_inputs())) call.state_inputs.emplace(name, states.at(name));
         }
         for (const auto & port : library_.definitions[entry.frame.definition]->ports) {
             if (port.use == prologue::PortUse::Signal) call.signals.emplace(port.name, call.identity + "/signal/" + port.name);
         }
         bind(entry.frame, call);
-        return library_.instantiate(entry, call);
+        return unwrap_or_throw(library_.instantiate(entry, call));
     }
 
 private:
@@ -79,9 +82,9 @@ int main(int argc, char ** argv) {
         if (argc == 4 && std::string_view(argv[1]) == "actions") {
             const auto file = prologue::JsonDocument::read(argv[2]);
             if (!file) throw prologue::DiagnosticError(file.error());
-            auto observed = prologue::CoarseGraph::read(root_view(*file));
-            const auto & adapter = prologue::framework(*observed.environment);
-            const auto declarations = adapter.describe(std::move(observed));
+            auto observed = prologue::unwrap_or_throw(prologue::CoarseGraph::read(root_view(*file)));
+            const auto & adapter = *prologue::unwrap_or_throw(prologue::framework(*observed.environment));
+            const auto declarations = prologue::unwrap_or_throw(adapter.describe(std::move(observed)));
             if (declarations.entries.empty()) throw std::invalid_argument("target contains no native actions");
             nlohmann::json actions = nlohmann::json::array();
             for (const auto & action : declarations.entries) {
@@ -108,31 +111,29 @@ int main(int argc, char ** argv) {
         std::map<std::size_t, prologue::TemplateLibrary> libraries;
         for (const auto & path : read_json(argv[2])) {
             const prologue::JsonFile file(path.get<std::string>());
-            libraries.emplace(libraries.size(), prologue::sglang::read_library(prologue::structured_json(root_view(file).materialize())));
+            libraries.emplace(libraries.size(), unwrap_selection_or_throw(prologue::sglang::read_library(prologue::structured_json(root_view(file).materialize()))));
         }
         if (libraries.empty()) throw std::invalid_argument("local expansion requires a primary source library");
 
         // Assemble the same source candidates as serving; the first library owns this worker's action interface.
-        const auto & adapter = prologue::framework(libraries);
-        adapter.link(libraries);
+        const auto & adapter = *prologue::unwrap_or_throw(prologue::framework(libraries));
+        prologue::unwrap_or_throw(adapter.link(libraries));
 
         const auto inputs = read_json(argv[3]);
         const auto & target = inputs.at("environment");
-        if (&adapter != &prologue::framework(prologue::structured_json(target))) throw std::invalid_argument("target and source libraries must use the same framework");
+        if (&adapter != prologue::unwrap_or_throw(prologue::framework(prologue::structured_json(target)))) throw std::invalid_argument("target and source libraries must use the same framework");
         const LocalGraphs graphs(adapter, libraries.at(0), target);
         prologue::Publication output(argv[4]);
         std::size_t built = 0;
         for (const auto & input : inputs.at("actions")) {
-            const prologue::EntrySpecification action{ input.at("scope").get<std::size_t>(), input.at("action"), input.at("condition") };
-            nlohmann::json record{ { "kind", "local_graph" }, { "source_scope", action.scope } };
+            nlohmann::json record{ { "kind", "local_graph" }, { "source_scope", nullptr } };
             try {
-
                 // Invocation inputs own the initialized environment, as in the formal execution trace.
+                const prologue::EntrySpecification action{
+                    input.at("scope").get<std::size_t>(), input.at("action"), input.at("condition") };
+                record["source_scope"] = action.scope;
                 record["graph"] = graphs.build(action, input.at("parameters").get<prologue::Parameters>(), input.at("work")).document(false);
                 ++built;
-            }
-            catch (const prologue::DiagnosticError &) {
-                throw;
             }
             catch (const std::exception & error) {
                 record["error"] = error.what();

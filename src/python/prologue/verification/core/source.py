@@ -3,7 +3,9 @@
 import json
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from gc import disable
 from heapq import heappop, heappush
 from multiprocessing import get_context
@@ -12,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 from prologue.common.cost import whole_span_ranges
 from prologue.common.io import DigestDomain, canonical_utf8, content_id, read_json
+from prologue.common.schema import JsonValue, NonEmptyStr, NonNegInt, Sha256Hex, parse_as, to_wire
 from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.libraries.release import asset_path, template_projection
 from prologue.host.libraries.templates import TemplatePublication
@@ -21,11 +24,27 @@ from prologue.verification.core.actions import ActionScopes
 from prologue.verification.core.adapters import device_effects, stream_declarations
 from prologue.verification.core.graph_ids import id_index
 from prologue.verification.core.native_case import NativeCase
-from prologue.verification.engine import FindingLedger, ReportBuilder
+from prologue.verification.engine import FindingLedger, ReportBuilder, TraceReader, read_facts
+
+_Object = Mapping[str, JsonValue]
 
 
-def read_graph(path):
-    return read_json(path)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Receipt:
+    assets: Mapping[NonEmptyStr, Sha256Hex]
+    rule: NonEmptyStr
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Product:
+    native_recordings: tuple[NonEmptyStr, ...]
+    acquisition_rule: NonEmptyStr
+    participants: tuple[_Object, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Rank:
+    rank: NonNegInt
 
 
 class SourceEvidence:
@@ -439,7 +458,7 @@ class SourceEvidence:
 
 
 def template_matches(catalog, shard, observed):
-    if "manifest" in shard and catalog.read_manifest(shard) != observed:
+    if shard.manifest is not None and catalog.read_manifest(shard.manifest) != observed:
         return False
     observed = template_projection(observed)
     body = catalog.read_shard(shard)
@@ -449,7 +468,7 @@ def template_matches(catalog, shard, observed):
     indexed = {definition.pop("id"): definition for definition in definitions}
     header_body = {key: value for key, value in observed.items() if key != "definitions"}
     return (len(indexed) == len(definitions) and indexed == dict(enumerate(observed["definitions"]))
-            and (body | shard["header"]) == header_body)
+            and (body | shard.header.document()) == header_body)
 
 
 class LocalTemplateEvidence:
@@ -458,45 +477,50 @@ class LocalTemplateEvidence:
     def __init__(self, recording, release, model, resources):
         self.recording, self.release, self.model, self.resources = recording, release, model, resources
 
-    def inspect(self, scratch):
+    def inspect(self, scratch: Path) -> int:
         recording = self.recording
         catalog = self.release.templates
         observation = catalog.observations.get(recording.attempt_id)
-        if observation is None or observation["deployment"] != recording.inputs["deployment"]:
+        if observation is None or to_wire(observation.deployment) != recording.inputs["deployment"]:
             raise ValueError("released fragments do not belong to this native cut")
 
-        shards = observation["shards"]
+        shards = observation.shards
         if not shards:
             raise ValueError("native cut has no released fragments")
-        needed = {shard["product"].partition("-")[0] for shard in shards}
+        needed = {parse_as(NonEmptyStr, shard.product, f"/shards/{index}/product").partition("-")[0]
+                  for index, shard in enumerate(shards)}
         products = {}
-        for name, digest in recording.receipt["assets"].items():
+        receipt = parse_as(_Receipt, recording.receipt, allow_extra=True)
+        for name, digest in receipt.assets.items():
             identity = content_id(DigestDomain.BUILD_STEP, [recording.attempt_id, name])
             if identity not in needed:
                 continue
             product = read_json(asset_path(recording.session, name))
+            parsed = parse_as(_Product, product, allow_extra=True)
             if (content_id(DigestDomain.BUILD_STEP, product) != digest
-                    or recording.attempt_id not in product["native_recordings"]
-                    or product["acquisition_rule"] != recording.receipt["rule"]):
+                    or recording.attempt_id not in parsed.native_recordings
+                    or parsed.acquisition_rule != receipt.rule):
                 raise ValueError(f"qualified local product changed: {name}")
 
-            if "participants" in product:
-                for worker in product["participants"]:
-                    rank = worker["environment"]["parallel"]["rank"]
-                    products[f"{identity}-{rank}"] = worker
+            if parsed.participants is not None:
+                for index, worker in enumerate(parsed.participants):
+                    at = f"/participants/{index}/environment"
+                    environment = parse_as(_Object, worker.get("environment"), at)
+                    rank = parse_as(_Rank, environment.get("parallel"), at + "/parallel", allow_extra=True).rank
+                    products[f"{identity}-{rank}"] = product["participants"][index]
             else:
                 products[identity] = product
 
         for shard in shards:
-            identity = shard["product"]
+            identity = shard.product
             if identity not in products:
                 raise ValueError(f"template has no qualified local product: {identity}")
             facts = products[identity]
             template = TemplatePublication.compile(self.model, scratch, identity, facts, self.resources)
-            sampling = read_json(asset_path(catalog.directory, shard["sampling"])) if "sampling" in shard else None
-            initial = shard.get("initialization", {})
+            sampling = read_json(asset_path(catalog.directory, shard.sampling)) if shard.sampling is not None else None
+            initial = to_wire(shard.initialization) or {}
             if (not template_matches(catalog, shard, template) or sampling != facts.get("sampling")
-                    or any(facts[key] != value for key, value in initial.items())):
+                    or any(facts.get(key) != value for key, value in initial.items())):
                 raise ValueError(f"released template differs from its qualified local product: {identity}")
 
         return len(shards)
@@ -507,7 +531,7 @@ class LocalTemplateEvidence:
         try:
             with TemporaryDirectory(dir=output) as temporary:
                 result.update(status="matched", checked_fragments=self.inspect(Path(temporary)))
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError) as error:
             result.update(status="unverified", error=str(error))
 
         matched = result["status"] == "matched"
@@ -533,18 +557,18 @@ class ProductionEvidence:
         observation = catalog.observations.get(recording.attempt_id)
         result = {"recording": recording.attempt_id, "checked_workers": 0}
 
-        if observation is None or observation["deployment"] != recording.inputs["deployment"]:
+        if observation is None or to_wire(observation.deployment) != recording.inputs["deployment"]:
             return result | {"status": "recording_mismatch"}
 
         production = self.production.resolve(strict=True)
         paths = read_json(production / "result.json")["templates"]
-        if len(paths) != len(observation["shards"]):
+        if len(paths) != len(observation.shards):
             return result | {"status": "worker_count_mismatch"}
 
-        for name, shard in zip(paths, observation["shards"], strict=True):
+        for name, shard in zip(paths, observation.shards, strict=True):
             native = read_json(asset_path(production, name))
             if not template_matches(catalog, shard, native):
-                return result | {"status": "template_mismatch", "body": shard["body"]}
+                return result | {"status": "template_mismatch", "body": shard.body}
 
             result["checked_workers"] += 1
 
@@ -596,14 +620,14 @@ class ProductionEvidence:
     def unverified_rank(error):
         return {"mapping": "unverified", "timing": {"status": "unverified"}, "error": str(error)}
 
-    def read_worker(self, native_case, rank):
-        return read_graph(native_case.graphs / f"{rank}-graph.json"), read_json(self.capture / f"rank-{rank}.json")
+    def read_worker(self, native_case: NativeCase, rank: int) -> tuple[dict, dict]:
+        return TraceReader.worker(self.capture, native_case.graphs, rank)
 
     def inspect_rank(self, native_case, rank, retain_measurements=None):
         try:
-            facts = read_graph(native_case.graphs / f"{rank}-facts.json")
+            facts = read_facts(read_json(native_case.graphs / f"{rank}-facts.json"))
             return self.observe_rank(native_case, rank, facts, retain_measurements)
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        except (OSError, ValueError) as error:
             return self.unverified_rank(error), None
 
     def inspect_worker(self, rank, selection, keep_clocks):
@@ -621,7 +645,7 @@ class ProductionEvidence:
             try:
                 observed = native_case.rank_structure(rank, *self.read_worker(native_case, rank))
                 native_case.record_rank(rank, observed)
-            except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            except (OSError, ValueError) as error:
                 errors[rank] = self.unverified_rank(error)
         return errors
 
@@ -656,7 +680,7 @@ class ProductionEvidence:
             if observed is not None and retain_measurements is None:
                 try:
                     native_case.record_rank(rank, observed)
-                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                except (OSError, ValueError) as error:
                     report = self.unverified_rank(error)
 
             reports.append({"rank": rank, **report})
@@ -680,7 +704,7 @@ class ProductionEvidence:
         try:
             native_case.finish()
             return native_case.report(self.details)
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        except (OSError, ValueError) as error:
             return {"status": "unverified", "error": str(error)}
 
     def inspect(self, *, retain_measurements=None, keep_clocks=True):

@@ -2,16 +2,16 @@
 
 from prologue.integrations.bindings import route
 
-_activation_failure = None
+_activation_failure: BaseException | None = None
 
 
-def deactivate(error):
+def deactivate(error: BaseException) -> None:
     global _activation_failure
     if _activation_failure is None:
-        _activation_failure = str(error)
+        _activation_failure = error
 
 
-def activation_failure():
+def activation_failure() -> BaseException | None:
     return _activation_failure
 
 

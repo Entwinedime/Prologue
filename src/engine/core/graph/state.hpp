@@ -17,7 +17,7 @@
 namespace prologue {
 
 enum class StateAccess { Read, Write };
-StateAccess state_access(std::string_view name);
+[[nodiscard]] Result<StateAccess> state_access(std::string_view name);
 std::string_view state_access_name(StateAccess access);
 
 struct StateSlot {
@@ -26,8 +26,10 @@ struct StateSlot {
     std::string slot_name;
     std::set<StateAccess> permissions;
 
-    static StateSlot read(const StructuredValue & source);
+    [[nodiscard]] static Result<StateSlot> read(const StructuredValue & source);
     StructuredValue document() const;
+    StructuredValue slot_document() const;
+    bool operator==(const StateSlot &) const = default;
 };
 
 struct TokenRegion {
@@ -35,7 +37,7 @@ struct TokenRegion {
     std::int64_t begin;
     std::int64_t end;
 
-    static TokenRegion read(const StructuredValue & source);
+    [[nodiscard]] static Result<TokenRegion> read(const StructuredValue & source);
     StructuredValue document() const;
     bool operator==(const TokenRegion &) const = default;
 };
@@ -45,9 +47,10 @@ struct TokenRangeRule {
     Expression begin;
     Expression end;
 
-    static TokenRangeRule read(const StructuredValue & source);
+    [[nodiscard]] static Result<TokenRangeRule> read(const StructuredValue & source);
     StructuredValue document() const;
-    std::vector<TokenRegion> evaluate(const StructuredValue & work) const;
+    [[nodiscard]] Result<std::vector<TokenRegion>> evaluate(const StructuredValue & work) const;
+    bool operator==(const TokenRangeRule &) const = default;
 };
 
 // Each member contributes a slice of its own table row to the output's leading dimension.
@@ -57,9 +60,10 @@ struct RowPacking {
     Expression row_extent;
     TokenRangeRule range;
 
-    static RowPacking read(const StructuredValue & source);
+    [[nodiscard]] static Result<RowPacking> read(const StructuredValue & source);
     StructuredValue document(const std::map<std::string, Expression> & arguments = {}) const;
-    StructuredValue bind(const StructuredValue & work, const Parameters & parameters, const std::vector<std::int64_t> & shape) const;
+    [[nodiscard]] Result<StructuredValue> bind(const StructuredValue & work, const Parameters & parameters, const std::vector<std::int64_t> & shape) const;
+    bool operator==(const RowPacking &) const = default;
 };
 
 // The caller owns the table and destination; each child sees one admitted row and produces one slice.
@@ -70,12 +74,13 @@ struct RowCall {
     std::string destination_port;
     std::size_t packing_depth = 1;
 
-    static RowCall read(const StructuredValue & source);
+    [[nodiscard]] static Result<RowCall> read(const StructuredValue & source);
     StructuredValue document() const;
+    bool operator==(const RowCall &) const = default;
 };
 
-std::span<const StructuredValue> admitted_members(const StructuredValue & work);
-Parameters member_parameters(const StructuredValue & member);
+[[nodiscard]] Result<std::span<const StructuredValue>> admitted_members(const StructuredValue & work);
+[[nodiscard]] Result<Parameters> member_parameters(const StructuredValue & member, std::string pointer = "/work/members");
 
 // A token's K/V payload is one logical row; transfers may populate only part of it.
 struct KvSlice {
@@ -83,11 +88,11 @@ struct KvSlice {
     std::int64_t begin;
     std::int64_t end;
 
-    static KvSlice read(const StructuredValue & source);
+    [[nodiscard]] static Result<KvSlice> read(const StructuredValue & source);
     StructuredValue document() const;
-    void validate() const;
-    std::vector<std::pair<std::int64_t, std::int64_t>> ranges(std::int64_t token_begin, std::int64_t token_end) const;
-    bool operator==(const KvSlice &) const = default;
+    [[nodiscard]] Result<void> validate() const;
+    [[nodiscard]] Result<std::vector<std::pair<std::int64_t, std::int64_t>>> ranges(std::int64_t token_begin, std::int64_t token_end) const;
+    auto operator<=>(const KvSlice &) const = default;
 };
 
 struct KvAccess {
@@ -98,7 +103,7 @@ struct KvAccess {
     std::vector<TokenRegion> regions;
     std::optional<TokenRangeRule> rule;
 
-    static KvAccess read(const StructuredValue & source);
+    [[nodiscard]] static Result<KvAccess> read(const StructuredValue & source);
     StructuredValue document() const;
 };
 
@@ -113,7 +118,7 @@ struct SlotAccess {
     // Replicas of one request-scoped publication may write concurrently; different publications remain ordered.
     std::string publication;
 
-    static SlotAccess read(const StructuredValue & source);
+    [[nodiscard]] static Result<SlotAccess> read(const StructuredValue & source);
     StructuredValue document() const;
 };
 

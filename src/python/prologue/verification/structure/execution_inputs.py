@@ -2,12 +2,62 @@
 
 import json
 from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import DigestDomain, content_id, read_json, write_json
+from prologue.common.schema import JsonValue, NonEmptyStr, NonNegInt, Sha256Hex, child_pointer, parse_as
 from prologue.verification.core.ingress import IngressEvidence
 from prologue.verification.core.native_case import NativeCase
 from prologue.verification.core.source_clock import ClockRealization
-from prologue.verification.engine import ContextValues
+from prologue.verification.engine import ContextValues, require_object
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _EventBinding:
+    event_slot: NonNegInt
+    event_id: NonNegInt
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WorkEndpoints:
+    start_event_slot: NonNegInt
+    finish_event_slot: NonNegInt
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Layout:
+    layout_id: Sha256Hex
+    action_kind: NonEmptyStr
+    identity: Mapping[str, JsonValue]
+    event_bindings: tuple[_EventBinding, ...]
+
+
+def _read_layouts(path: Path) -> dict:
+    layouts = require_object(read_json(path), "")
+    for name, raw in layouts.items():
+        at = child_pointer("", name)
+        layout = parse_as(_Layout, raw, at, allow_extra=True)
+        count = len(layout.event_bindings)
+        for index, binding in enumerate(layout.event_bindings):
+            if binding.event_slot != index:
+                raise ContractError(ErrorCode.INVALID_VALUE, "expected dense event slots",
+                                    f"{at}/event_bindings/{index}")
+        actions = parse_as(tuple[Mapping[str, JsonValue], ...], layout.identity.get("actions"),
+                           f"{at}/identity/actions")
+        if not actions:
+            raise ContractError(ErrorCode.INVALID_VALUE, "expected a root action", f"{at}/identity/actions")
+        parse_as(NonEmptyStr, actions[0].get("action_kind"), f"{at}/identity/actions/0/action_kind")
+        intervals = parse_as(tuple[Mapping[str, JsonValue], ...], layout.identity.get("work"), f"{at}/identity/work")
+        for index, interval in enumerate(intervals):
+            pointer = f"{at}/identity/work/{index}"
+            endpoints = parse_as(_WorkEndpoints, interval, pointer, allow_extra=True)
+            for key in ("start_event_slot", "finish_event_slot"):
+                if getattr(endpoints, key) >= count:
+                    raise ContractError(ErrorCode.INVALID_REFERENCE, "unknown event slot", f"{pointer}/{key}")
+    return layouts
 
 
 class NativeInputs:
@@ -40,7 +90,7 @@ class NativeInputs:
 
         if evidence["clock"] != "monotonic_raw_ns":
             raise ValueError("native input conditions require the common RAW clock")
-        layouts = None if self.layouts is None else read_json(self.layouts / f"{rank}-layouts.json")
+        layouts = None if self.layouts is None else _read_layouts(self.layouts / f"{rank}-layouts.json")
         if layouts is not None and set(layouts) != {str(index) for index in identities}:
             raise ValueError("timing layouts and independently observed action scopes differ")
         if layouts is not None:
@@ -375,7 +425,7 @@ class NativeInputs:
 
             if report["status"] == "extracted":
                 write_json(self.output / "execution-inputs.json", document, replace=False)
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        except (OSError, ValueError) as error:
             report.update(status="unverified", error=str(error))
 
         report["timing_scope"] = "peer_handoffs" if self.peer_handoffs else "observed_execution"

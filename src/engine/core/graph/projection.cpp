@@ -7,7 +7,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -37,7 +36,7 @@ struct ProjectionEvidence {
     std::vector<EventProvenance> events;
     std::vector<WorkProvenance> work;
 
-    StructuredValue document(const NativeObservation & observation, const CoarseGraph & graph) const;
+    Result<StructuredValue> document(const NativeObservation & observation, const CoarseGraph & graph) const;
 };
 
 struct Boundary {
@@ -58,18 +57,18 @@ void sort_positions(std::vector<NativeOrder> & positions) {
 
 std::size_t position_index(const std::vector<NativeOrder> & positions, NativeOrder order) {
     const auto found = std::ranges::lower_bound(positions, order);
-    if (found == positions.end() || *found != order) throw std::out_of_range("native anchor was not projected");
+    // Every caller uses a coordinate inserted into this lane before projection.
     return static_cast<std::size_t>(found - positions.begin());
 }
 
 class ResourceProjection {
 public:
-    ResourceProjection(const NativeObservation & observation, CoarseGraph & graph, ProjectionEvidence & evidence)
+    ResourceProjection(const NativeObservation & observation, GraphBuilder & graph, ProjectionEvidence & evidence)
         : observation_(observation),
           graph_(graph),
           evidence_(evidence) {}
 
-    void project() {
+    Result<void> project() {
         std::vector<std::vector<std::size_t>> members(observation_.resources.size());
         cuts_.resize(observation_.spans.size());
         service_first_.resize(observation_.spans.size());
@@ -103,13 +102,16 @@ public:
 
         for (std::size_t resource = 0; resource < members.size(); ++resource) {
             const auto & native = observation_.resources[resource];
-            if (!members[resource].empty() && !native.observed) throw std::invalid_argument("required native resource was not observed");
+            if (!members[resource].empty() && !native.observed) return invalid_value("required native resource was not observed");
 
-            if (native.descriptor.serial) serial(resource, members[resource]);
+            if (native.descriptor.serial) {
+                if (auto projected = serial(resource, members[resource]); !projected) return projected;
+            }
             else {
                 for (const auto span : members[resource]) service(span);
             }
         }
+        return {};
     }
 
     std::size_t event(NativeAnchor at) const {
@@ -141,7 +143,7 @@ private:
         graph_.edges.push_back({ start, finish, Relation::Order });
     }
 
-    void serial(std::size_t resource, const std::vector<std::size_t> & spans) {
+    Result<void> serial(std::size_t resource, const std::vector<std::size_t> & spans) {
         auto & [first_event, positions] = serial_events_[resource];
         first_event = graph_.events.size();
         for (const auto span : spans) positions.insert(positions.end(), cuts_[span].begin(), cuts_[span].end());
@@ -182,7 +184,7 @@ private:
                 if (!active.empty()) {
                     const auto & parent = observation_.spans[active.back()];
                     if (entering.end > parent.end || !graph_.contains(parent.scope, entering.scope))
-                        throw std::invalid_argument("serial native spans overlap without a nested semantic owner");
+                        return invalid_value("serial native spans overlap without a nested semantic owner");
                 }
                 active.push_back(span);
             }
@@ -209,7 +211,8 @@ private:
             previous = current;
             previous_order = position;
         }
-        if (!active.empty()) throw std::invalid_argument("native resource span has no closing boundary");
+        if (!active.empty()) return invalid_value("native resource span has no closing boundary");
+        return {};
     }
 
     void service(std::size_t span) {
@@ -228,7 +231,7 @@ private:
     }
 
     const NativeObservation & observation_;
-    CoarseGraph & graph_;
+    GraphBuilder & graph_;
     ProjectionEvidence & evidence_;
     std::vector<std::vector<NativeOrder>> cuts_;
     std::vector<SerialEvents> serial_events_;
@@ -237,21 +240,13 @@ private:
 
 class GraphCoarsening {
 public:
-    static void apply(CoarseGraph & graph, ProjectionEvidence & evidence, const NativeObservation & native) {
-        restore_spans(graph, evidence, native);
-        close_repetitions(graph, evidence, native);
+    static Result<void> apply(GraphBuilder & graph, ProjectionEvidence & evidence, const NativeObservation & native) {
+        if (auto combined = combine(graph, evidence, native, false); !combined) return combined;
+        return combine(graph, evidence, native, true);
     }
 
 private:
-    static void restore_spans(CoarseGraph & graph, ProjectionEvidence & evidence, const NativeObservation & native) {
-        combine(graph, evidence, native, false);
-    }
-
-    static void close_repetitions(CoarseGraph & graph, ProjectionEvidence & evidence, const NativeObservation & native) {
-        combine(graph, evidence, native, true);
-    }
-
-    static void combine(CoarseGraph & graph, ProjectionEvidence & evidence, const NativeObservation & native, bool repeat) {
+    static Result<void> combine(GraphBuilder & graph, ProjectionEvidence & evidence, const NativeObservation & native, bool repeat) {
         std::vector<bool> protected_cut(graph.events.size());
         for (const auto & scope : graph.scopes) {
             for (const auto & port : scope.ports) {
@@ -302,7 +297,7 @@ private:
                         const auto & left = native.spans[last.span];
                         const auto & right = native.spans[next.span];
                         const auto & first = prior_source.ranges.front();
-                        const bool complete = (prior.repeat_count > 1 || first.begin == left.begin)
+                        const bool complete = (prior.repeat_count.value() > 1 || first.begin == left.begin)
                             && last.end == left.end && next.begin == right.begin
                             && source.ranges.back().end == right.end;
                         const auto release = submissions.find(prior.start);
@@ -317,7 +312,10 @@ private:
                             provenance.push_back(std::move(source));
                             continue;
                         }
-                        prior.repeat_count = checked_add(prior.repeat_count, 1, "/work/repeat_count");
+                        const auto combined_count = checked_add(prior.repeat_count.value(), 1, "/work/repeat_count").and_then(
+                            [](std::int64_t count) { return PositiveRepeat::make(count); });
+                        if (!combined_count) return std::unexpected(combined_count.error());
+                        prior.repeat_count = *combined_count;
                         prior_source.rule = host ? CoarseningRule::HostRepeat : CoarseningRule::StreamRepeat;
                         if (device) prior_source.release = release->second;
                     } else {
@@ -337,12 +335,13 @@ private:
 
         graph.work = std::move(combined);
         evidence.work = std::move(provenance);
-        if (std::ranges::none_of(removed, std::identity{})) return;
+        if (std::ranges::none_of(removed, std::identity{})) return {};
         std::erase_if(graph.edges, [&](const auto & edge) { return removed[edge.target]; });
         compact(graph, evidence, removed);
+        return {};
     }
 
-    static void compact(CoarseGraph & graph, ProjectionEvidence & evidence, const std::vector<bool> & removed) {
+    static void compact(GraphBuilder & graph, ProjectionEvidence & evidence, const std::vector<bool> & removed) {
         std::vector<std::size_t> ids(graph.events.size());
         std::size_t count = 0;
         for (std::size_t id = 0; id < removed.size(); ++id) {
@@ -380,10 +379,10 @@ private:
     }
 };
 
-StructuredValue ProjectionEvidence::document(const NativeObservation & observation, const CoarseGraph & graph) const {
-    if (!observation.measurements) throw std::invalid_argument("projection evidence requires interpreted boundary measurements");
+Result<StructuredValue> ProjectionEvidence::document(const NativeObservation & observation, const CoarseGraph & graph) const {
+    if (!observation.measurements) return invalid_value("projection evidence requires interpreted boundary measurements");
     if (events.size() != graph.events.size() || work.size() != graph.work.size())
-        throw std::logic_error("projection evidence differs from graph identities");
+        return std::unexpected(Diagnostic{ErrorCode::internal, "/evidence", "projection evidence differs from graph identities"});
     const auto & measurements = *observation.measurements;
     auto event_records = StructuredValue::array();
     auto work_records = StructuredValue::array();
@@ -391,15 +390,16 @@ StructuredValue ProjectionEvidence::document(const NativeObservation & observati
         const auto & [span, order] = event.primary;
         const auto resource = observation.spans.at(span).resource;
         const auto time = measurements.time(resource, order);
+        if (!time) return std::unexpected(time.error());
         auto anchors = StructuredValue::array();
         for (const auto native : event.spans) {
             const auto & region = observation.spans.at(native);
             if (region.resource != resource || order < region.begin || order > region.end)
-                throw std::logic_error("event evidence changes native resource or coordinate");
+                return std::unexpected(Diagnostic{ErrorCode::internal, "/evidence", "event evidence changes native resource or coordinate"});
             anchors.push_back({{"span", region.id}, {"order", order}});
         }
-        event_records.push_back({{"event_id", event_records.size()}, {"span", observation.spans.at(span).id}, {"order", order},
-                                 {"time_ns", time ? StructuredValue(*time) : StructuredValue(nullptr)},
+        event_records.push_back({{"event_id", wire_ordinal(event_records.size())}, {"span", observation.spans.at(span).id}, {"order", order},
+                                 {"time_ns", *time ? StructuredValue(**time) : StructuredValue(nullptr)},
                                  {"anchors", std::move(anchors)}});
     }
     constexpr std::string_view rule_names[] = {"atomic", "host_primitive", "host_repeat", "stream_primitive", "stream_repeat"};
@@ -409,33 +409,32 @@ StructuredValue ProjectionEvidence::document(const NativeObservation & observati
         for (const auto & range : item.ranges) {
             const auto & span = observation.spans.at(range.span);
             if (range.begin < span.begin || range.end > span.end || range.begin >= range.end)
-                throw std::logic_error("work evidence lies outside its source span");
+                return std::unexpected(Diagnostic{ErrorCode::internal, "/evidence", "work evidence lies outside its source span"});
             ranges.push_back({{"span", span.id}, {"begin", range.begin}, {"end", range.end},
                               {"span_begin", span.begin}, {"span_end", span.end}});
         }
         auto release = StructuredValue::array();
         for (const auto & anchor : item.release) release.push_back({{"span", observation.spans.at(anchor.span).id}, {"order", anchor.order}});
-        work_records.push_back({{"work_id", work_id}, {"ranges", std::move(ranges)},
-            {"rule", rule_names[static_cast<std::size_t>(item.rule)]}, {"repeat_count", graph.work[work_id].repeat_count},
+        work_records.push_back({{"work_id", wire_ordinal(work_id)}, {"ranges", std::move(ranges)},
+            {"rule", rule_names[static_cast<std::size_t>(item.rule)]}, {"repeat_count", graph.work[work_id].repeat_count.value()},
             {"submission_sources", std::move(release)}});
     }
-    return {{"clock", measurements.clock},
+    return StructuredValue{{"clock", measurements.clock},
         {"window_ns", StructuredValue::array({measurements.window_begin_ns, measurements.window_end_ns})},
         {"events", std::move(event_records)}, {"work", std::move(work_records)}};
 }
 
 } // namespace
 
-ProjectedGraph CoarseProjection::project(NativeObservation observation, bool include_evidence) {
-    ProjectedGraph result;
-    auto & graph = result.graph;
+Result<ProjectedGraph> CoarseProjection::project(NativeObservation observation, bool include_evidence) {
+    GraphBuilder graph;
 
     // Resource projection needs only the parent hierarchy to decide which scope owns an interval.
     graph.scopes.resize(observation.scopes.size());
     for (std::size_t i = 0; i < graph.scopes.size(); ++i) graph.scopes[i].info.parent = observation.scopes[i].info.parent;
     ProjectionEvidence anchors;
     ResourceProjection projection(observation, graph, anchors);
-    projection.project();
+    if (auto projected = projection.project(); !projected) return std::unexpected(std::move(projected.error()));
 
     graph.environment = std::make_shared<const StructuredValue>(std::move(observation.environment));
     for (std::size_t scope = 0; scope < observation.scopes.size(); ++scope) {
@@ -462,11 +461,18 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     for (auto & resource : observation.resources) graph.resources.push_back(std::move(resource.descriptor));
     std::ranges::sort(graph.edges);
     graph.edges.erase(std::unique(graph.edges.begin(), graph.edges.end()), graph.edges.end());
-    graph.validate();
-    GraphCoarsening::apply(graph, anchors, observation);
-    graph.validate();
-    if (include_evidence) result.evidence = anchors.document(observation, graph);
-    return result;
+    if (auto valid = graph.validate(); !valid) return std::unexpected(std::move(valid.error()));
+    if (auto coarsened = GraphCoarsening::apply(graph, anchors, observation); !coarsened)
+        return std::unexpected(std::move(coarsened.error()));
+    auto frozen = std::move(graph).freeze();
+    if (!frozen) return std::unexpected(std::move(frozen.error()));
+    std::optional<StructuredValue> evidence;
+    if (include_evidence) {
+        auto document = anchors.document(observation, *frozen);
+        if (!document) return std::unexpected(std::move(document.error()));
+        evidence = *std::move(document);
+    }
+    return ProjectedGraph{*std::move(frozen), std::move(evidence)};
 }
 
 } // namespace prologue

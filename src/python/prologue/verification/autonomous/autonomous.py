@@ -107,7 +107,7 @@ class AutonomousVerification(VerificationRun):
                 path, document = PredictionSeal.read(
                     args.sealed_prediction, args.input, recording.inputs["deployment"], release
                 )
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except (OSError, ValueError) as error:
                 return self.finish("sealed_prediction_mismatch", error=str(error))
 
             self.report.update(prediction_result=str(path), prediction_seal=str(args.sealed_prediction.resolve()))

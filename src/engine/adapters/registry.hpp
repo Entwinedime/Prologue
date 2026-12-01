@@ -13,20 +13,20 @@ namespace prologue {
 class LocalWorkerBindings {
 public:
     virtual ~LocalWorkerBindings() = default;
-    virtual void bind(TemplateFrame & frame, const std::string & instance, StructuredValue & work) const = 0;
-    virtual std::map<std::string, StateBindings> state_inputs(const StructuredValue & bindings, const StructuredValue & work) const = 0;
+    [[nodiscard]] virtual Result<void> bind(TemplateFrame & frame, const std::string & instance, StructuredValue & work) const = 0;
+    [[nodiscard]] virtual Result<std::map<std::string, StateBindings>> state_inputs(const StructuredValue & bindings, const StructuredValue & work) const = 0;
 };
 
 struct Framework {
-    TemplateDeclarations (*describe)(CoarseGraph);
-    TemplateLibrary (*compile)(const TemplateDeclarations &);
-    ObservedTemplateWork (*observed_work)(const TemplateDeclarations &);
-    StructuredValue (*domain)(const StructuredValue &);
-    StructuredValue (*link)(std::map<std::size_t, TemplateLibrary> &);
-    std::unique_ptr<LocalWorkerBindings> (*local_bindings)(const TemplateLibrary &, const StructuredValue &);
+    Result<TemplateDeclarations> (*describe)(CoarseGraph);
+    Result<TemplateLibrary> (*compile)(const TemplateDeclarations &);
+    Result<ObservedTemplateWork> (*observed_work)(const TemplateDeclarations &);
+    Result<StructuredValue> (*domain)(const StructuredValue &);
+    Result<StructuredValue> (*link)(std::map<std::size_t, TemplateLibrary> &);
+    Result<std::unique_ptr<LocalWorkerBindings>> (*local_bindings)(const TemplateLibrary &, const StructuredValue &);
 };
 
-const Framework & framework(const StructuredValue & environment);
-const Framework & framework(const std::map<std::size_t, TemplateLibrary> & libraries);
+[[nodiscard]] Result<const Framework *> framework(const StructuredValue & environment);
+[[nodiscard]] Result<const Framework *> framework(const std::map<std::size_t, TemplateLibrary> & libraries);
 
 } // namespace prologue

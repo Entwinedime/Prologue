@@ -1,7 +1,5 @@
 """Resolve request content, expert assignments and routing-dependent cache identities."""
 
-from __future__ import annotations
-
 from array import array
 from collections import defaultdict, deque
 from collections.abc import Sequence

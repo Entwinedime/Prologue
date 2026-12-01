@@ -1,4 +1,5 @@
 #include "core/contracts/checked_duration.hpp"
+#include "core/legacy/result_bridge.hpp"
 
 #include "core/serving/execution/timeline.hpp"
 
@@ -39,7 +40,7 @@ private:
 };
 
 std::int64_t after(std::int64_t time_ns, std::int64_t delay_ns) {
-    return checked_add(time_ns, delay_ns, "/event_time_ns");
+    return unwrap_or_throw(checked_add(time_ns, delay_ns, "/event_time_ns"));
 }
 
 } // namespace

@@ -1,0 +1,26 @@
+# Stage 2.5(c) Round 4 Final Sign-Off Code Review
+
+**HOLD — `Must Fix == 1`.** MF-R3-03 still allows a packed output to pass qualification when every row writer is missing. The invalid candidate can make a valid sibling ambiguous.
+
+## Must Fix
+
+### MF-R4-01 — Require coverage when a row-written packed output receives zero writes
+
+`PackingScope::complete()` creates a coverage entry only after it sees a `RowWrite`. A map that emits no row calls leaves the table empty, so qualification succeeds even when the packed output has concrete slices. Graph validation has the same blind spot because it creates coverage entries only while visiting emitted row calls. [selection.cpp](/home/prologue/src/engine/core/templates/selection.cpp:812) · [graph.cpp](/home/prologue/src/engine/core/graph/graph.cpp:819) · [graph.cpp](/home/prologue/src/engine/core/graph/graph.cpp:882)
+
+I reproduced this with the receipt-matching static CLI. I kept `empty_members_no_effects` enabled, changed the candidate’s map input to `prebuilt_members`, and supplied two admitted `members`, two packed slices, and an empty `prebuilt_members` array. With one emitted writer, `query-template` and `instantiate` both returned `invalid_value` with `packed output has a member without a row writer`. With zero writers, both reached output publication. Paired with a valid sibling that maps `members`, both commands returned `ambiguous_template` at `/selection` in either entry order. The existing regression covers one missing writer and duplicate writers. [stage2.py](/home/prologue/src/engine/tests/stage2.py:1717)
+
+Establish the coverage obligation for each output populated by declared row calls before counting emitted writes. Qualify zero writers against the concrete slice count before merging candidates. Extend the regression with zero writers for a nonempty output, both alone and paired with a valid sibling, and retain the valid zero-slice case.
+
+## Should Improve
+
+- **Decode addressed causality before returning a projection selection gap.** The exact-pair check returns the required pointer when the legacy projection decodes. When the projection also names an undefined definition, the native reader returns `missing_definition` before inspecting the malformed addressed pair. I reproduced that precedence with the static CLI. Python parses the addressed shape before checking projected references. Add a combined-fault regression and align the native reader with that order. [library.cpp](/home/prologue/src/engine/core/templates/library.cpp:815) · [release.py](/home/prologue/src/python/prologue/host/libraries/release.py:643)
+- **Define reuse behavior for equivalent content with different key orders.** The Round 3 fix preserves bytes when a mutable or frozen copy retains the published insertion order. An isolated probe using the repository encoders confirmed that a key-order permutation keeps the content ID while changing the candidate publication bytes. The immutable write then treats the existing object as a conflict. Specify and test the intended behavior for reordered definitions and manifests. [schema.py](/home/prologue/src/python/prologue/common/schema.py:372) · [release.py](/home/prologue/src/python/prologue/host/libraries/release.py:819) · [io.py](/home/prologue/src/python/prologue/common/io.py:175)
+
+## Note
+
+- **MF-R3-01 and MF-R3-02.** Faulting ancestor geometry propagates memo bypass to descendant families, and the root geometry fault reaches the candidate diagnostic when a map also overlaps. Mapped row qualification visits fixed descendants before checking row ownership, so a rejecting child guard yields the same selection gap as the fixed-call case. The native regressions cover both candidate orders, memoization on and off, and query parity. [selection.cpp](/home/prologue/src/engine/core/templates/selection.cpp:915) · [selection.cpp](/home/prologue/src/engine/core/templates/selection.cpp:1180) · [stage2_templates.cpp](/home/prologue/src/engine/tests/stage2_templates.cpp:1561)
+- **MF-R3-04 and MF-R3-05.** The native CLI rejected `[0]` and `[0, 1, 567]` at `/objects/definitions/<id>/child_slots/0/contract/causality/0`. The isolated Python probe confirmed recursive insertion-order preservation for `dict` and `MappingProxyType` and deterministic ordering for the tested `frozenset`. `write_shard()` also normalizes sampling. [library.cpp](/home/prologue/src/engine/core/templates/library.cpp:338) · [release.py](/home/prologue/src/python/prologue/host/libraries/release.py:842)
+- **§1.6.** The arithmetic test independently asserts `0`, `7`, and `12` for `eq`, `add`, and `mul`. The coarsening oracle leaves the protected junction without a port and checks that the state edge preserves the cut in both projection and extraction. [stage1_contracts.cpp](/home/prologue/src/engine/tests/stage1_contracts.cpp:313) · [stage2_sglang.cpp](/home/prologue/src/engine/tests/stage2_sglang.cpp:105)
+
+The Round 4 checks used read-only source inspection, targeted static CLI probes, isolated Python encoder checks, and `git diff --check`. The host lacked compatible runtimes for a fresh full CTest run. The six dual-interpreter acceptance runs are evidence from the Round 3 receipt. [build-receipt-r3.md](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02.5c/build-receipt-r3.md)

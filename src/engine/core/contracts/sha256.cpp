@@ -1,7 +1,6 @@
 #include "core/contracts/sha256.hpp"
 
 #include <bit>
-#include <stdexcept>
 
 namespace prologue {
 namespace {
@@ -83,14 +82,15 @@ Result<Sha256::Digest> Sha256::finalize() {
     return digest;
 }
 
-std::string sha256(std::string_view bytes) {
+Result<std::string> sha256(std::string_view bytes) {
     Sha256 hash;
-    if (const auto result = hash.update(bytes); !result) throw std::length_error(result.error().detail);
-    const auto digest = hash.finalize().value();
+    if (auto updated = hash.update(bytes); !updated) return std::unexpected(std::move(updated.error()));
+    const auto digest = hash.finalize();
+    if (!digest) return std::unexpected(digest.error());
     constexpr std::string_view hex = "0123456789abcdef";
     std::string result;
-    result.reserve(2 * digest.size());
-    for (const auto byte : digest) {
+    result.reserve(2 * digest->size());
+    for (const auto byte : *digest) {
         result += hex[byte >> 4];
         result += hex[byte & 15];
     }

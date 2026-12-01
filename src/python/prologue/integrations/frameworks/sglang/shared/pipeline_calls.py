@@ -1,26 +1,38 @@
 """Describe pipeline messages and the native tensor, stream and signature contract."""
 
-from __future__ import annotations
-
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
+from typing import Any, Literal
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.native_callbacks import current_slot
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 
 
+@dataclass(slots=True)
+class _Message:
+    direction: Literal["send", "receive"]
+    kind: str | None = None
+    field: str | None = None
+
+    def document(self) -> dict[str, str]:
+        return {"direction": self.direction, "kind": self.kind, "field": self.field}
+
+
 class PipelineMessages:
     def __init__(self, calls, *, wire_device=None):
         self.calls = calls
         self.wire_device = wire_device
-        self.message = ContextVar("pipeline_message", default=None)
+        self.message: ContextVar[_Message | None] = ContextVar("pipeline_message", default=None)
 
     def work(self):
         work = self.calls.work(None)
+        message = self.message.get()
         work["context"] = {
             "pipeline": PipelineABI.control_context(self.calls),
-            "message": None if self.message.get() is None else dict(self.message.get()),
+            "message": None if message is None else message.document(),
         }
         return work
 
@@ -39,39 +51,40 @@ class PipelineMessages:
             work["context"]["wait_stream"] = PipelineABI.stream_role(self.calls.scheduler, stream)
         return work
 
-    def dictionary(self, direction, original, group, *args, **kwargs):
+    def dictionary(self, direction: Literal["send", "receive"], original: Callable[..., Any],
+                   group: Any, *args: Any, **kwargs: Any) -> Any:
         if not self.calls.enabled or group.world_size == 1:
             return original(group, *args, **kwargs)
-        previous = self.message.set({"direction": direction, "kind": None, "field": None})
+        previous = self.message.set(_Message(direction))
         try:
             return original(group, *args, **kwargs)
         finally:
             self.message.reset(previous)
 
-    def split(self, original, tensor_dict):
+    def split(self, original: Callable[..., Any], tensor_dict: Mapping[str, Any]) -> Any:
         metadata, tensors = original(tensor_dict)
         message = self.message.get()
-        if message is None or message["direction"] != "send":
+        if message is None or message.direction != "send":
             return metadata, tensors
 
         TensorMetadata = resolve(symbols().tensor_metadata)
 
-        message["kind"] = tensor_dict.get("__msg_type__")
+        message.kind = tensor_dict.get("__msg_type__")
         names = [name for name, value in metadata if isinstance(value, TensorMetadata)]
         if self.wire_device is not None:
             metadata = self.devices(metadata, "meta", self.wire_device)
 
-        return metadata, self.fields(zip(names, tensors, strict=True), paired=False)
+        return metadata, self.fields(message, zip(names, tensors, strict=True), paired=False)
 
-    def receive_metadata(self, original, group, *args, **kwargs):
+    def receive_metadata(self, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any) -> Any:
         metadata = original(group, *args, **kwargs)
         message = self.message.get()
-        if message is None or message["direction"] != "receive":
+        if message is None or message.direction != "receive":
             return metadata
-        message["kind"] = dict(metadata).get("__msg_type__")
+        message.kind = dict(metadata).get("__msg_type__")
         if self.wire_device is not None:
             metadata = self.devices(metadata, self.wire_device, "meta")
-        return self.fields(metadata, paired=True)
+        return self.fields(message, metadata, paired=True)
 
     @staticmethod
     def devices(metadata, source, target):
@@ -86,11 +99,12 @@ class PipelineMessages:
             translated.append((name, value))
         return translated
 
-    def fields(self, entries, *, paired):
+    @staticmethod
+    def fields(message: _Message, entries: Iterable[Any], *, paired: bool) -> list[dict]:
 
         # Attribute the native loop's current field, including equal-shaped tensors and sliced views.
         for name, value in entries:
-            self.message.get()["field"] = name
+            message.field = name
             yield (name, value) if paired else value
 
     def install(self):
@@ -146,7 +160,7 @@ class PipelineABI:
         return scheduler.ps.pp_size > 1 and bool(scheduler.send_proxy_work or scheduler.send_output_work)
 
     @staticmethod
-    def control_context(calls):
+    def control_context(calls: Any) -> dict:
         scheduler = calls.scheduler
         slot = current_slot(scheduler)
         current = scheduler.cur_batch if slot is None or slot.has_batch else None

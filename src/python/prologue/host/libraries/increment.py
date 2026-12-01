@@ -1,16 +1,84 @@
 """Qualify one local recording for persistent structure or service-cost publication."""
 
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Protocol
+from typing import Annotated, Any, Literal, Protocol
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import DigestDomain, content_id, read_json, write_json
+from prologue.common.schema import Discriminator, JsonValue, NonEmptyStr, NonNegInt, Sha256Hex, parse_as
 from prologue.host.libraries.release import asset_path
 from prologue.host.libraries.templates import TemplatePublication
 from prologue.host.performance.fitting import FittedCosts
 from prologue.host.performance.requirements import CostRequirements, MeasuredWork
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _QualifiedAnswer:
+    status: Literal["qualified"]
+    asset: NonEmptyStr
+    support: tuple[NonEmptyStr, ...] = ()
+    observations: NonNegInt | None = None
+    rank: NonNegInt | None = None
+
+
+def _untriggered_detail(value: JsonValue) -> bool:
+    return isinstance(value, (str, Mapping)) and bool(value)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _UntriggeredAnswer:
+    status: Literal["untriggered"]
+    detail: Annotated[JsonValue, _untriggered_detail] = None
+    missing: NonEmptyStr | None = None
+    selection: Mapping[str, JsonValue] | None = None
+
+
+_Answer = Annotated[_QualifiedAnswer | _UntriggeredAnswer, Discriminator("status")]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ReceiptAnswers:
+    queries: tuple[Sha256Hex, ...]
+    answers: tuple[_Answer, ...]
+    rule: NonEmptyStr
+    assets: Mapping[NonEmptyStr, Sha256Hex] | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _EvidenceContribution:
+    queries: frozenset[Sha256Hex] = frozenset()
+    supports: frozenset[Sha256Hex] = frozenset()
+
+    def join(self, other: "_EvidenceContribution") -> "_EvidenceContribution":
+        return _EvidenceContribution(queries=self.queries | other.queries, supports=self.supports | other.supports)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PublicationProduct:
+    native_recordings: tuple[NonEmptyStr, ...]
+    acquisition_rule: NonEmptyStr
+
+
+def _answers(receipt: _ReceiptAnswers) -> dict[str, tuple[int, _Answer]]:
+    if len(receipt.queries) != len(receipt.answers):
+        raise ContractError(ErrorCode.INVALID_VALUE, "local rule must answer each original query", "/answers")
+    acquired = {}
+    for index, (key, answer) in enumerate(zip(receipt.queries, receipt.answers, strict=True)):
+        if key in acquired:
+            raise ContractError(ErrorCode.CONFLICT, "duplicate query digest", f"/queries/{index}")
+        if isinstance(answer, _UntriggeredAnswer):
+            evidence = sum(value is not None for value in (answer.detail, answer.missing, answer.selection))
+            if evidence != 1:
+                raise ContractError(ErrorCode.INVALID_VALUE, "expected one untriggered reason", f"/answers/{index}")
+            if answer.selection is not None:
+                parse_as(NonEmptyStr, answer.selection.get("status"), f"/answers/{index}/selection/status")
+        acquired[key] = index, answer
+    return acquired
 
 
 class NativeRecording(Protocol):
@@ -39,21 +107,23 @@ class LocalLibraryIncrement:
     def __init__(
         self,
         recording: NativeRecording,
-        queries,
+        queries: list[dict],
         qualifier: EvidenceQualifier,
-        model,
-        cost_source,
+        model: Any,
+        cost_source: Any,
         *,
-        measured=None,
-    ):
+        measured: dict | None = None,
+    ) -> None:
         self.recording = recording
         self.session = recording.session
-        self.receipt = receipt = recording.receipt
+        self.receipt = receipt = parse_as(_ReceiptAnswers, recording.receipt, allow_extra=True)
+        if receipt.assets is None and "assets" in recording.receipt:
+            raise ContractError(ErrorCode.INVALID_VALUE, "expected asset digest table", "/assets")
         self.qualifier, self.model, self.cost_source = qualifier, model, cost_source
         self.measured = measured
-        acquired = dict(zip(receipt["queries"], receipt["answers"], strict=True))
+        acquired = _answers(receipt)
 
-        self.direct = []
+        self.direct: list[tuple[dict, _QualifiedAnswer]] = []
         self.derived = set()
         self.questions = defaultdict(dict)
         self.support = defaultdict(set)
@@ -61,13 +131,12 @@ class LocalLibraryIncrement:
         for query in queries:
             key = content_id(DigestDomain.WORK, query)
             if key in acquired:
-                answer = acquired[key]
-                if answer["status"] != "qualified":
-                    raise ValueError(f"native session did not answer query {key}")
-
-                name = answer["asset"]
-                self.direct.append(query)
-                for related in answer.get("support", ()):
+                ordinal, answer = acquired[key]
+                if not isinstance(answer, _QualifiedAnswer):
+                    raise ContractError(ErrorCode.INVALID_VALUE, "query did not qualify", f"/answers/{ordinal}/status")
+                name = answer.asset
+                self.direct.append((query, answer))
+                for related in answer.support:
                     self.support[related].add(key)
             elif "work" in query:
                 name = cost_source.product(recording, query)
@@ -88,27 +157,38 @@ class LocalLibraryIncrement:
             for name in self.questions.keys() | self.support.keys()
         }
 
-    def applied(self, receipts):
-        return all(identity in receipts and self.questions.get(name, {}).keys() <= set(receipts[identity]["queries"])
-                   and self.support.get(name, set()) <= set(receipts[identity].get("supports", ()))
-                   for name, identity in self.identities.items())
+    def applied(self, receipts: Mapping[str, object]) -> bool:
+        for name, identity in self.identities.items():
+            if identity not in receipts:
+                return False
+            prior = parse_as(_EvidenceContribution, receipts[identity], "/" + identity, allow_extra=True)
+            questions = self.questions.get(name, {}).keys()
+            if not (questions <= prior.queries and self.support.get(name, set()) <= prior.supports):
+                return False
+        return True
 
-    def products(self, scratch):
+    def products(self, scratch: Path) -> dict[str, dict]:
         products = {}
         if self.direct:
-            if "assets" in self.receipt:
+            if self.receipt.assets is not None:
                 for name in sorted(self.identities.keys() - self.derived):
                     product = read_json(asset_path(self.session, name))
-                    if content_id(DigestDomain.BUILD_STEP, product) != self.receipt["assets"][name]:
+                    if content_id(DigestDomain.BUILD_STEP, product) != self.receipt.assets.get(name):
                         raise ValueError(f"local product changed after qualification: {name}")
 
                     products[name] = product
             else:
 
                 # Receipts without product digests can be qualified again from the owning native recording.
-                products, answers = self.qualifier.requalify(self.recording, self.direct)
-                if any(answer["status"] != "qualified" for answer in answers):
+                products, answers = self.qualifier.requalify(self.recording, [query for query, _ in self.direct])
+                parsed = parse_as(tuple[_Answer, ...], answers, "/answers")
+                if len(parsed) != len(self.direct):
                     raise ValueError("original query failed native requalification")
+                for answer, (_, recorded) in zip(parsed, self.direct, strict=True):
+                    if not isinstance(answer, _QualifiedAnswer):
+                        raise ValueError("original query failed native requalification")
+                    if answer.asset != recorded.asset or set(answer.support) != set(recorded.support):
+                        raise ValueError("native products differ from the qualified query receipts")
 
         for name in self.derived:
             queries = list(self.questions[name].values())
@@ -119,16 +199,17 @@ class LocalLibraryIncrement:
             raise ValueError("native products differ from the qualified query receipts")
         return products
 
-    def apply(self, candidate, receipts):
+    def apply(self, candidate: Path, receipts: dict[str, dict]) -> None:
         with TemporaryDirectory(dir=candidate) as temporary:
             scratch = Path(temporary)
             products = self.products(scratch)
             structure, costs = {}, {}
 
             for name, product in products.items():
+                source = parse_as(_PublicationProduct, product, allow_extra=True)
                 if (
-                    self.recording.attempt_id not in product["native_recordings"]
-                    or product["acquisition_rule"] != self.receipt["rule"]
+                    self.recording.attempt_id not in source.native_recordings
+                    or source.acquisition_rule != self.receipt.rule
                 ):
                     raise ValueError("local product belongs to a different native measurement")
 
@@ -149,22 +230,24 @@ class LocalLibraryIncrement:
 
             for name, product in products.items():
                 identity = self.identities[name]
-                prior = receipts.get(identity, {})
-                related = self.support.get(name, set()) | set(prior.get("supports", ()))
+                prior = parse_as(_EvidenceContribution, receipts.get(identity, {}), "/" + identity, allow_extra=True)
+                contribution = prior.join(_EvidenceContribution(
+                    queries=frozenset(self.questions[name]), supports=frozenset(self.support.get(name, ())),
+                ))
                 receipts[identity] = {
                     "product": name,
-                    "queries": sorted(self.questions[name].keys() | set(prior.get("queries", ()))),
+                    "queries": sorted(contribution.queries),
                     "recordings": product["native_recordings"],
-                    "rule": self.receipt["rule"],
+                    "rule": self.receipt.rule,
                     "deployment": self.recording.inputs["deployment"],
                     "physical_devices": self.recording.inputs["physical_devices"],
                     "image": self.recording.inputs["image"],
                 }
 
-                if related:
-                    receipts[identity]["supports"] = sorted(related)
+                if contribution.supports:
+                    receipts[identity]["supports"] = sorted(contribution.supports)
 
-    def costs(self, directory, scratch, receipts, products):
+    def costs(self, directory: Path, scratch: Path, receipts: Mapping[str, dict], products: Mapping[str, dict]) -> None:
         previous = read_json(directory / "costs.json")
         sources = dict.fromkeys(previous["sources"])
         measured_tables = {

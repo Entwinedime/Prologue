@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/contracts/json.hpp"
+#include "core/contracts/checked_duration.hpp"
 
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
@@ -52,7 +53,7 @@ struct GraphScope {
     std::optional<CommunicationGroup> communication{};
     std::vector<GraphSlotAccess> slot_accesses{};
 
-    const GraphPort & port(std::string_view name, Direction direction) const;
+    [[nodiscard]] Result<const GraphPort *> port(std::string_view name, Direction direction) const;
 };
 
 // Events are boundaries, not charged operations; dependencies can gate entry or completion.
@@ -68,7 +69,7 @@ struct GraphWork {
     std::size_t start;
     std::size_t finish;
     std::shared_ptr<const TensorCopy> copy{};
-    std::int64_t repeat_count = 1;
+    PositiveRepeat repeat_count{};
 };
 
 struct GraphEdge {
@@ -94,22 +95,14 @@ struct HostTail {
     std::size_t event;
 };
 
-class CoarseGraph {
-public:
-    std::size_t packed_row_owner(std::size_t scope, const RowCall & row) const;
-    static CoarseGraph read(const StructuredValue & source);
-    StructuredValue document(bool include_environment = true) const;
-    void write(std::ostream & output, const StructuredValue * evidence = nullptr) const;
-    ActionLayout action_layout(std::span<const std::size_t> action_roots = {}) const;
-    std::vector<HostTail> action_host_tails() const;
-    std::size_t input_event_index(std::int64_t external_id) const;
-    std::int64_t input_event_id(std::size_t index) const;
-    std::int64_t input_scope_id(std::size_t index) const { return external_scope_ids_.at(index); }
-    void validate() const;
+class CoarseGraph;
 
-    // Parent scopes precede their children; shared boundaries belong to their common scope.
+struct GraphBuilder {
+    [[nodiscard]] Result<CoarseGraph> freeze() &&;
+    [[nodiscard]] Result<void> validate() const;
     std::size_t common_scope(std::size_t left, std::size_t right) const;
     bool contains(std::size_t scope, std::size_t descendant) const;
+    [[nodiscard]] Result<std::size_t> packed_row_owner(std::size_t scope, const RowCall & row) const;
 
     std::shared_ptr<const StructuredValue> environment;
     std::vector<Resource> resources;
@@ -119,15 +112,45 @@ public:
     std::vector<GraphEdge> edges;
 
 private:
+    friend class CoarseGraph;
     std::map<std::int64_t, std::size_t> input_event_ids_;
     std::vector<std::int64_t> external_event_ids_, external_scope_ids_;
 
     using OrderedIntervals = std::set<std::pair<std::size_t, std::size_t>>;
-    void validate_resources() const;
-    void validate_events() const;
-    void validate_ports(OrderedIntervals & intervals) const;
-    void validate_state_access(OrderedIntervals & intervals) const;
-    void validate_edges(const OrderedIntervals & intervals) const;
+    [[nodiscard]] Result<void> validate_resources() const;
+    [[nodiscard]] Result<void> validate_events() const;
+    [[nodiscard]] Result<void> validate_ports(OrderedIntervals & intervals) const;
+    [[nodiscard]] Result<void> validate_state_access(OrderedIntervals & intervals) const;
+    [[nodiscard]] Result<void> validate_edges(const OrderedIntervals & intervals) const;
+};
+
+class CoarseGraph {
+    friend struct GraphBuilder;
+    explicit CoarseGraph(GraphBuilder && builder);
+    const std::shared_ptr<const GraphBuilder> topology_;
+
+public:
+    [[nodiscard]] static Result<CoarseGraph> read(const StructuredValue & source);
+    GraphBuilder edit() const { return *topology_; }
+    StructuredValue document(bool include_environment = true) const;
+    [[nodiscard]] Result<void> write(std::ostream & output, const StructuredValue * evidence = nullptr) const;
+    [[nodiscard]] Result<ActionLayout> action_layout(std::span<const std::size_t> action_roots = {}) const;
+    std::vector<HostTail> action_host_tails() const;
+    [[nodiscard]] Result<std::size_t> input_event_index(std::int64_t external_id) const;
+    std::int64_t input_event_id(std::size_t index) const;
+    std::int64_t input_scope_id(std::size_t index) const { return topology_->external_scope_ids_.at(index); }
+
+    // Parent scopes precede their children; shared boundaries belong to their common scope.
+    std::size_t common_scope(std::size_t left, std::size_t right) const { return topology_->common_scope(left, right); }
+    bool contains(std::size_t scope, std::size_t descendant) const { return topology_->contains(scope, descendant); }
+    [[nodiscard]] Result<std::size_t> packed_row_owner(std::size_t scope, const RowCall & row) const { return topology_->packed_row_owner(scope, row); }
+
+    const std::shared_ptr<const StructuredValue> & environment;
+    const std::vector<Resource> & resources;
+    const std::vector<GraphScope> & scopes;
+    const std::vector<GraphEvent> & events;
+    const std::vector<GraphWork> & work;
+    const std::vector<GraphEdge> & edges;
 };
 
 } // namespace prologue

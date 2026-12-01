@@ -3,7 +3,7 @@
 from enum import Enum
 
 
-class ErrorCode(str, Enum):
+class ErrorCode(str, Enum):  # noqa: UP042 - preserve the public qualified string form.
     INVALID_JSON = "invalid_json"
     LIMIT = "limit"
     INVALID_VALUE = "invalid_value"

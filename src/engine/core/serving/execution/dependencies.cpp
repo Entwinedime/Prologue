@@ -1,3 +1,5 @@
+#include "core/legacy/result_bridge.hpp"
+
 #include "core/legacy/json_io.hpp"
 
 #include "core/serving/execution/dependencies.hpp"
@@ -20,8 +22,8 @@ std::pair<std::size_t, std::size_t> interval(const CoarseGraph & graph, std::siz
             return { *completion.rendezvous, completion.event };
     }
     const auto device = graph.resources.at(resource).kind == ResourceKind::Stream;
-    const auto start = owner.port(device ? "device.enter" : "call.enter", Direction::Input).event;
-    const auto finish = owner.port(device ? "device.complete" : "call.return", Direction::Output).event;
+    const auto start = (*prologue::unwrap_or_throw(owner.port(device ? "device.enter" : "call.enter", Direction::Input))).event;
+    const auto finish = (*prologue::unwrap_or_throw(owner.port(device ? "device.complete" : "call.return", Direction::Output))).event;
     if (graph.events[start].resource != resource || graph.events[finish].resource != resource)
         throw std::invalid_argument("tensor lifetime has no boundary on its declared resource");
     return { start, finish };
@@ -117,7 +119,7 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
     }
 
     // Read observations also protect subsequent work after the nonblocking query has consumed its result.
-    const auto entered = graph.scopes.front().port("call.enter", Direction::Input).event;
+    const auto entered = (*prologue::unwrap_or_throw(graph.scopes.front().port("call.enter", Direction::Input))).event;
     for (const auto event : observations_) dependencies_.emplace_back(event, entered, Relation::Observation);
     for (const auto & port : graph.scopes.front().ports) {
         if (port.use != PortUse::Signal) continue;
@@ -187,7 +189,7 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
                 for (const auto & range : mapping->second) {
                     auto & contents = owner.page_contents(range.page, access.value.layer);
                     const bool write = access.value.access == StateAccess::Write;
-                    for (const auto & [begin, end] : access.value.slice.ranges(range.begin, range.end)) {
+                    for (const auto & [begin, end] : prologue::unwrap_or_throw(access.value.slice.ranges(range.begin, range.end))) {
                         const Access interval{ begin, end, write, access.start, access.finish };
                         accesses[&contents].insert(interval);
                         if (!write && !contents.covers(begin, end)) uninitialized[access.start].emplace_back(&contents, interval);

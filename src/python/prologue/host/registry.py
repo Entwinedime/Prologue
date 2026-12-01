@@ -51,7 +51,7 @@ class AdapterRegistry:
         records = list(domains)
         if release and release.identity:
             records.extend(
-                shard["header"]["domain"] for row in release.templates.observations.values() for shard in row["shards"]
+                shard.header.domain for row in release.templates.observations.values() for shard in row.shards
             )
 
         if source.get("framework") and framework and source["framework"] != framework:

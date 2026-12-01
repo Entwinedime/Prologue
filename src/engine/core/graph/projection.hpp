@@ -18,7 +18,7 @@ struct ProjectedGraph {
 class CoarseProjection {
 public:
 
-    static ProjectedGraph project(NativeObservation observation, bool include_evidence);
+    [[nodiscard]] static Result<ProjectedGraph> project(NativeObservation observation, bool include_evidence);
 };
 
 } // namespace prologue

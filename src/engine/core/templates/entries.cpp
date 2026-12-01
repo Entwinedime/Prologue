@@ -7,7 +7,6 @@
 #include <deque>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,9 +17,13 @@ namespace prologue {
 
 class EntryExtraction::Cut {
 public:
-    Cut(const EntryExtraction & extraction, std::size_t root, std::vector<std::size_t> * nested_actions)
-        : extraction_(extraction), source_(extraction.source_), combined_(nested_actions != nullptr) {
+    Cut(const EntryExtraction & extraction, bool combined)
+        : extraction_(extraction), source_(extraction.source_), combined_(combined) {}
+
+    Result<void> initialize(std::size_t root, std::vector<std::size_t> * nested_actions) {
+        const auto & extraction = extraction_;
         const auto & source = source_;
+        if (root >= source.scopes.size()) return invalid_value("unknown action scope");
         graph_.environment = source.environment;
         graph_.resources = source.resources;
         std::vector<std::size_t> subtree{ root };
@@ -53,7 +56,7 @@ public:
             if (!scope.communication) continue;
             auto & group = *scope.communication;
             if (!communications[group.channel].emplace(group.order, &group).second)
-                throw std::invalid_argument("action repeats a communication channel position");
+                return invalid_value("action repeats a communication channel position");
         }
         for (const auto & [channel, ordered] : communications) {
             std::size_t ordinal = 0;
@@ -89,9 +92,10 @@ public:
         }
         std::ranges::sort(work_ids_);
         for (const auto identity : work_ids_) retain(source.work[identity].start, source.work[identity].finish);
+        return {};
     }
 
-    CoarseGraph extract(std::vector<std::size_t> * origins) {
+    Result<CoarseGraph> extract(std::vector<std::size_t> * origins) {
         std::vector<std::vector<std::size_t>> resources(source_.resources.size());
         std::vector<std::size_t> ordered_events;
         for (const auto & [event, _] : event_ids_) ordered_events.push_back(event);
@@ -137,7 +141,9 @@ public:
             graph_.work.push_back({ scope_ids_.at(piece.scope), piece.resource, piece.kind, event_ids_.at(piece.start), event_ids_.at(piece.finish), piece.copy, piece.repeat_count });
         }
         for (const auto & [target, _] : event_ids_) {
-            for (const auto identity : extraction_.incoming_[target]) connect(source_.edges[identity]);
+            for (const auto identity : extraction_.incoming_[target])
+                if (auto connected = connect(source_.edges[identity]); !connected)
+                    return std::unexpected(std::move(connected.error()));
         }
 
         std::size_t slot = 0;
@@ -156,8 +162,7 @@ public:
         }
         std::ranges::sort(graph_.edges);
         graph_.edges.erase(std::unique(graph_.edges.begin(), graph_.edges.end()), graph_.edges.end());
-        graph_.validate();
-        return std::move(graph_);
+        return std::move(graph_).freeze();
     }
 
 private:
@@ -166,25 +171,25 @@ private:
         event_ids_.try_emplace(finish, 0);
     }
 
-    void connect(const GraphEdge & edge) {
+    Result<void> connect(const GraphEdge & edge) {
 
         // The cut rebuilds serial order once; retaining source copies only duplicates that same resource chain.
         const auto resource = source_.events[edge.target].resource;
-        if (edge.kind == Relation::Order && source_.events[edge.source].resource == resource && source_.resources[resource].serial) return;
+        if (edge.kind == Relation::Order && source_.events[edge.source].resource == resource && source_.resources[resource].serial) return {};
 
         // A wait resolves the target's submitted stream frontier, never the source run's last task.
-        if (!combined_ && edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events[edge.source].resource })) return;
+        if (!combined_ && edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events[edge.source].resource })) return {};
         if (event_ids_.contains(edge.source)) {
             graph_.edges.push_back({ event_ids_.at(edge.source), event_ids_.at(edge.target), edge.kind });
-            return;
+            return {};
         }
 
         // A completed fact was read in the source; target control establishes its own observations, not a wait input.
-        if (edge.kind == Relation::Observation) return;
-        if (edge.kind == Relation::Data && declared_data(edge)) return;
-        if (edge.kind == Relation::Signal && declared_signal(edge)) return;
-        if (edge.kind == Relation::State && declared_state(edge)) return;
-        throw std::invalid_argument("action " + graph_.scopes[0].info.site + " lacks a declared input for " + std::string(relation_name(edge.kind))
+        if (edge.kind == Relation::Observation) return {};
+        if (edge.kind == Relation::Data && declared_data(edge)) return {};
+        if (edge.kind == Relation::Signal && declared_signal(edge)) return {};
+        if (edge.kind == Relation::State && declared_state(edge)) return {};
+        return invalid_value("action " + graph_.scopes[0].info.site + " lacks a declared input for " + std::string(relation_name(edge.kind))
                                     + " dependency " + std::to_string(edge.source) + " -> " + std::to_string(edge.target));
     }
 
@@ -214,7 +219,7 @@ private:
     const EntryExtraction & extraction_;
     const CoarseGraph & source_;
     bool combined_;
-    CoarseGraph graph_;
+    GraphBuilder graph_;
     std::vector<std::size_t> work_ids_;
     std::map<std::size_t, std::size_t> scope_ids_;
     std::map<std::size_t, std::size_t> event_ids_;
@@ -302,15 +307,14 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source, std::span<const std
     }
 }
 
-CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins,
-                                     std::vector<std::size_t> * nested_actions) const {
-    try {
-        return Cut(*this, scope, nested_actions).extract(origins);
-    } catch (const std::logic_error & error) {
-        if (!has_nested_actions(scope) && !nested_children_.contains(scope)) throw;
-        throw DiagnosticError({ErrorCode::invalid_reference, "/actions",
-                               std::string("nested action cut cannot preserve its dependencies: ") + error.what()});
-    }
+Result<CoarseGraph> EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins,
+                                             std::vector<std::size_t> * nested_actions) const {
+    Cut cut(*this, nested_actions != nullptr);
+    auto graph = cut.initialize(scope, nested_actions).and_then([&] { return cut.extract(origins); });
+    if (!graph && (has_nested_actions(scope) || nested_children_.contains(scope)))
+        return std::unexpected(Diagnostic{ErrorCode::invalid_reference, "/actions",
+            "nested action cut cannot preserve its dependencies: " + graph.error().detail()});
+    return graph;
 }
 
 } // namespace prologue

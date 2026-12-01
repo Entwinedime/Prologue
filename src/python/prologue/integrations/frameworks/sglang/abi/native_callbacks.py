@@ -1,8 +1,11 @@
 """Callback points inserted into the pinned SGLang native loops."""
 
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, assert_never
 
 from prologue.integrations.frameworks.sglang.abi.native_patch import verify_callback
 
@@ -50,18 +53,57 @@ def prebuilt_branch(member, branch):
         member["branch"] = branch
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
+class Pending:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class NoBatch:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedBatch:
+    empty_sync: bool
+
+
+Selection = Pending | NoBatch | SelectedBatch
+
+
+@dataclass(slots=True)
 class PipelineSlot:
     scheduler: object
     round: int
     slot: int
     pp_loop_size: int
-    has_batch: bool | None = None
-    is_empty_sync: bool | None = None
+    selection: Selection = Pending()
     retired_slot: int | None = None
 
+    @property
+    def has_batch(self) -> bool | None:
+        match self.selection:
+            case Pending():
+                return None
+            case NoBatch():
+                return False
+            case SelectedBatch():
+                return True
+        assert_never(self.selection)
 
-def current_slot(scheduler):
+    @property
+    def is_empty_sync(self) -> bool | None:
+        match self.selection:
+            case Pending():
+                return None
+            case NoBatch():
+                return False
+            case SelectedBatch(empty_sync=empty):
+                return empty
+        assert_never(self.selection)
+
+
+def current_slot(scheduler: object) -> PipelineSlot | None:
     slot = _active_slot.get()
     if slot is not None and slot.scheduler is scheduler:
         return slot
@@ -69,38 +111,42 @@ def current_slot(scheduler):
 
 
 @contextmanager
-def pp_slot(scheduler, round_number, slot, size):
+def pp_slot(scheduler: Any, round_number: int, slot: int, size: int) -> Iterator[None]:
     verify_callback()
     pp_size = scheduler.ps.pp_size
     depth = scheduler.server_args.pp_async_batch_depth
     if pp_size <= 0 or depth < 0 or pp_size + depth != size or not 0 <= slot < size:
         raise ValueError("native PP slot disagrees with its configured loop size")
     state = PipelineSlot(scheduler, round_number, slot, size)
-    previous = _active_slot.set(state)
     callbacks = pp_callbacks.get()
-    try:
+
+    def end(_kind: type[BaseException] | None, primary: BaseException | None, _traceback: TracebackType | None) -> bool:
+        try:
+            callbacks.slot_end(state)
+        except BaseException as cleanup:
+            if primary is None:
+                raise
+            raise BaseExceptionGroup("pipeline slot and slot_end failed", [primary, cleanup]) from None
+        return False
+
+    with ExitStack() as stack:
+        stack.callback(_active_slot.reset, _active_slot.set(state))
         if callbacks is not None:
+            stack.push(end)
             callbacks.slot_begin(state)
         yield
-    finally:
-        try:
-            if callbacks is not None:
-                callbacks.slot_end(state)
-        finally:
-            _active_slot.reset(previous)
 
 
-def slot_selected(batch):
+def slot_selected(batch: Any) -> None:
     verify_callback()
     state = _active_slot.get()
-    state.has_batch = bool(batch)
-    state.is_empty_sync = state.has_batch and batch.is_empty()
+    state.selection = SelectedBatch(batch.is_empty()) if batch else NoBatch()
     callbacks = pp_callbacks.get()
     if callbacks is not None:
         callbacks.slot_selected(state)
 
 
-def slot_retired(slot):
+def slot_retired(slot: int) -> None:
     verify_callback()
     state = _active_slot.get()
     if slot != (state.slot + 1) % state.pp_loop_size:
@@ -108,7 +154,7 @@ def slot_retired(slot):
     state.retired_slot = slot
 
 
-def check_launch(scheduler, mb_id):
+def check_launch(scheduler: object, mb_id: int) -> None:
     verify_callback()
     state = current_slot(scheduler)
     if state is None or state.slot != mb_id or not state.has_batch:
