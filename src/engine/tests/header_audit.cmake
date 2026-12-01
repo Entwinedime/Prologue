@@ -4,8 +4,8 @@ execute_process(
     RESULT_VARIABLE status ERROR_VARIABLE includes
 )
 file(WRITE "${header}.includes" "${includes}")
-if(NOT status EQUAL 0 OR includes MATCHES "nlohmann/|warning:")
-    message(FATAL_ERROR "Standalone Stage 1 header audit failed:\n${includes}")
+if(NOT status EQUAL 0 OR includes MATCHES "nlohmann/|core/legacy/|warning:")
+    message(FATAL_ERROR "Standalone header audit failed:\n${includes}")
 endif()
 
 foreach(public_header IN LISTS headers)
@@ -17,7 +17,20 @@ foreach(public_header IN LISTS headers)
         RESULT_VARIABLE status ERROR_VARIABLE standalone
     )
     file(APPEND "${header}.includes" "\n${include_name} (-fsyntax-only -H)\n${standalone}")
-    if(NOT status EQUAL 0 OR standalone MATCHES "nlohmann/|warning:")
-        message(FATAL_ERROR "Standalone Stage 1 header audit failed for ${include_name}:\n${standalone}")
+    if(NOT status EQUAL 0 OR standalone MATCHES "nlohmann/|core/legacy/|warning:")
+        message(FATAL_ERROR "Standalone header audit failed for ${include_name}:\n${standalone}")
+    endif()
+endforeach()
+
+foreach(clean_source IN LISTS sources)
+    file(RELATIVE_PATH source_name "${source}" "${clean_source}")
+    execute_process(
+        COMMAND "${compiler}" -std=c++23 -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+            -fsyntax-only -H -I "${source}" -I "${generated}" -I "${codec_include}" "${clean_source}"
+        RESULT_VARIABLE status ERROR_VARIABLE standalone
+    )
+    file(APPEND "${header}.includes" "\n${source_name} (clean-room source -fsyntax-only -H)\n${standalone}")
+    if(NOT status EQUAL 0 OR standalone MATCHES "nlohmann/|core/legacy/|warning:")
+        message(FATAL_ERROR "Clean-room source audit failed for ${source_name}:\n${standalone}")
     endif()
 endforeach()

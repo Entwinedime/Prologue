@@ -16,7 +16,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     catch (const prologue::TemplateGap & gap) {
-        std::cerr << gap.details() << '\n';
+        std::cerr << prologue::wire_json(gap.details()).value() << '\n';
         return 1;
     }
     catch (const prologue::DiagnosticError & error) {

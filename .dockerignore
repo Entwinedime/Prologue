@@ -1,4 +1,8 @@
-.git
+**/.git
+.personal
+docs/note.md
+docs/windows
+docs/multi-agent-worflow-20261130/stages/stage-02.5a
 .env
 .env.*
 deprecated

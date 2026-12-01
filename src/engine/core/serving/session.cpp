@@ -42,7 +42,7 @@ nlohmann::json ServingSession::run() {
     std::vector<std::string_view> live_bindings;
     std::vector<std::size_t> retained;
     auto outputs = nlohmann::json::array();
-    const auto no_bindings = nlohmann::json::object();
+    const auto no_bindings = StructuredValue::object();
     bool plan = true;
 
     while (!control_.done() || !timeline_.done()) {
@@ -57,8 +57,8 @@ nlohmann::json ServingSession::run() {
             const auto supplied = times_.action_input(*action);
             const auto * native_bindings = supplied ? supplied->bindings() : nullptr;
             const auto inferred = action->work.find("bindings");
-            const auto & bindings = native_bindings ? *native_bindings
-                : inferred == action->work.end() ? no_bindings : *inferred;
+            const auto bindings = native_bindings ? structured_json(*native_bindings)
+                : inferred ? *inferred : no_bindings;
             const auto graph = participant.graphs.build(*action, bindings, times_.modeled() ? &origins : nullptr);
 
             // Resolve all service times before this action can commit any events or dependency bindings.

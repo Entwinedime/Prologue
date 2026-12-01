@@ -412,7 +412,7 @@ class LocalSchedulerBatch(LocalRule):
             else:
                 modeling.run_model("project", graph, asset_path(worker.source, worker.manifest["facts"]))
 
-            modeling.run_model("templates", library, graph)
+            modeling.run_model("compile-templates", library, graph)
             for i, query in enumerate(queries):
                 demand, answer = root / "query.json", root / f"answer-{i}.json"
                 write_json(demand, query)

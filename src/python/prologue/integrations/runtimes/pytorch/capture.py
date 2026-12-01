@@ -20,7 +20,7 @@ from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_mod
 from torch.utils.weak import WeakIdKeyDictionary
 
 from prologue.common.observation import ScopeParameters, SemanticCapture
-from prologue.integrations.runtimes.pytorch.shared import CpuTransfer
+from prologue.integrations.runtimes.pytorch.shared import CpuTransfer, gather_copy_predicate
 
 
 def tensor_leaves(tree):
@@ -208,17 +208,12 @@ class TensorUpload(TorchFunctionMode):
 class GatherLayout:
     @staticmethod
     def guard(shape: tuple[int, ...], rule: list[Any], dim: int, peers: int) -> list[Any]:
-        dim %= len(shape)
+        dim, predicate = gather_copy_predicate(shape, rule, dim, peers)
         gathered = torch.empty((peers, *shape), device="meta")
         output_shape = (*shape[:dim], peers * shape[dim], *shape[dim + 1:])
         result = gathered.movedim(0, dim).reshape(output_shape)
         copied = result.untyped_storage()._cdata != gathered.untyped_storage()._cdata
 
-        # Merging the moved group axis with the gathered axis needs a copy only when both strides matter.
-        predicate = [
-            "and", ["lt", 1, peers], ["lt", 1, ["mul", 1, *rule[:dim]]],
-            ["lt", 1, rule[dim]], ["lt", 0, ["mul", 1, *rule]],
-        ]
         return predicate if copied else ["eq", predicate, 0]
 
 

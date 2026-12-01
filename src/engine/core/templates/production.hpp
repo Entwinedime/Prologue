@@ -11,7 +11,7 @@ namespace prologue {
 struct EntrySpecification {
     std::size_t scope;
     std::string action;
-    nlohmann::json condition;
+    StructuredValue condition;
 };
 
 struct TemplateDeclarations {
@@ -20,14 +20,14 @@ struct TemplateDeclarations {
 };
 
 struct ObservedTemplateWork {
-    nlohmann::json domain;
+    StructuredValue domain;
     std::vector<SharedTemplateDefinition> definitions;
     std::vector<TemplateInterval> origins;
 };
 
 class TemplateCompiler {
 public:
-    static TemplateLibrary extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, nlohmann::json domain,
+    static TemplateLibrary extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, StructuredValue domain,
                                    std::vector<TemplateInterval> * origins = nullptr);
 };
 

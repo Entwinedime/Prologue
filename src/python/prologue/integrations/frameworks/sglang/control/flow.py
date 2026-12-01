@@ -157,6 +157,8 @@ class FlowExecution(CallSegments):
 
         # Submission facts belong to this segment, not to the caller context inherited by later children.
         work = {**frame.work, "continuation": frame.continuation}
+        if frame.operation in {"prebuilt_commit", "prebuilt_result"}:
+            work["prebuilt_members"] = frame.prebuilt_members
         self.scheduler.bind_state(work, accesses)
         condition = {**frame.observed_condition, "owner": frame.operation}
         if not frame.host_fragment:

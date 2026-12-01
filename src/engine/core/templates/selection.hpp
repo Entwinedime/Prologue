@@ -6,9 +6,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/templates/library.hpp"
 
@@ -16,12 +17,14 @@ namespace prologue {
 
 class TemplateGap final : public std::invalid_argument {
 public:
-    explicit TemplateGap(nlohmann::json details);
-    const nlohmann::json & details() const { return details_; }
+    explicit TemplateGap(StructuredValue details);
+    const StructuredValue & details() const { return details_; }
 
 private:
-    nlohmann::json details_;
+    StructuredValue details_;
 };
+
+using SelectionResult = std::variant<TemplateEntry, TemplateGap>;
 
 // The immutable library outlives this index; dynamic target choices never modify its source candidates.
 class TemplateSelection {
@@ -30,10 +33,12 @@ public:
     TemplateSelection(const TemplateSelection &) = delete;
     TemplateSelection & operator=(const TemplateSelection &) = delete;
     const TemplateLibrary & library() const { return library_; }
-    TemplateEntry select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
-                         const std::map<std::string, StateBindings> & state_inputs = {}, const nlohmann::json & work = nullptr) const;
-    nlohmann::json query(const nlohmann::json & demand) const;
-    void validate_branches(const TemplateFrame & frame) const;
+    TemplateEntry select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+                         const std::map<std::string, StateBindings> & state_inputs = {}, const StructuredValue & work = nullptr) const;
+    SelectionResult select_result(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+                                  const std::map<std::string, StateBindings> & state_inputs = {},
+                                  const StructuredValue & work = nullptr) const;
+    StructuredValue query(const StructuredValue & demand) const;
 
 private:
     struct Candidate {
@@ -43,10 +48,6 @@ private:
     };
     using Family = std::vector<Candidate>;
 
-    struct ActionFamilies {
-        std::set<std::size_t> observed;
-        std::set<std::size_t> imported;
-    };
 
     class FamilyIndex;
     class FrameSelection;
@@ -54,7 +55,7 @@ private:
     const TemplateLibrary & library_;
     std::vector<Family> families_;
     std::map<const TemplateFrame *, std::size_t> membership_;
-    std::map<std::pair<std::string, nlohmann::json>, ActionFamilies> roots_;
+    std::map<std::pair<std::string, StructuredValue>, std::set<std::size_t>> roots_;
 };
 
 class TemplateSelections {

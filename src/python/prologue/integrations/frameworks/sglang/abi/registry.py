@@ -4,6 +4,7 @@ from functools import lru_cache
 from importlib import import_module
 from pkgutil import iter_modules, resolve_name
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.integrations.bindings import platform_domain, route
 from prologue.integrations.frameworks.sglang.abi import profiles
 from prologue.integrations.frameworks.sglang.abi.contract import NativeSymbols, SGLangABI
@@ -26,7 +27,8 @@ def select(revision=None, capabilities=frozenset()) -> SGLangABI:
                   (not revision or revision in profile.aliases or revision == profile.revision or
                    (len(revision) >= 8 and profile.revision.startswith(revision)))]
     if len(candidates) != 1:
-        raise ValueError(f"cannot select one native ABI for {revision!r} and {sorted(capabilities)}")
+        raise ContractError(ErrorCode.UNSUPPORTED_ABI,
+                            f"cannot select one native ABI for {revision!r} and {sorted(capabilities)}")
     return candidates[0]
 
 

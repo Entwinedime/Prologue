@@ -6,6 +6,27 @@ from functools import partial
 from operator import itemgetter
 
 from prologue.common.cost import cost_features
+from prologue.common.io import I64_LIMIT
+
+
+def gather_copy_predicate(shape, rule, dim, peers):
+    if len(shape) != len(rule) or not shape or type(peers) is not int or not 1 <= peers < I64_LIMIT:
+        raise ValueError("invalid gather geometry")
+    elements = peers
+    for extent in shape:
+        if type(extent) is not int or not 0 <= extent < I64_LIMIT or extent and elements > (I64_LIMIT - 1) // extent:
+            raise OverflowError("gather geometry is outside nonnegative int64")
+        elements *= extent
+    dim %= len(shape)
+    if shape[dim] and peers > (I64_LIMIT - 1) // shape[dim]:
+        raise OverflowError("gather axis is outside int64")
+
+    # A copy needs a leading stride and a gather-axis stride. Empty tensors share storage.
+    predicate = [
+        "and", ["lt", 1, peers], ["or", 0, *[["le", 2, axis] for axis in rule[:dim]]],
+        ["lt", 1, rule[dim]], *[["le", 1, axis] for axis in rule],
+    ]
+    return dim, predicate
 
 
 class CpuTransfer:

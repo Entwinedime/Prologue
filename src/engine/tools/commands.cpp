@@ -39,6 +39,7 @@
 #include "core/templates/production.hpp"
 #include "core/templates/library.hpp"
 #include "core/templates/selection.hpp"
+#include "adapters/sglang/contract.hpp"
 
 namespace {
 
@@ -174,7 +175,8 @@ using CommandResult = std::optional<Json>;
 
 TemplateLibrary read_template_library(const std::filesystem::path & path) {
     const JsonFile file(path);
-    return TemplateLibrary::read(root_view(file));
+    const auto document = structured_json(root_view(file).materialize());
+    return sglang::read_library(document);
 }
 
 CommandResult project(const Arguments & args) {
@@ -186,14 +188,23 @@ CommandResult project(const Arguments & args) {
     return std::nullopt;
 }
 
-CommandResult templates_command(const Arguments & args) {
+TemplateLibrary compile_observation(const Arguments & args) {
     ObservedSource source(args.files[0]);
     if (const auto root = args.options.find("--root-site"); root != args.options.end()) {
         auto & [graph, entries] = source.declarations;
         std::erase_if(entries, [&](const auto & entry) { return graph.scopes.at(entry.scope).info.site != root->second; });
         if (entries.empty()) throw std::invalid_argument("requested root site has no observed template entry");
     }
-    return source.adapter.compile(source.declarations).document();
+    return source.adapter.compile(source.declarations);
+}
+
+CommandResult templates_command(const Arguments & args) {
+    const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
+    return compile_observation(args).addressed_document(digest);
+}
+
+CommandResult compile_templates(const Arguments & args) {
+    return templates_command(args);
 }
 
 CommandResult identities_command(const Arguments & args) {
@@ -272,8 +283,9 @@ CommandResult link_templates(const Arguments & args) {
     const std::filesystem::path directory(args.files[1]);
     if (!std::filesystem::create_directory(directory)) throw std::invalid_argument("template output directory already exists");
     try {
+        const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
         for (const auto & library : libraries)
-            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(library.document());
+            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(library.addressed_document(digest));
     }
     catch (...) {
 
@@ -290,34 +302,28 @@ CommandResult query_template(const Arguments & args) {
     return TemplateSelection(library).query(read_json(args.files[1]));
 }
 
-CommandResult template_evidence(const Arguments & args) {
-    const auto library = read_template_library(args.files[0]);
-    const auto observed = read_template_library(args.files[1]);
-    return observed.evidence(read_json(args.files[2]), library);
-}
-
-CommandResult join_observation(const Arguments & args) {
+CommandResult import_templates(const Arguments & args) {
     auto worker = read_template_library(args.files[0]);
-    worker.join_observation(read_template_library(args.files[1]));
-    return worker.document();
+    const auto digest = sglang::contract_identity().at("shared_digest").get<std::string>();
+    worker.import_closed_entries(read_template_library(args.files[1]), digest);
+    return worker.addressed_document(digest);
 }
 
-CommandResult supplement_template(const Arguments & args) {
-    const auto library = read_template_library(args.files[0]);
-    return library.supplement(read_json(args.files[1]), read_json(args.files[2])).document();
+CommandResult sglang_contract_identity(const Arguments &) {
+    return sglang::contract_identity();
 }
 
 CommandResult instantiate(const Arguments & args) {
     const auto library = read_template_library(args.files[0]);
     const auto source = read_json(args.files[1]);
-    const auto environment = std::make_shared<const Json>(source.at("environment"));
+    const auto environment = std::make_shared<const StructuredValue>(structured_json(source.at("environment")));
     const auto domain = framework(*environment).domain(*environment);
     const auto parameters = read_parameters(source.at("parameters"));
     std::vector<Resource> resources;
     for (const auto & resource : source.at("resources").get_ref<const Json::array_t &>())
         resources.push_back(Resource::read(resource));
 
-    GraphInvocation call{ parameters, resources, std::make_shared<const Json>(source.at("work")),
+    GraphInvocation call{ parameters, resources, std::make_shared<const StructuredValue>(structured_json(source.at("work"))),
                           source.at("identity").get<std::string>(), environment, domain, {} };
     call.pools = source.at("pools").get<std::map<std::string, std::string>>();
     if (source.contains("signals")) call.signals = source.at("signals").get<std::map<std::string, std::string>>();
@@ -384,14 +390,14 @@ constexpr Command commands[]{
     {"project", "<native-facts.json> <coarse.json> [--evidence]", 2, project, evidence},
     {"action-layouts", "<observed-coarse.json> <layouts.json>", 2, action_layouts},
     {"templates", "<coarse.json> <templates.json> [--root-site <site>]", 2, templates_command, root_site},
+    {"compile-templates", "<coarse.json> <templates.json> [--root-site <site>]", 2, compile_templates, root_site},
     {"work-identities", "<observed-coarse.json> <work.json>", 2, identities_command},
     {"work-costs", "<observed-coarse.json> <costs.json> <services.json> [--bindings]", 3, costs_command, bindings},
     {"cost-points", "<points.json> <costs.json> <estimates.json> [--bindings]", 3, points_command, bindings},
     {"link-templates", "<source-libraries.json> <output-directory>", 2, link_templates},
     {"query-template", "<templates.json> <query.json> <answer.json>", 3, query_template},
-    {"join-observation", "<worker.json> <observed.json> <candidate.json>", 3, join_observation},
-    {"template-evidence", "<templates.json> <observed-templates.json> <measured-call.json> <evidence.json>", 4, template_evidence},
-    {"supplement-template", "<templates.json> <query.json> <evidence.json> <candidate.json>", 4, supplement_template},
+    {"import-templates", "<worker.json> <observed.json> <candidate.json>", 3, import_templates},
+    {"sglang-contract", "<contract-identity.json>", 1, sglang_contract_identity},
     {"instantiate", "<templates.json> <invocation.json> <coarse.json>", 3, instantiate},
     {"execute", "<coarse.json> <given-timing.json> <execution.json> [--trace <execution.jsonl>]", 3, execute_command, trace},
     {"replay", "<fixed-execution.json> <services.json> <event-times.json>", 3, replay_command},
@@ -422,7 +428,7 @@ void run_commands(std::span<char * const> words) {
         return;
     }
     const auto command = std::ranges::find(commands, name, &Command::name);
-    if (command == std::end(commands)) throw std::invalid_argument(usage());
+    if (command == std::end(commands)) throw std::invalid_argument("unknown command: " + std::string(name));
     words = words.subspan(1);
     if (words.size() == 1 && std::string_view(words.front()) == "--help") {
         std::cout << help(*command);

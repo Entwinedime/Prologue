@@ -3,7 +3,6 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "adapters/sglang/serving.hpp"
 #include "adapters/sglang/templates.hpp"
 #include "adapters/sglang/workers.hpp"
 
@@ -14,9 +13,9 @@ const Framework & framework_named(std::string_view name) {
     static const std::map<std::string_view, Framework> adapters{
         {"sglang", {sglang::NativeTemplates::describe, sglang::NativeTemplates::compile, sglang::NativeTemplates::observed_work,
                     sglang::NativeTemplates::domain, sglang::link_serving_libraries,
-                    [](const TemplateLibrary & library, const nlohmann::json & target) -> std::unique_ptr<LocalWorkerBindings> {
+                    [](const TemplateLibrary & library, const StructuredValue & target) -> std::unique_ptr<LocalWorkerBindings> {
                         return std::make_unique<sglang::WorkerBindings>(library, target);
-                    }, sglang::serve}}
+                    }}}
     };
     const auto found = adapters.find(name);
     if (found == adapters.end()) throw std::invalid_argument("unsupported serving framework: " + std::string(name));
@@ -24,10 +23,6 @@ const Framework & framework_named(std::string_view name) {
 }
 
 } // namespace
-
-const Framework & framework(const nlohmann::json & environment) {
-    return framework_named(environment.at("framework").get_ref<const std::string &>());
-}
 
 const Framework & framework(const StructuredValue & environment) {
     return framework_named(std::get<std::string>(environment.at("framework").value));

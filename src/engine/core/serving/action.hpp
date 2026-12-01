@@ -1,6 +1,6 @@
 #pragma once
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/contracts/serving.hpp"
 
@@ -10,12 +10,12 @@ namespace prologue {
 struct ServingAction {
     TaskIdentity task;
     std::string name;
-    nlohmann::json condition;
+    StructuredValue condition;
     Parameters parameters;
-    nlohmann::json work;
+    StructuredValue work;
 
     // emits_output separates a publication from the later native request-state update.
-    nlohmann::json outputs;
+    StructuredValue outputs;
 };
 
 } // namespace prologue

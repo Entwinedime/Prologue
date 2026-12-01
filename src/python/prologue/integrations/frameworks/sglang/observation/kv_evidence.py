@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from prologue.common.io import read_json
+from prologue.common.sglang_contract import sglang_contract
 from prologue.integrations.frameworks.sglang.shared.kv_layout import KvBufferAddresses, MhaKvLayout
 
 
@@ -244,10 +245,9 @@ class NativeKvFacts:
                            for a, b in pairwise(services))):
                 raise ValueError("native chunk services lack one serial synchronous caller")
 
-            self.recording["scopes"][parent]["ports"].append({
-                "name": "transfer.complete", "direction": "output", "use": "signal",
-                "boundary": {"scope": services[-1]["id"], "interval": "service", "side": "end"},
-            })
+            self.recording["scopes"][parent]["ports"].append(sglang_contract().signal_boundary(
+                "transfer.complete", scope=services[-1]["id"], interval="service", side="end",
+            ))
 
         return self.recording
 

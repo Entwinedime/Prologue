@@ -588,6 +588,16 @@ void CoarseGraph::validate_events() const {
     }
 }
 
+std::size_t CoarseGraph::packed_row_owner(std::size_t scope, const RowCall & row) const {
+    auto owner = scope;
+    for (std::size_t depth = 0; depth < row.packing_depth; ++depth) {
+        const auto parent = scopes.at(owner).info.parent;
+        if (!parent || *parent >= owner) throw std::invalid_argument("row call packing owner is outside its ancestors");
+        owner = *parent;
+    }
+    return owner;
+}
+
 void CoarseGraph::validate_ports(OrderedIntervals & ordered_intervals) const {
     std::map<std::string, std::string> buffers;
     struct TableWrites {
@@ -602,22 +612,29 @@ void CoarseGraph::validate_ports(OrderedIntervals & ordered_intervals) const {
 
         if (const auto & row = scopes[scope].info.row_call) {
             if (!parent) throw std::invalid_argument("a row call requires a parent packing its destination");
-            const auto & packed = scopes[*parent].port(row->parent_port, Direction::Output);
+            const auto pack_owner = packed_row_owner(scope, *row);
+            const auto & packed = scopes[pack_owner].port(row->parent_port, Direction::Output);
             const auto & source = scopes[scope].port(row->source_port, Direction::Input);
             const auto & destination = scopes[scope].port(row->destination_port, Direction::Output);
             if (!packed.tensor || !packed.tensor->packing || !source.tensor || !destination.tensor)
                 throw std::invalid_argument("row call requires its input slice, written slice and packed parent output");
-            const auto & slice = packed.tensor->packing->slices.at(row->member);
-            const auto length = slice.at("target")[1].get<std::int64_t>() - slice.at("target")[0].get<std::int64_t>();
             const auto members = admitted_members(*scopes[scope].info.work);
+            const auto local = admitted_members(*scopes[*parent].info.work);
+            if (members.size() != 1 || row->member >= local.size() || members.front() != local[row->member])
+                throw std::invalid_argument("row call member differs from its immediate caller");
+            const auto all = admitted_members(*scopes[pack_owner].info.work);
+            const auto member = std::ranges::find_if(all, [&](const auto & value) { return value.at("id") == members.front().at("id"); });
+            if (member == all.end()) throw std::invalid_argument("row call has no admitted packing member");
+            const auto position = static_cast<std::size_t>(member - all.begin());
+            const auto & slice = packed.tensor->packing->slices.at(position);
+            const auto length = slice.at("target")[1].get<std::int64_t>() - slice.at("target")[0].get<std::int64_t>();
             const std::vector<std::int64_t> shape{ length };
-            auto & writes = row_writers[{*parent, row->parent_port}];
+            auto & writes = row_writers[{pack_owner, row->parent_port}];
             if (writes.members.empty()) writes.source_storage = source.tensor->storage;
             if (writes.source_storage != source.tensor->storage || packed.use != PortUse::Data || destination.use != PortUse::Data
-                || members.size() != 1 || members.front() != scopes[*parent].info.work->at("members").at(row->member)
-                || members.front().at("id") != slice.at("request") || source.tensor->shape != shape || destination.tensor->shape != shape
+                || member->at("id") != slice.at("request") || source.tensor->shape != shape || destination.tensor->shape != shape
                 || destination.tensor->storage != packed.tensor->storage || destination.tensor->dtype != packed.tensor->dtype
-                || destination.tensor->writer != scope || !writes.members.insert(row->member).second)
+                || destination.tensor->writer != scope || !writes.members.insert(position).second)
                 throw std::invalid_argument("row call does not own the declared member and destination slice");
 
             // Publishing a packed output must follow every contributing device write, including writes on other streams.
@@ -686,7 +703,8 @@ void CoarseGraph::validate_state_access(OrderedIntervals & ordered_intervals) co
     for (std::size_t scope = 0; scope < scopes.size(); ++scope) {
         std::map<std::pair<std::string_view, std::string_view>, const StateSlot *> slots;
         for (const auto & slot : scopes[scope].info.state_slots) {
-            if (slot.owner_scope != scope || !slots.emplace(std::pair{slot.state_domain, slot.slot_name}, &slot).second)
+            const std::pair<std::string_view, std::string_view> identity{slot.state_domain, slot.slot_name};
+            if (slot.owner_scope != scope || !slots.emplace(identity, &slot).second)
                 throw DiagnosticError({ErrorCode::invalid_reference, "/scopes/state_slots", "state slot owner differs or slot is repeated"});
         }
         const auto check_interval = [&](const auto & access, const std::string & name) {

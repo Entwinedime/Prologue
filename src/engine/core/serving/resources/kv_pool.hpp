@@ -76,7 +76,7 @@ public:
     void declare_resources(std::size_t slots, PageReuse reuse);
     void bind_prefix(std::size_t request, std::size_t node, std::int64_t tokens);
     void release(std::size_t request);
-    bool return_pages(std::span<const std::size_t> pages);
+    void return_pages(std::span<const std::size_t> pages);
 
 private:
     std::int64_t pages_for(std::int64_t tokens) const;

@@ -44,6 +44,7 @@ struct NativeInstance {
     std::int64_t prefill_chunk_tokens = 0;
     bool mixed_batches = false;
     nlohmann::json expert_routes = nullptr;
+    std::int64_t pp_async_batch_depth = 0;
 };
 
 // The peer owns native queues and progress; this endpoint owns delivery and in-flight work only.

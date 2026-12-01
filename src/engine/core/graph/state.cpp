@@ -125,17 +125,24 @@ StructuredValue RowPacking::bind(const StructuredValue & work, const Parameters 
 RowCall RowCall::read(const StructuredValue & source) {
     RowCall result{ static_cast<std::size_t>(read_nonnegative_integer(source.at("member"), "member")), source.at("parent_port").get<std::string>(),
                    source.at("source_port").get<std::string>(), source.at("destination_port").get<std::string>() };
-    if (result.parent_port.empty() || result.source_port.empty() || result.destination_port.empty())
+    if (const auto * depth = source.find("packing_depth"))
+        result.packing_depth = static_cast<std::size_t>(read_nonnegative_integer(*depth, "packing_depth"));
+    if (result.packing_depth == 0 || result.parent_port.empty() || result.source_port.empty() || result.destination_port.empty())
         throw std::invalid_argument("a row call requires its source, destination and parent output ports");
     return result;
 }
 
 StructuredValue RowCall::document() const {
-    return {{ "member", member }, { "parent_port", parent_port }, { "source_port", source_port }, { "destination_port", destination_port }};
+    StructuredValue result{{ "member", member }, { "parent_port", parent_port }, { "source_port", source_port },
+                           { "destination_port", destination_port }};
+    if (packing_depth != 1) result["packing_depth"] = packing_depth;
+    return result;
 }
 
 std::span<const StructuredValue> admitted_members(const StructuredValue & work) {
     const auto members = work.find("members");
+    if (members && !members->is_array())
+        throw DiagnosticError({ErrorCode::invalid_value, "/work/members", "expected an array of admitted members"});
     return !members ? std::span<const StructuredValue>{} : members->elements();
 }
 

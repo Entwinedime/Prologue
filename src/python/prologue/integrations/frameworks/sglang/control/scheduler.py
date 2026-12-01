@@ -151,12 +151,16 @@ class NativeScheduler(Scheduler):
 
     @staticmethod
     def control_args(model_path, source, settings, cache):
+        depth = settings.get("pp_async_batch_depth", 0)
+        if type(depth) is not int or not 0 <= depth < (1 << 63) - source["pp"]:
+            raise ValueError("invalid native pipeline slot range")
         return ServerArgs(
             model_path=model_path,
             dtype=source["dtype"].removeprefix("torch."),
             tp_size=source["tp"],
             ep_size=source["ep"],
             pp_size=source["pp"],
+            pp_async_batch_depth=depth,
             moe_a2a_backend=source["moe_a2a_backend"],
             deepep_mode=source["deepep_mode"],
 

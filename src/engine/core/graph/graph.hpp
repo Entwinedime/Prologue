@@ -96,6 +96,7 @@ struct HostTail {
 
 class CoarseGraph {
 public:
+    std::size_t packed_row_owner(std::size_t scope, const RowCall & row) const;
     static CoarseGraph read(const StructuredValue & source);
     StructuredValue document(bool include_environment = true) const;
     void write(std::ostream & output, const StructuredValue * evidence = nullptr) const;

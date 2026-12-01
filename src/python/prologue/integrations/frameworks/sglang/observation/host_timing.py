@@ -183,6 +183,11 @@ class NativeHostSamples(ServingCuts):
         with self.scope(*ReceiverTableCopies.cut, work=work, parameters=parameters) as scope:
             return self.timed_call(scope, operation, *args, **kwargs)
 
+    def observe_prebuilt_member(self, frame, member, index):
+        work = {"phase": frame.work["phase"], "rank": frame.work["rank"], "members": [member]}
+        return self.native_call("prebuilt_member", frame.original, parameters={}, work=work,
+                                bindings={"prebuilt_member": index})
+
     @contextmanager
     def fragment(self, frame):
         entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
@@ -192,6 +197,8 @@ class NativeHostSamples(ServingCuts):
             yield
         occurrence["bindings"]["condition"] = frame.observed_condition
         occurrence["work"]["continuation"] = frame.continuation
+        if frame.operation in {"prebuilt_commit", "prebuilt_result"}:
+            occurrence["work"]["prebuilt_members"] = frame.prebuilt_members
 
     @contextmanager
     def boundary(self, original, boundary):

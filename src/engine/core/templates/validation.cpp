@@ -1,4 +1,4 @@
-#include "core/legacy/json_io.hpp"
+#include "core/contracts/json.hpp"
 #include "core/contracts/checked_duration.hpp"
 
 #include "core/templates/library.hpp"
@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "core/templates/selection.hpp"
+#include "core/templates/guard.hpp"
 
 namespace prologue {
 namespace {
@@ -21,25 +22,31 @@ void variables(const auto & expression, const std::set<std::string> & parameters
     }
 }
 
-void reference(const TemplateDefinition & owner, const TemplateReference & endpoint) {
+void reference(const TemplateDefinition & owner, const TemplateReference & endpoint, bool member_edge = false) {
     if (endpoint.imported) {
         if (endpoint.child || endpoint.event >= owner.imports.size()) throw std::invalid_argument("invalid imported template endpoint");
         return;
     }
     if (endpoint.child) {
+        if (!member_edge && owner.map_members && owner.map_members->child_slots().contains(*endpoint.child))
+            throw DiagnosticError({ErrorCode::invalid_reference, "/map_members/body", "mapped children do not have a fixed endpoint"});
         const auto & callee = owner.children.at(*endpoint.child).contract;
         if (endpoint.event >= callee.exports.size()) throw std::invalid_argument("undefined child interface endpoint");
     }
     else if (endpoint.event >= owner.events.size()) throw std::invalid_argument("undefined local template endpoint");
 }
 
-void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const nlohmann::json> members);
+void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const StructuredValue> members);
 
 void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std::map<std::string, std::string> & buffers,
            std::vector<std::size_t> & path, std::vector<const TemplateFrame *> & owners) {
     owners.push_back(&bindings);
     const auto & definition = *library.definitions.at(bindings.definition);
+    if (!path.empty() && definition.map_members)
+        throw DiagnosticError({ErrorCode::invalid_reference, "/map_members", "member maps are supported only at the root"});
     variables(bindings.guard, definition.parameters);
+    require_linear_guard(bindings.guard.extents.document());
+    for (const auto & rule : bindings.guard.branches) require_linear_guard(rule.document());
     if (!bindings.bindings.is_object() || bindings.resources.size() != definition.resources.size() || bindings.tensors.size() != definition.ports.size()
         || bindings.children.size() != definition.children.size() || bindings.constants.size() != definition.fixed.size()
         || bindings.state.kv.size() != definition.kv_accesses.size() || bindings.state.slots.size() != definition.slot_accesses.size())
@@ -60,7 +67,8 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
     for (const auto & name : definition.fixed) bindings.constants.at(name);
     std::map<std::pair<std::string_view, std::string_view>, const StateSlot *> state_slots;
     for (const auto & slot : bindings.state_slots) {
-        if (slot.owner_scope != 0 || !state_slots.emplace(std::pair{slot.state_domain, slot.slot_name}, &slot).second)
+        const std::pair<std::string_view, std::string_view> identity{slot.state_domain, slot.slot_name};
+        if (slot.owner_scope != 0 || !state_slots.emplace(identity, &slot).second)
             throw DiagnosticError({ErrorCode::invalid_reference, "/frame/state_slots", "invalid owner or duplicate slot"});
     }
     const auto require_access = [&](const std::string & domain, const std::string & name, StateAccess access) {
@@ -123,21 +131,15 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
             throw std::invalid_argument("child implementation differs from the caller interface");
     }
     owners.pop_back();
-    for (const auto & alternative : bindings.alternatives) {
-        if (path.empty()) throw std::invalid_argument("root observations belong to action entries");
-        if (library.call_interface(alternative.frame) != library.call_interface(bindings))
-            throw std::invalid_argument("measured child changes the caller interface at " + bindings.site);
-        frame(library, alternative.frame, buffers, path, owners);
-        const auto work = alternative.input.work();
-        observed_frame(library, alternative.frame, alternative.input.parameters, admitted_members(work));
-    }
 }
 
-void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const nlohmann::json> members) {
+void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const StructuredValue> members) {
     const auto & definition = *library.definitions[bindings.definition];
     parameters = bindings.bind(definition, std::move(parameters));
     if (bindings.guard.evaluate(parameters) == 0) throw std::invalid_argument("local template guard contradicts its source at " + bindings.site);
+    const auto mapped = definition.map_members ? definition.map_members->child_slots() : std::set<std::size_t>{};
     for (std::size_t child = 0; child < definition.children.size(); ++child) {
+        if (mapped.contains(child)) continue;
         auto bound = definition.children[child].bind(parameters, members);
         observed_frame(library, bindings.children[child], std::move(bound.parameters), bound.members);
     }
@@ -152,6 +154,9 @@ SharedTemplateDefinition TemplateDefinition::freeze(TemplateDefinition definitio
 
 void TemplateDefinition::validate() const {
     const auto & definition = *this;
+    if (definition.empty_members_no_effects &&
+        (!definition.map_members || definition.map_members->child_slots().size() != definition.children.size()))
+        throw DiagnosticError({ErrorCode::invalid_value, "/empty_members_no_effects", "empty member semantics require a map without fixed children"});
     if (definition.role.empty() || !std::ranges::includes(definition.parameters, definition.fixed))
         throw std::invalid_argument("invalid template role or fixed parameters");
     for (const auto & resource : definition.resources) {
@@ -160,9 +165,15 @@ void TemplateDefinition::validate() const {
     }
     for (const auto resource : definition.events) definition.resources.at(resource);
     for (const auto resource : definition.imports) definition.resources.at(resource);
+    const auto mapped = definition.map_members ? definition.map_members->child_slots() : std::set<std::size_t>{};
+    for (const auto index : mapped) {
+        if (index >= definition.children.size() || !definition.children[index].imports.empty())
+            throw DiagnosticError({ErrorCode::invalid_reference, "/map_members/body", "mapped branch needs a closed member child"});
+    }
 
     // Shared callers constrain interfaces; the finite frame tree owns concrete implementation choices.
-    for (const auto & child : definition.children) {
+    for (std::size_t index = 0; index < definition.children.size(); ++index) {
+        const auto & child = definition.children[index];
         const auto & callee = child.contract;
         if (callee.role.empty() || !std::ranges::includes(callee.parameters, callee.fixed))
             throw std::invalid_argument("invalid child interface role or fixed parameters");
@@ -170,22 +181,24 @@ void TemplateDefinition::validate() const {
         for (const auto endpoint : callee.imports) callee.boundaries.at(endpoint);
         for (const auto endpoint : callee.exports) callee.boundaries.at(endpoint);
         for (const auto & [source, target] : callee.causality) {
-            callee.boundaries.at(source);
-            callee.boundaries.at(target);
-            if (source == target) throw std::invalid_argument("child interface has cyclic boundary causality");
+            if (source >= callee.boundaries.size() || target >= callee.boundaries.size())
+                throw DiagnosticError({ErrorCode::invalid_reference, "/child_slots/causality", "undeclared causal boundary"});
+            if (source == target)
+                throw DiagnosticError({ErrorCode::cycle, "/child_slots/causality", "child interface has cyclic boundary causality"});
         }
         if (child.imports.size() != callee.imports.size() || child.arguments.size() != callee.parameters.size() - callee.fixed.size())
             throw std::invalid_argument("template call arguments or imports are incomplete");
         for (const auto & [name, expression] : child.arguments) {
             if (!callee.parameters.contains(name) || callee.fixed.contains(name))
                 throw std::invalid_argument("template call overrides a fixed or unknown parameter");
-            if (child.row) variables(expression, {"context_tokens", "new_tokens"});
+            if (child.row || mapped.contains(index)) variables(expression, {"context_tokens", "new_tokens"});
             else variables(expression, definition.parameters);
         }
     }
 
     for (const auto & piece : definition.work) {
         require_repeat(piece.repeat_count);
+        if (piece.repeat) variables(*piece.repeat, definition.parameters);
         definition.resources.at(piece.resource);
         if (piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary) throw std::invalid_argument("template charges a wait or pure boundary");
         if (piece.copy) {
@@ -203,6 +216,15 @@ void TemplateDefinition::validate() const {
     for (const auto & edge : definition.edges) {
         reference(definition, edge.source);
         reference(definition, edge.target);
+    }
+    for (const auto & link : definition.member_edges) {
+        const auto & [source, target, kind] = link.edge;
+        const bool source_member = source.child && mapped.contains(*source.child);
+        const bool target_member = target.child && mapped.contains(*target.child);
+        if ((source_member && target_member) != link.adjacent || (!source_member && !target_member))
+            throw DiagnosticError({ErrorCode::invalid_reference, "/member_edges", "edge has no corresponding map occurrence"});
+        reference(definition, source, true);
+        reference(definition, target, true);
     }
     for (const auto & access : definition.slot_accesses) {
         if (access.field.empty() || access.members.empty())
@@ -269,6 +291,7 @@ void TemplateLibrary::validate_observations() const {
         if (entry.action.empty() || !entry.condition.is_object() || entry.frame.definition >= definitions.size()
             || !definitions[entry.frame.definition]->imports.empty())
             throw std::invalid_argument("template action requires a name, condition and closed definition");
+        verify_rebindings(entry.frame);
         std::map<std::string, std::string> buffers;
         std::vector<std::size_t> path;
         std::vector<const TemplateFrame *> owners;
@@ -288,11 +311,10 @@ void TemplateLibrary::validate() const {
 void TemplateLibrary::validate_selection() const {
     // A published library must select one implementation for its own observations, before any serving run needs it.
     const TemplateSelection selection(*this);
-    std::set<std::tuple<std::string, nlohmann::json, ObservedArguments, nlohmann::json>> checked;
+    std::set<std::tuple<std::string, StructuredValue, ObservedArguments, StructuredValue>> checked;
     for (const auto & entry : entries) {
-        selection.validate_branches(entry.frame);
         const auto inputs = entry.frame.state_inputs();
-        auto state = nlohmann::json::object();
+        auto state = StructuredValue::object();
         for (const auto & [name, value] : inputs) state[name] = value.document();
         for (const auto & point : entry.observations) {
             if (checked.emplace(entry.action, entry.condition, point, state).second)

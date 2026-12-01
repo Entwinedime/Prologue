@@ -5,9 +5,12 @@ from contextlib import nullcontext
 
 from prologue.integrations.bindings import device_runtime, platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
+from prologue.integrations.frameworks.sglang.abi.native_patch import activation, verify_loaded
 
 
+@activation()
 def install(description):
+    verify_loaded()
     runtime = device_runtime()
     device_api = f"torch.{platform_domain().device_type}"
     shard_transport = None

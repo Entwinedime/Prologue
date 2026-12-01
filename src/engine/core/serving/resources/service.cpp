@@ -162,10 +162,10 @@ nlohmann::json ResourceService::call(const nlohmann::json & message, const std::
         for (const auto page : pages) {
             if (page >= pool_.capacity().pages) throw std::invalid_argument("returned page lies outside its pool");
         }
-        const auto destination_empty = pool_.return_pages(pages);
+        pool_.return_pages(pages);
         changes_.returned_pages.insert(changes_.returned_pages.end(), pages.begin(), pages.end());
         changes_.capacity_increased |= !pages.empty();
-        return destination_empty;
+        return pages.size();
     }
     throw std::invalid_argument("unknown resource operation: " + kind);
 }

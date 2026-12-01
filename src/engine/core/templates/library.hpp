@@ -16,14 +16,14 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/graph/graph.hpp"
 #include "core/graph/types.hpp"
+#include "core/templates/member_map.hpp"
 
 namespace prologue {
 
-class JsonValue;
 
 // A caller sees a direct child's exported boundary, never its private event numbering.
 struct TemplateReference {
@@ -31,8 +31,8 @@ struct TemplateReference {
     std::optional<std::size_t> child;
     bool imported;
 
-    static TemplateReference read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static TemplateReference read(const StructuredValue & source);
+    StructuredValue document() const;
 };
 
 struct TemplateWork {
@@ -42,17 +42,24 @@ struct TemplateWork {
     TemplateReference finish;
     std::shared_ptr<const TensorCopy> copy{};
     std::int64_t repeat_count = 1;
+    std::optional<Expression> repeat{};
 };
 
 struct TemplateInterval {
     std::size_t definition;
     std::size_t interval;
+    bool legacy = true;
 };
 
 struct TemplateEdge {
     TemplateReference source;
     TemplateReference target;
     Relation kind;
+};
+
+struct MemberEdge {
+    TemplateEdge edge;
+    bool adjacent;
 };
 
 struct TemplatePort {
@@ -65,8 +72,8 @@ struct TemplatePort {
     std::optional<StreamWait<TemplateReference>> wait{};
     std::optional<TemplateReference> rendezvous{};
 
-    nlohmann::json operand(const std::map<std::string, Expression> & arguments = {}) const;
-    nlohmann::json document() const;
+    StructuredValue operand(const std::map<std::string, Expression> & arguments = {}) const;
+    StructuredValue document() const;
 };
 
 struct TemplateInterface {
@@ -80,14 +87,15 @@ struct TemplateInterface {
     std::vector<std::size_t> imports;
     std::vector<std::size_t> exports;
     std::vector<std::size_t> boundaries;
-    nlohmann::json ports;
+    StructuredValue ports;
 
     // Caller-visible reachability is invariant across implementations sharing this interface.
     std::vector<std::pair<std::size_t, std::size_t>> causality;
 
-    static TemplateInterface read(const nlohmann::json & source);
-    nlohmann::json document() const;
+    static TemplateInterface read(const StructuredValue & source);
+    StructuredValue document() const;
     bool operator==(const TemplateInterface &) const = default;
+    std::optional<std::size_t> compatible_export(std::size_t ordinal, const TemplateInterface & other) const;
 };
 
 struct TemplateCall {
@@ -98,10 +106,17 @@ struct TemplateCall {
 
     struct Inputs {
         Parameters parameters;
-        std::span<const nlohmann::json> members;
+        std::span<const StructuredValue> members;
     };
-    Inputs bind(const Parameters & parent, std::span<const nlohmann::json> members) const;
+    Inputs bind(const Parameters & parent, std::span<const StructuredValue> members) const;
 };
+
+struct SerialMemberEnds {
+    std::set<std::size_t> head;
+    std::set<std::size_t> tail;
+};
+
+using SerialMemberLanes = std::map<std::size_t, SerialMemberEnds>;
 
 struct TemplateKvAccess {
     StateAccess access;
@@ -120,6 +135,8 @@ struct TemplateSlotAccess {
 };
 
 struct TemplateDefinition {
+    std::optional<std::size_t> member_export(const TemplateReference & reference, std::size_t slot, Relation relation) const;
+    bool orders_members(std::size_t left, std::size_t right, const SerialMemberEnds & from, const SerialMemberEnds & to) const;
     std::string role;
     std::string implementation;
     std::set<std::string> parameters;
@@ -134,11 +151,14 @@ struct TemplateDefinition {
     std::vector<TemplateCall> children;
     std::vector<TemplateKvAccess> kv_accesses;
     std::vector<TemplateSlotAccess> slot_accesses;
+    std::optional<MapMembers> map_members{};
+    std::vector<MemberEdge> member_edges{};
+    bool empty_members_no_effects = false;
 
-    static TemplateDefinition read(const nlohmann::json & source);
+    static TemplateDefinition read(const StructuredValue & source);
     static std::shared_ptr<const TemplateDefinition> freeze(TemplateDefinition definition);
-    nlohmann::json document() const;
-    std::expected<Parameters, nlohmann::json> bind(Parameters arguments, const Parameters & constants) const;
+    StructuredValue document() const;
+    std::expected<Parameters, StructuredValue> bind(Parameters arguments, const Parameters & constants) const;
 
 private:
     void validate() const;
@@ -157,7 +177,7 @@ struct TensorBinding {
     std::optional<std::vector<std::size_t>> writer;
     std::string buffer;
 
-    nlohmann::json document() const;
+    StructuredValue document() const;
 };
 
 struct KvBinding {
@@ -173,9 +193,9 @@ struct StateBindings {
     std::vector<KvBinding> kv;
     std::vector<std::string> slots;
 
-    static StateBindings read(const nlohmann::json & source);
-    nlohmann::json document() const;
-    nlohmann::json contract() const;
+    static StateBindings read(const StructuredValue & source);
+    StructuredValue document() const;
+    StructuredValue contract() const;
     bool operator==(const StateBindings &) const = default;
 };
 
@@ -185,23 +205,45 @@ struct TemplateGuard {
 
     bool evaluate(const Parameters & parameters) const;
     std::set<std::string> variables() const;
-    nlohmann::json document() const;
-    static TemplateGuard read(const nlohmann::json & source);
+    StructuredValue document() const;
+    static TemplateGuard read(const StructuredValue & source);
 };
 
 struct ObservedArguments {
     Parameters parameters;
     std::vector<std::pair<std::int64_t, std::int64_t>> member_extents;
+    std::map<std::string, std::vector<Parameters>> member_inputs{};
 
     auto operator<=>(const ObservedArguments &) const = default;
-    static ObservedArguments read(nlohmann::json source);
-    static ObservedArguments capture(const Parameters & parameters, std::span<const nlohmann::json> members);
-    bool matches(const Parameters & arguments, std::span<const nlohmann::json> members) const;
-    nlohmann::json document() const;
-    nlohmann::json work() const;
+    static ObservedArguments read(StructuredValue source);
+    static ObservedArguments capture(const Parameters & parameters, std::span<const StructuredValue> members);
+    bool matches(const Parameters & arguments, const StructuredValue & work) const;
+    StructuredValue document() const;
+    StructuredValue work() const;
 };
 
-struct ObservedBranch;
+struct StateDelegation {
+    StateSlot grant;
+    std::set<StateAccess> source_delegable;
+    std::set<StateAccess> target_grant;
+};
+
+struct RebindingCertificate {
+    std::set<StateAccess> permissions;
+    std::vector<StateDelegation> states{};
+    std::vector<Resource> source_resources{};
+    std::vector<Resource> target_resources{};
+    std::map<std::string, std::int64_t> pool_generations{};
+    StructuredValue communication{};
+
+    std::set<StateAccess> attenuate(const std::set<StateAccess> & need,
+                                    const std::set<StateAccess> & source_delegable,
+                                    const std::set<StateAccess> & target_grant) const;
+    StructuredValue document() const;
+    static RebindingCertificate read(const StructuredValue & value);
+    static StructuredValue group(const TemplateDefinition & body, const struct TemplateFrame & frame);
+    static void verify_resources(std::span<const Resource> source, std::span<const Resource> target);
+};
 
 struct TemplateFrame {
 
@@ -209,7 +251,7 @@ struct TemplateFrame {
     std::size_t definition = 0;
     TemplateGuard guard;
     std::string site;
-    nlohmann::json bindings;
+    StructuredValue bindings;
     Parameters constants;
     std::vector<std::size_t> resources;
     std::vector<std::optional<TensorBinding>> tensors;
@@ -219,37 +261,34 @@ struct TemplateFrame {
     std::optional<std::string> state_input;
     std::optional<CommunicationGroup> communication;
     std::set<std::string> allocations{};
-    std::vector<ObservedBranch> alternatives;
+    std::map<std::string, std::int64_t> pool_generations{};
+    std::optional<RebindingCertificate> rebinding{};
 
-    nlohmann::json local_document() const;
-    nlohmann::json document() const;
+    StructuredValue local_document() const;
+    StructuredValue document() const;
     Parameters bind(const TemplateDefinition & body, Parameters arguments) const;
     bool accepts_state(const std::map<std::string, StateBindings> & inputs) const;
     std::map<std::string, StateBindings> state_inputs() const;
-};
-
-// A measured alternative qualifies this call only. Its ancestors gain no new whole-action observation.
-struct ObservedBranch {
-    TemplateFrame frame;
-    ObservedArguments input;
+    std::set<StateAccess> state_need(const TemplateDefinition & body, const StateSlot & slot) const;
 };
 
 struct GraphInvocation {
     const Parameters & parameters;
     std::span<const Resource> resources;
-    std::shared_ptr<const nlohmann::json> work;
+    std::shared_ptr<const StructuredValue> work;
     std::string identity;
-    std::shared_ptr<const nlohmann::json> environment;
-    const nlohmann::json & domain;
+    std::shared_ptr<const StructuredValue> environment;
+    const StructuredValue & domain;
     std::map<std::string, StorageBinding> storage;
     std::map<std::string, std::string> signals{};
     std::map<std::string, std::string> pools{};
     std::map<std::string, StateBindings> state_inputs{};
+    std::map<std::string, std::string> verified_pool_owners{};
 };
 
 struct TemplateEntry {
     std::string action;
-    nlohmann::json condition;
+    StructuredValue condition;
     TemplateFrame frame;
 
     // Distinct source parameter points qualify selection. Imported actions have no observations in this library.
@@ -258,40 +297,47 @@ struct TemplateEntry {
 
 // A local implementation carries no caller tensor identities, communication ranks or physical resources.
 struct LocalImplementation {
-    nlohmann::json contract;
+    StructuredValue contract;
     std::size_t definition;
     TemplateGuard guard;
 };
 
 class TemplateLibrary {
 public:
-    using DefinitionLoader = std::function<SharedTemplateDefinition(const nlohmann::json &)>;
+    using DefinitionLoader = std::function<SharedTemplateDefinition(const StructuredValue &)>;
 
-    static TemplateLibrary read(JsonValue body, const nlohmann::json * published_header = nullptr,
+    static TemplateLibrary read(const StructuredValue & body, const StructuredValue * published_header = nullptr,
                                 const DefinitionLoader & load_definition = {});
-    nlohmann::json document() const;
-    nlohmann::json evidence(const nlohmann::json & measured, const TemplateLibrary & recipient) const;
-    TemplateLibrary supplement(const nlohmann::json & demand, const nlohmann::json & evidence) const;
-    void join_observation(const TemplateLibrary & observed);
+    StructuredValue document() const;
+    StructuredValue addressed_document(std::string_view framework_digest) const;
+    StructuredValue interface_preimage(const TemplateFrame & frame, bool empty_members = false) const;
+    std::string frame_address(const TemplateFrame & frame) const;
+    std::string entry_address(const TemplateEntry & entry) const;
+    StructuredValue overlap_qualifications(const std::vector<std::string> & entry_ids) const;
+    void import_closed_entries(const TemplateLibrary & source, std::string_view framework_digest);
     void validate_observations() const;
     void validate() const;
-    TemplateInterface call_interface(const TemplateFrame & frame) const;
-    nlohmann::json local_contract(const TemplateFrame & frame, const std::vector<std::size_t> & position) const;
+    void verify_rebindings(const TemplateFrame & root, const GraphInvocation * invocation = nullptr) const;
+    MemberExpansion expand_members(const TemplateFrame & root, const StructuredValue & work) const;
+    SerialMemberLanes serial_member_lanes(const TemplateFrame & frame) const;
+    TemplateInterface call_interface(const TemplateFrame & frame, bool empty_members = false) const;
+    StructuredValue local_contract(const TemplateFrame & frame, const std::vector<std::size_t> & position) const;
     void collect_local_implementations();
     static void link_local_implementations(std::span<TemplateLibrary *> libraries);
 
     CoarseGraph instantiate(const TemplateEntry & entry, const GraphInvocation & invocation,
                             std::vector<TemplateInterval> * origins = nullptr) const;
 
-    nlohmann::json domain;
-    nlohmann::json local_domain;
+    StructuredValue domain;
+    StructuredValue local_domain;
     std::vector<Resource> resources;
     std::vector<SharedTemplateDefinition> definitions;
     std::vector<TemplateEntry> entries;
     std::vector<LocalImplementation> implementations;
+    StructuredValue import_receipts = StructuredValue::array();
 
 private:
-    static TemplateLibrary decode(JsonValue body, const nlohmann::json * header = nullptr,
+    static TemplateLibrary decode(const StructuredValue & body, const StructuredValue * header = nullptr,
                                   const DefinitionLoader & load_definition = {});
     void validate_selection() const;
 };
@@ -302,12 +348,14 @@ public:
 
     // The adapter binds operation resources; the core preserves resource types and aliasing.
     std::optional<std::size_t> add(SharedTemplateDefinition body, const TemplateEntry & source,
-                                   std::span<const std::size_t> resource_bindings);
+                                   std::span<const std::size_t> resource_bindings,
+                                   std::span<const Resource> source_resources);
 
 private:
     TemplateLibrary & target_;
-    std::map<nlohmann::json, std::size_t> definitions_;
-    std::set<std::tuple<std::string, nlohmann::json, nlohmann::json>> calls_;
+    std::size_t target_entry_count_;
+    std::map<StructuredValue, std::size_t> definitions_;
+    std::set<std::tuple<std::string, StructuredValue, StructuredValue>> calls_;
 };
 
 } // namespace prologue

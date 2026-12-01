@@ -18,7 +18,8 @@ class NativeConfiguration:
 
     capacities = ("max_running_requests", "max_total_tokens", "max_prefill_tokens", "page_size")
     numeric_options = (*capacities, "tp", "pp", "microbatch_requests")
-    defaults = {"pp": 1, "prefill_chunk_tokens": 0, "mixed_batches": False, "prefix_cache": False}
+    defaults = {"pp": 1, "pp_async_batch_depth": 0, "prefill_chunk_tokens": 0,
+                "mixed_batches": False, "prefix_cache": False}
 
     @staticmethod
     def upstream_revision(value: str | None) -> str:
@@ -57,6 +58,9 @@ class NativeConfiguration:
             raise ValueError("native attention_backend must be a nonempty string")
 
         self.tp, self.pp = self.values["tp"], self.values["pp"]
+        depth = self.values["pp_async_batch_depth"]
+        if type(depth) is not int or not 0 <= depth < (1 << 63) - self.pp:
+            raise ValueError("native PP loop size must fit in int64")
         self.ep = 1
         if "ep" in self.values:
             expert = self.values["ep"]
@@ -90,6 +94,7 @@ class NativeConfiguration:
         # Capacities and chunk length are target parameters; changing the native mechanism needs another source.
         return {
             "tp": self.tp, "pp": self.pp, "ep": self.ep,
+            "pp_async_batch_depth": self.values["pp_async_batch_depth"],
             "attention_backend": self.values["attention_backend"], "page_size": self.values["page_size"],
             "prefix_cache": self.values["prefix_cache"],
             "chunked_prefill": self.values["prefill_chunk_tokens"] > 0,
@@ -97,7 +102,7 @@ class NativeConfiguration:
         }
 
     def settings(self) -> dict:
-        names = (*self.capacities, "prefill_chunk_tokens", "microbatch_requests")
+        names = (*self.capacities, "prefill_chunk_tokens", "microbatch_requests", "pp_async_batch_depth")
         return {name: self.values[name] for name in names if name in self.values}
 
     def runner_options(self, model):
@@ -108,6 +113,7 @@ class NativeConfiguration:
             "device": platform_domain().device_type,
             "tp_size": self.tp,
             "pp_size": self.pp,
+            "pp_async_batch_depth": values.get("pp_async_batch_depth", 0),
             "attention_backend": values["attention_backend"],
             **{key: values[key] for key in self.capacities},
             "chunked_prefill_size": values["prefill_chunk_tokens"] or -1,

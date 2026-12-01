@@ -4,6 +4,8 @@ import inspect
 from contextvars import ContextVar
 from functools import partial, update_wrapper
 
+from prologue.common.io import I64_LIMIT
+from prologue.common.sglang_contract import sglang_contract
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.registry import symbols
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
@@ -13,26 +15,50 @@ from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
 class CacheInputs:
     """Describe the request-owned inputs to RadixCache bookkeeping."""
 
-    fields = ("page_size", "cache_tokens", "protected_tokens")
+    fields = ("page_size", "cache_tokens", "protected_tokens", "cache_aligned_tokens",
+              "cache_tail_tokens", "cache_pages")
     operations = {"cache.finished", "cache.unfinished"}
 
     @staticmethod
     def native(operation, owner, request):
         tokens = len(request.get_fill_ids()) if operation == "cache.unfinished" else request._cache_commit_len()
-        return {"page_size": owner.page_size, "cache_tokens": tokens, "protected_tokens": request.cache_protected_len}
+        return CacheInputs.coordinates({"page_size": owner.page_size, "cache_tokens": tokens,
+                                        "protected_tokens": request.cache_protected_len})
+
+    @staticmethod
+    def aligned(tokens, page):
+        if type(tokens) is not int or type(page) is not int or not 0 <= tokens < I64_LIMIT or not 0 < page < I64_LIMIT:
+            raise ValueError("invalid int64 paging coordinates")
+        tail = tokens % page
+        return tokens - tail, tail
+
+    @staticmethod
+    def coordinates(values):
+        aligned, tail = CacheInputs.aligned(values["cache_tokens"], values["page_size"])
+        if type(values["protected_tokens"]) is not int or not 0 <= values["protected_tokens"] <= aligned:
+            raise ValueError("native cache inputs have an invalid protected prefix")
+        return {**values, "cache_aligned_tokens": aligned, "cache_tail_tokens": tail,
+                "cache_pages": aligned // values["page_size"]}
+
+    @staticmethod
+    def paging_guard(prefix, page):
+        if type(page) is not int or not 0 < page < I64_LIMIT:
+            raise ValueError("invalid int64 page size")
+        names = ("tokens", "aligned_tokens", "tail_tokens", "pages")
+        total, aligned, tail, pages = (f"{prefix}_{field}" for field in names)
+        return [["eq", "page_size", page], ["le", 0, pages], ["le", pages, (I64_LIMIT - 1) // page],
+                ["eq", aligned, ["mul", page, pages]], ["le", 0, tail], ["lt", tail, page],
+                ["le", aligned, ["add", I64_LIMIT - 1, ["mul", -1, tail]]],
+                ["eq", ["add", aligned, tail], total]]
 
     @staticmethod
     def guards(operation, parameters):
-        page, tokens, protected = (parameters[name] for name in CacheInputs.fields)
-        aligned = tokens // page * page
-        if not 0 <= protected <= aligned:
-            raise ValueError("native cache inputs have an invalid protected prefix")
-
-        extent = ["mul", ["floor_div", "cache_tokens", "page_size"], "page_size"]
-        guards = [["eq", extent, 0] if aligned == 0 else ["lt", 0, extent]]
+        page, _, protected, aligned, remainder, _ = (parameters[name] for name in CacheInputs.fields)
+        extent, tail = "cache_aligned_tokens", "cache_tail_tokens"
+        guards = [*CacheInputs.paging_guard("cache", page),
+                  ["eq", extent, 0] if aligned == 0 else ["lt", 0, extent]]
         if operation == "cache.unfinished":
-            tail = ["mod", "cache_tokens", "page_size"]
-            guards.append(["eq", tail, 0] if tokens % page == 0 else ["lt", 0, tail])
+            guards.append(["eq", tail, 0] if remainder == 0 else ["lt", 0, tail])
             guards.append(
                 ["eq", extent, "protected_tokens"] if aligned == protected else ["lt", "protected_tokens", extent]
             )
@@ -55,9 +81,10 @@ class ResourceInputs:
 
     @classmethod
     def bind(cls, operation, values, cache_enabled):
-        fields = (
-            CacheInputs.fields if cache_enabled and operation in CacheInputs.operations else cls.declarations[operation]
-        )
+        fields = cls.declarations[operation]
+        if cache_enabled and operation in CacheInputs.operations:
+            values = CacheInputs.coordinates(values)
+            fields = CacheInputs.fields
         return {name: values[name] for name in fields}
 
     @classmethod
@@ -171,23 +198,17 @@ class ResourceCalls:
         else:
             parameters["released_pages"] = 0
 
-        # The native splice has a different body when there are no existing entries to join.
-        condition = {}
         copies = {}
         upload = None
         if width and native:
-            destination = owner.release_pages if owner.need_sort else owner.free_pages
-            condition["release_target_empty"] = destination.numel() == 0
             copies["free_index"] = indices, ["release_tokens"], "torch.Tensor.cpu"
             upload = "released_pages"
 
         with self.calls.call("pages.free", original, parameters=parameters, work=parent.work, guards=tuple(guards),
-                             condition=condition, local_copies=copies, local_upload=upload) as frame:
+                             local_copies=copies, local_upload=upload) as frame:
             released = original(*args, **kwargs)
             if width and not native:
-                destination_empty, pages = released
-                frame.condition["release_target_empty"] = destination_empty
-                frame.parameters["released_pages"] = pages
+                frame.parameters["released_pages"] = released
 
     def invoke(self, operation, owner, original, signature, *args, **kwargs):
         parent = self.calls.current.get()
@@ -239,6 +260,7 @@ class ResourceCalls:
         return original(key, child, split_len)
 
     def prefix(self, operation, owner, original, params):
+        sglang_contract().require_action(operation)
         parent = self.calls.current.get()
         if not self.calls.enabled or parent is None:
             return self.internal(original, params)
@@ -267,9 +289,13 @@ class ResourceCalls:
 
             if inserting:
                 boundary.parameters["existing_tokens"] = result.prefix_len
-                aligned = ["mul", ["floor_div", "query_tokens", "page_size"], "page_size"]
-                has_tail = result.prefix_len < tokens // owner.page_size * owner.page_size
-                guard = ["lt" if has_tail else "eq", "existing_tokens", aligned]
+                aligned, tail = CacheInputs.aligned(tokens, owner.page_size)
+                boundary.parameters.update(query_aligned_tokens=aligned, query_tail_tokens=tail,
+                                           query_pages=aligned // owner.page_size)
+                if not 0 <= result.prefix_len <= aligned:
+                    raise ValueError("prefix insertion exceeds aligned query length")
+                guard = ["and", *CacheInputs.paging_guard("query", owner.page_size),
+                         ["lt" if result.prefix_len < aligned else "eq", "existing_tokens", "query_aligned_tokens"]]
             else:
                 matched = int(result.device_indices.numel())
                 boundary.parameters["matched_tokens"] = matched
@@ -356,7 +382,12 @@ class SourceLayout:
     relay_ports = {"run_batch": "output", "output_prepare": "input"}
 
     model_calls = {"launch", "run_batch", "model"}
-    prebuilt_batches = {"prebuilt_prepare", "prebuilt_commit", "prebuilt_result"}
+    prebuilt_maps = {
+        "prebuilt_prepare": {"input": "members"},
+        "prebuilt_commit": {"input": "prebuilt_members", "branch_field": "branch",
+                            "flags": {"accepted_token": 1, "aborted_grammar": 2}},
+        "prebuilt_result": {"input": "prebuilt_members", "branch_field": "branch", "flags": {"releases_request": 1}},
+    }
 
     def __init__(self, environment, platform_layouts):
 
@@ -433,9 +464,9 @@ class SourceLayout:
                 table = scope["page_table"]
                 BatchTensors.bind_location_rows(scope, table["slots"], table["writes"])
 
-            # Native prebuilt batches prepare KV indices, relay tokens and finish requests one member at a time.
-            if scope["bindings"].get("segment", {}).get("owner") in self.prebuilt_batches:
-                guards.append(["eq", "members", scope["parameters"]["members"]])
+            member_map = self.prebuilt_maps.get(scope["bindings"].get("segment", {}).get("owner"))
+            if member_map is not None:
+                scope = {**scope, "bindings": {**scope["bindings"], "prebuilt_map": member_map}}
             if scope["role"] in self.model_calls:
                 layout = BatchTensors.attention_layout(self.backend, scope["parameters"], scope["work"]["members"])
                 if layout:

@@ -1,0 +1,760 @@
+{
+  "schema_version": 2,
+  "framework": "sglang",
+  "framework_protocol_version": 2,
+  "action_kinds": [
+    {
+      "id": "allocation",
+      "role": "scheduler"
+    },
+    {
+      "id": "allocation_member",
+      "role": "scheduler"
+    },
+    {
+      "id": "allocation_prefix",
+      "role": "scheduler"
+    },
+    {
+      "id": "batch_sync",
+      "role": "scheduler"
+    },
+    {
+      "id": "batch_sync_exchange",
+      "role": "scheduler"
+    },
+    {
+      "id": "batch_transform",
+      "role": "scheduler"
+    },
+    {
+      "id": "cache.finished",
+      "role": "resource"
+    },
+    {
+      "id": "cache.unfinished",
+      "role": "resource"
+    },
+    {
+      "id": "cache_insert",
+      "role": "resource"
+    },
+    {
+      "id": "cache_match",
+      "role": "resource"
+    },
+    {
+      "id": "decode_receive",
+      "role": "scheduler"
+    },
+    {
+      "id": "embedding",
+      "role": "worker"
+    },
+    {
+      "id": "eviction",
+      "role": "resource"
+    },
+    {
+      "id": "gather",
+      "role": "worker"
+    },
+    {
+      "id": "host_read",
+      "role": "worker"
+    },
+    {
+      "id": "kv_commit",
+      "role": "scheduler"
+    },
+    {
+      "id": "kv_enqueue",
+      "role": "scheduler"
+    },
+    {
+      "id": "kv_prepare",
+      "role": "scheduler"
+    },
+    {
+      "id": "kv_reservation",
+      "role": "resource"
+    },
+    {
+      "id": "kv_transfer",
+      "role": "communication"
+    },
+    {
+      "id": "launch",
+      "role": "worker"
+    },
+    {
+      "id": "metadata_collective",
+      "role": "communication"
+    },
+    {
+      "id": "output_prepare",
+      "role": "scheduler"
+    },
+    {
+      "id": "output_skip",
+      "role": "scheduler"
+    },
+    {
+      "id": "pages.flush",
+      "role": "resource"
+    },
+    {
+      "id": "pages.free",
+      "role": "resource"
+    },
+    {
+      "id": "pages.sort",
+      "role": "resource"
+    },
+    {
+      "id": "preallocate",
+      "role": "scheduler"
+    },
+    {
+      "id": "prebuilt_admit",
+      "role": "scheduler"
+    },
+    {
+      "id": "prebuilt_commit",
+      "role": "scheduler"
+    },
+    {
+      "id": "prebuilt_prepare",
+      "role": "scheduler"
+    },
+    {
+      "id": "prebuilt_result",
+      "role": "scheduler"
+    },
+    {
+      "id": "publication",
+      "role": "scheduler"
+    },
+    {
+      "id": "query",
+      "role": "worker"
+    },
+    {
+      "id": "reservation_indices",
+      "role": "scheduler"
+    },
+    {
+      "id": "run_batch",
+      "role": "scheduler"
+    },
+    {
+      "id": "segment",
+      "role": "worker"
+    },
+    {
+      "id": "signal_record",
+      "role": "worker"
+    },
+    {
+      "id": "signal_wait",
+      "role": "worker"
+    },
+    {
+      "id": "slots.free",
+      "role": "resource"
+    },
+    {
+      "id": "stream_wait",
+      "role": "worker"
+    },
+    {
+      "id": "transfer_receive",
+      "role": "communication"
+    },
+    {
+      "id": "transfer_receive_wait",
+      "role": "communication"
+    },
+    {
+      "id": "transfer_send",
+      "role": "communication"
+    },
+    {
+      "id": "transfer_send_wait",
+      "role": "communication"
+    }
+  ],
+  "control_ports": [
+    {
+      "id": "call.enter",
+      "direction": "input",
+      "use": "control",
+      "payload": "unit"
+    },
+    {
+      "id": "call.return",
+      "direction": "output",
+      "use": "control",
+      "payload": "unit"
+    },
+    {
+      "id": "caller.return",
+      "direction": "output",
+      "use": "control",
+      "payload": "unit"
+    },
+    {
+      "id": "device.complete",
+      "direction": "output",
+      "use": "signal",
+      "payload": "signal_ref"
+    },
+    {
+      "id": "device.enter",
+      "direction": "input",
+      "use": "control",
+      "payload": "unit"
+    },
+    {
+      "id": "hidden_states",
+      "direction": "input",
+      "use": "data",
+      "payload": "tensor"
+    },
+    {
+      "id": "hidden_states",
+      "direction": "output",
+      "use": "data",
+      "payload": "tensor"
+    },
+    {
+      "id": "operand",
+      "direction": "input",
+      "use": "data",
+      "payload": "tensor"
+    },
+    {
+      "id": "operand",
+      "direction": "output",
+      "use": "data",
+      "payload": "tensor"
+    },
+    {
+      "id": "reservation.ready",
+      "direction": "output",
+      "use": "signal",
+      "payload": "signal_ref"
+    },
+    {
+      "id": "splits",
+      "direction": "input",
+      "use": "metadata",
+      "payload": "metadata"
+    },
+    {
+      "id": "splits",
+      "direction": "output",
+      "use": "metadata",
+      "payload": "metadata"
+    },
+    {
+      "id": "state",
+      "direction": "input",
+      "use": "state",
+      "payload": "state_ref"
+    },
+    {
+      "id": "state",
+      "direction": "output",
+      "use": "state",
+      "payload": "state_ref"
+    },
+    {
+      "id": "transfer.complete",
+      "direction": "output",
+      "use": "signal",
+      "payload": "signal_ref"
+    }
+  ],
+  "signals": [
+    {
+      "id": "completion",
+      "port_id": "device.complete",
+      "gate": "completed"
+    },
+    {
+      "id": "reservation.ready",
+      "port_id": "reservation.ready",
+      "gate": "pd_ready"
+    },
+    {
+      "id": "transfer.complete",
+      "port_id": "transfer.complete",
+      "gate": "completed"
+    }
+  ],
+  "resource_calls": [
+    {
+      "op": "allocate",
+      "operation": null,
+      "resource_kind": "pages"
+    },
+    {
+      "op": "bind_prefix",
+      "operation": null,
+      "resource_kind": "prefix"
+    },
+    {
+      "op": "capacity",
+      "operation": null,
+      "resource_kind": "evictable_tokens"
+    },
+    {
+      "op": "capacity",
+      "operation": null,
+      "resource_kind": "pages"
+    },
+    {
+      "op": "capacity",
+      "operation": null,
+      "resource_kind": "protected_tokens"
+    },
+    {
+      "op": "capacity",
+      "operation": null,
+      "resource_kind": "slots"
+    },
+    {
+      "op": "declare_resources",
+      "operation": null,
+      "resource_kind": "worker"
+    },
+    {
+      "op": "free_slots",
+      "operation": null,
+      "resource_kind": "slots"
+    },
+    {
+      "op": "prefix",
+      "operation": "evict",
+      "resource_kind": "prefix"
+    },
+    {
+      "op": "prefix",
+      "operation": "insert",
+      "resource_kind": "prefix"
+    },
+    {
+      "op": "prefix",
+      "operation": "lock",
+      "resource_kind": "prefix"
+    },
+    {
+      "op": "prefix",
+      "operation": "match",
+      "resource_kind": "prefix"
+    },
+    {
+      "op": "release_pages",
+      "operation": null,
+      "resource_kind": "pages"
+    },
+    {
+      "op": "release_request",
+      "operation": null,
+      "resource_kind": "worker"
+    },
+    {
+      "op": "slots",
+      "operation": null,
+      "resource_kind": "slots"
+    },
+    {
+      "op": "state_slots",
+      "operation": "allocate",
+      "resource_kind": "slots"
+    },
+    {
+      "op": "state_slots",
+      "operation": "available",
+      "resource_kind": "slots"
+    },
+    {
+      "op": "state_slots",
+      "operation": "bind",
+      "resource_kind": "slots"
+    },
+    {
+      "op": "state_slots",
+      "operation": "declare",
+      "resource_kind": "slots"
+    },
+    {
+      "op": "state_slots",
+      "operation": "release",
+      "resource_kind": "slots"
+    }
+  ],
+  "collective_payload_consistency": [
+    {
+      "operation": "all_gather",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "all_gather_into_tensor",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "all_reduce",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "all_to_all",
+      "rule": "split",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        },
+        {
+          "id": "splits",
+          "direction": "input"
+        },
+        {
+          "id": "splits",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "all_to_all_single",
+      "rule": "split",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        },
+        {
+          "id": "splits",
+          "direction": "input"
+        },
+        {
+          "id": "splits",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "all_to_all_v",
+      "rule": "split",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        },
+        {
+          "id": "splits",
+          "direction": "input"
+        },
+        {
+          "id": "splits",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "broadcast",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "combine",
+      "rule": "expert",
+      "ports": [
+        {
+          "id": "hidden_states",
+          "direction": "input"
+        },
+        {
+          "id": "hidden_states",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "dispatch",
+      "rule": "expert",
+      "ports": [
+        {
+          "id": "hidden_states",
+          "direction": "input"
+        },
+        {
+          "id": "hidden_states",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "quant_all_reduce",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "reduce",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "reduce_scatter",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "reduce_scatter_tensor",
+      "rule": "uniform",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    },
+    {
+      "operation": "transfer",
+      "rule": "p2p",
+      "ports": [
+        {
+          "id": "operand",
+          "direction": "input"
+        },
+        {
+          "id": "operand",
+          "direction": "output"
+        }
+      ]
+    }
+  ],
+  "ipc": {
+    "management_opcodes": [
+      "hello",
+      "run_job",
+      "cancel_job",
+      "shutdown"
+    ],
+    "worker_opcodes": [
+      {
+        "op": "advance",
+        "role": "engine_to_broker",
+        "body_tag": "engine_to_broker.advance"
+      },
+      {
+        "op": "await_progress",
+        "role": "engine_to_broker",
+        "body_tag": "engine_to_broker.await_progress"
+      },
+      {
+        "op": "hello",
+        "role": "engine_to_broker",
+        "body_tag": "engine_to_broker.hello"
+      },
+      {
+        "op": "reset",
+        "role": "engine_to_broker",
+        "body_tag": "engine_to_broker.reset"
+      },
+      {
+        "op": "teardown",
+        "role": "engine_to_broker",
+        "body_tag": "engine_to_broker.teardown"
+      },
+      {
+        "op": "hello",
+        "role": "broker_to_engine",
+        "body_tag": "broker_to_engine.hello"
+      },
+      {
+        "op": "reset",
+        "role": "broker_to_engine",
+        "body_tag": "broker_to_engine.reset"
+      },
+      {
+        "op": "teardown",
+        "role": "broker_to_engine",
+        "body_tag": "broker_to_engine.teardown"
+      },
+      {
+        "op": "action",
+        "role": "rank_call",
+        "body_tag": "rank_call.action"
+      },
+      {
+        "op": "action_values",
+        "role": "rank_call",
+        "body_tag": "rank_call.action_values"
+      },
+      {
+        "op": "clock",
+        "role": "rank_call",
+        "body_tag": "rank_call.clock"
+      },
+      {
+        "op": "collective",
+        "role": "rank_call",
+        "body_tag": "rank_call.collective"
+      },
+      {
+        "op": "completed",
+        "role": "rank_call",
+        "body_tag": "rank_call.completed"
+      },
+      {
+        "op": "completion_notice",
+        "role": "rank_call",
+        "body_tag": "rank_call.completion_notice"
+      },
+      {
+        "op": "describe",
+        "role": "rank_call",
+        "body_tag": "rank_call.describe"
+      },
+      {
+        "op": "idle",
+        "role": "rank_call",
+        "body_tag": "rank_call.idle"
+      },
+      {
+        "op": "input",
+        "role": "rank_call",
+        "body_tag": "rank_call.input"
+      },
+      {
+        "op": "observed_completion",
+        "role": "rank_call",
+        "body_tag": "rank_call.observed_completion"
+      },
+      {
+        "op": "protocol",
+        "role": "rank_call",
+        "body_tag": "rank_call.protocol"
+      },
+      {
+        "op": "read_result",
+        "role": "rank_call",
+        "body_tag": "rank_call.read_result"
+      },
+      {
+        "op": "ready",
+        "role": "rank_call",
+        "body_tag": "rank_call.ready"
+      },
+      {
+        "op": "resource",
+        "role": "rank_call",
+        "body_tag": "rank_call.resource"
+      },
+      {
+        "op": "stopped",
+        "role": "rank_call",
+        "body_tag": "rank_call.stopped"
+      },
+      {
+        "op": "transport.post",
+        "role": "rank_call",
+        "body_tag": "rank_call.transport.post"
+      },
+      {
+        "op": "transport.wait",
+        "role": "rank_call",
+        "body_tag": "rank_call.transport.wait"
+      },
+      {
+        "op": "wake",
+        "role": "rank_call",
+        "body_tag": "rank_call.wake"
+      }
+    ]
+  }
+}

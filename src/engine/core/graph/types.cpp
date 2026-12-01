@@ -265,6 +265,11 @@ StructuredValue PeerRows::document() const {
 }
 
 CommunicationGroup CommunicationGroup::read(const StructuredValue & source) {
+    if (!source.is_object())
+        throw DiagnosticError({ErrorCode::invalid_value, "/communication", "communication must be an object"});
+    for (const auto name : {"channel", "operation", "members", "required", "rank", "order"})
+        if (!source.contains(name) || source.at(name).is_null())
+            throw DiagnosticError({ErrorCode::invalid_value, std::string("/communication/") + name, "missing communication field"});
     const auto ordinal = read_integer(source.at("order"), "order");
     if (ordinal < 0) throw std::invalid_argument("communication order must be nonnegative");
     CommunicationGroup result{ source.at("channel").get<std::string>(),
@@ -274,12 +279,22 @@ CommunicationGroup CommunicationGroup::read(const StructuredValue & source) {
                                source.at("rank").get<std::int64_t>(),
                                static_cast<std::size_t>(ordinal) };
     if (source.contains("agreements")) {
+        if (!source.at("agreements").is_array())
+            throw DiagnosticError({ErrorCode::invalid_value, "/communication/agreements", "expected an array"});
         for (const auto & field : source.at("agreements").elements())
             result.agreements.push_back({ field.at("port").get<std::string>(), direction_kind(field.at("direction").get<std::string>()),
                                           field.at("shape").get<bool>() });
     }
-    result.ordered_service = source.get_or("ordered_service", false);
-    if (const auto rows = source.find("peer_rows"); rows) result.peer_rows = PeerRows::read(*rows);
+    if (const auto * ordered = source.find("ordered_service")) {
+        if (!std::holds_alternative<bool>(ordered->value))
+            throw DiagnosticError({ErrorCode::invalid_value, "/communication/ordered_service", "expected a boolean"});
+        result.ordered_service = ordered->get<bool>();
+    }
+    if (const auto * rows = source.find("peer_rows")) {
+        if (!rows->is_object())
+            throw DiagnosticError({ErrorCode::invalid_value, "/communication/peer_rows", "expected an object"});
+        result.peer_rows = PeerRows::read(*rows);
+    }
     result.validate();
     return result;
 }

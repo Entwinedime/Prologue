@@ -52,6 +52,7 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
              { "page_size", settings.page_size },
              { "max_prefill_tokens", settings.max_prefill_tokens },
              { "prefill_chunk_tokens", instance.prefill_chunk_tokens },
+             { "pp_async_batch_depth", instance.pp_async_batch_depth },
              { "mixed_batches", instance.mixed_batches },
              { "expert_routes", instance.expert_routes },
              { "microbatch_requests", instance.microbatch_requests ? nlohmann::json(*instance.microbatch_requests) : nlohmann::json(nullptr) } }   }

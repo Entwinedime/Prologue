@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from prologue.common.cost import whole_span_ranges
 from prologue.common.io import DigestDomain, canonical_utf8, content_id, read_json
 from prologue.host.acquisition.recording import PublishedCapture
-from prologue.host.libraries.release import asset_path
+from prologue.host.libraries.release import asset_path, template_projection
 from prologue.host.libraries.templates import TemplatePublication
 from prologue.integrations.bindings import route, use_route
 from prologue.verification.core import RawCaseSource
@@ -439,6 +439,9 @@ class SourceEvidence:
 
 
 def template_matches(catalog, shard, observed):
+    if "manifest" in shard and catalog.read_manifest(shard) != observed:
+        return False
+    observed = template_projection(observed)
     body = catalog.read_shard(shard)
 
     # A portable definition keeps its source ID even if its position in the file changes.

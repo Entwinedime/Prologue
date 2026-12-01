@@ -212,12 +212,24 @@ class FlowScopes(ServingCuts):
             *ReceiverTableCopies.cut, parameters=parameters, arguments={"elements": "new_tokens"},
             work=work, device=True,
         ) as call:
-            call.record["row_call"] = {"member": position, "parent_port": "cache_locations",
-                                       "source_port": "source", "destination_port": "destination"}
+            parent = owner.capture.scopes[call.record["parent"]]
+            binding = {"member": position, "parent_port": "cache_locations",
+                       "source_port": "source", "destination_port": "destination"}
+            if parent["role"] == "prebuilt_member":
+                binding.update(member=0, packing_depth=2)
+            call.record["row_call"] = binding
             call.port("source", "input", owner.tensors.observe(source, ["elements"]), use="state")
             result = operation(*args, **kwargs)
             call.port("destination", "output", owner.tensors.observe(view, ["elements"]), use="device")
         return result
+
+    @contextmanager
+    def observe_prebuilt_member(self, frame, member, index):
+        work = {key: frame.work[key] for key in ("phase", "rank")}
+        work["members"] = [member]
+        with self.observation.call("prebuilt_member", frame.original, parameters={}, work=work) as call:
+            call.record["bindings"]["prebuilt_member"] = index
+            yield
 
     @contextmanager
     def read_boundary(self, kind, original, work, condition):
@@ -333,6 +345,8 @@ class FlowScopes(ServingCuts):
             if copies:
                 call.record["local_copies"] = copies
             call.record["work"]["continuation"] = frame.continuation
+            if frame.operation in {"prebuilt_commit", "prebuilt_result"}:
+                call.record["work"]["prebuilt_members"] = frame.prebuilt_members
             call.record["bindings"]["segment"] = {
                 "owner": frame.operation,
             }

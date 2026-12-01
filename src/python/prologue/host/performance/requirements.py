@@ -82,7 +82,10 @@ class CostRequirements:
         require_work_interval(gap)
         self.targets[target] = "first_prediction_gap"
         domain = self.intern(self.domains, gap["domain"])
-        definition = self.intern(self.definitions, gap["definition"])
+        body = gap["definition"]
+        if gap.get("legacy_origin") is False:
+            body = body | {"symbolic_origin": True}
+        definition = self.intern(self.definitions, body)
         return self.add(target, domain, definition, gap["interval"], gap["features"])
 
     def samples(self, target, source, *, basis):

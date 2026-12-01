@@ -1,0 +1,224 @@
+{
+  "domains": [
+    {
+      "domain": {
+        "device": "cpu",
+        "framework": "sglang",
+        "implementation": {
+          "allocator": "fixture",
+          "attention_backend": "fixture",
+          "cache": {
+            "disabled": true
+          },
+          "disaggregation_mode": "none",
+          "dtype": "float32",
+          "framework_revision": "4e155ecc31af486c2878af4943a41c8378f69525",
+          "load_format": "fixture",
+          "model": {},
+          "page_size": 1,
+          "scheduling": {
+            "chunked_prefill": false,
+            "mixed_batches": false
+          }
+        },
+        "kv_layout": {
+          "end_layer": 1,
+          "start_layer": 0
+        },
+        "parallel": {
+          "ep_rank": 0,
+          "logical_ep": 1,
+          "logical_pp": 1,
+          "logical_tp": 1,
+          "pp_rank": 0,
+          "tp_rank": 0
+        },
+        "torch": "fixture",
+        "torch_cpu_fixture": "fixture",
+        "worker_roles": {
+          "0": {
+            "kv_layout": {
+              "end_layer": 1,
+              "start_layer": 0
+            },
+            "modules": [],
+            "parallel": {
+              "ep_rank": 0,
+              "logical_ep": 1,
+              "logical_pp": 1,
+              "logical_tp": 1,
+              "pp_rank": 0,
+              "rank": 0,
+              "tp_rank": 0
+            },
+            "representative": 0
+          }
+        }
+      },
+      "definitions": [
+        {
+          "children": [],
+          "edges": [
+            {
+              "kind": "order",
+              "source": {
+                "child": null,
+                "event": 0,
+                "imported": false
+              },
+              "target": {
+                "child": null,
+                "event": 1,
+                "imported": false
+              }
+            },
+            {
+              "kind": "order",
+              "source": {
+                "child": null,
+                "event": 1,
+                "imported": false
+              },
+              "target": {
+                "child": null,
+                "event": 2,
+                "imported": false
+              }
+            }
+          ],
+          "events": [
+            0,
+            0,
+            0
+          ],
+          "exports": [],
+          "fixed": [],
+          "implementation": "fixture",
+          "imports": [],
+          "kv_accesses": [],
+          "parameters": [],
+          "ports": [
+            {
+              "direction": "input",
+              "event": {
+                "child": null,
+                "event": 0,
+                "imported": false
+              },
+              "name": "call.enter",
+              "relation": "control",
+              "tensor": null,
+              "use": "control"
+            },
+            {
+              "direction": "output",
+              "event": {
+                "child": null,
+                "event": 2,
+                "imported": false
+              },
+              "name": "call.return",
+              "relation": "control",
+              "tensor": null,
+              "use": "control"
+            },
+            {
+              "direction": "input",
+              "event": {
+                "child": null,
+                "event": 0,
+                "imported": false
+              },
+              "name": "resource.enter/0",
+              "relation": "order",
+              "tensor": null,
+              "use": "control"
+            },
+            {
+              "direction": "output",
+              "event": {
+                "child": null,
+                "event": 2,
+                "imported": false
+              },
+              "name": "resource.exit/0",
+              "relation": "order",
+              "tensor": null,
+              "use": "control"
+            }
+          ],
+          "resources": [
+            {
+              "kind": "thread",
+              "role": "control",
+              "serial": true
+            }
+          ],
+          "role": "output_skip",
+          "slot_accesses": [],
+          "work": [
+            {
+              "finish": {
+                "child": null,
+                "event": 1,
+                "imported": false
+              },
+              "kind": "host",
+              "repeat_count": 2,
+              "resource": 0,
+              "start": {
+                "child": null,
+                "event": 0,
+                "imported": false
+              }
+            },
+            {
+              "finish": {
+                "child": null,
+                "event": 2,
+                "imported": false
+              },
+              "kind": "host",
+              "resource": 0,
+              "start": {
+                "child": null,
+                "event": 1,
+                "imported": false
+              }
+            }
+          ]
+        }
+      ],
+      "models": [
+        {
+          "family": "bounded_curve",
+          "definition": 0,
+          "interval": 0,
+          "phase": "",
+          "bounds": {},
+          "axis": null,
+          "knots": [
+            [
+              0,
+              10
+            ]
+          ]
+        },
+        {
+          "family": "bounded_curve",
+          "definition": 0,
+          "interval": 1,
+          "phase": "",
+          "bounds": {},
+          "axis": null,
+          "knots": [
+            [
+              0,
+              17
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

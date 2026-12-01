@@ -114,7 +114,7 @@ class SourceProductions:
         # Explicit observations keep their original owners, which may live outside this collection.
         self.captures = {job["id"]: collection / name for job, name in zip(jobs, publication["captures"], strict=True)}
 
-    def publish(self, output, costs):
+    def publish(self, output, costs, *, model=None):
         observations, identities = {}, {}
         for job, directory in self.paths.items():
             directory = directory.resolve(strict=True)
@@ -145,4 +145,4 @@ class SourceProductions:
                        if any(row["source"] == job["id"] for row in local.get("local_consumers", []))]
             bindings.append({"domain": job["structure"], "workers": identities[job["id"]], "imports": imports})
 
-        return LibraryRelease.publish(output, observations, bindings, costs)
+        return LibraryRelease.publish(output, observations, bindings, costs, model=model)

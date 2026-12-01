@@ -1,4 +1,4 @@
-#include "core/legacy/json_io.hpp"
+#include "core/contracts/json.hpp"
 
 #include "core/serving/action.hpp"
 
@@ -14,11 +14,11 @@
 
 namespace prologue::sglang {
 
-NativeActionGraphs::NativeActionGraphs(const TemplateSelection & selection, nlohmann::json environment, std::vector<Resource> resources, std::string group,
+NativeActionGraphs::NativeActionGraphs(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources, std::string group,
                                        std::string instance)
     : library_(selection.library()),
       selection_(selection),
-      environment_(std::make_shared<const nlohmann::json>(std::move(environment))),
+      environment_(std::make_shared<const StructuredValue>(std::move(environment))),
       resources_(std::move(resources)),
       worker_(library_, *environment_),
       group_(std::move(group)),
@@ -46,11 +46,11 @@ void NativeActionGraphs::bind_inputs(const TemplateFrame & frame, const std::map
     for (std::size_t child = 0; child < frame.children.size(); ++child) bind_inputs(frame.children[child], fields, explicit_inputs, call);
 }
 
-std::set<std::string> NativeActionGraphs::bind_values(const TemplateEntry & entry, const nlohmann::json & values, Direction direction,
+std::set<std::string> NativeActionGraphs::bind_values(const TemplateEntry & entry, const StructuredValue & values, Direction direction,
                                                       GraphInvocation & call) const {
     const auto & ports = library_.definitions[entry.frame.definition]->ports;
     std::set<std::string> bound;
-    for (const auto & [name, value] : values.get_ref<const nlohmann::json::object_t &>()) {
+    for (const auto & [name, value] : values.members()) {
         const auto port = std::ranges::find_if(ports, [&](const auto & item) { return item.name == name && item.direction == direction; });
         if (port == ports.end() || !port->tensor
             || (port->use != PortUse::Data && !(direction == Direction::Input && port->use == PortUse::Metadata)))
@@ -102,8 +102,8 @@ void NativeActionGraphs::bind_buffers(const TemplateFrame & frame, GraphInvocati
     }
 }
 
-TemplateEntry NativeActionGraphs::select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
-                                        const std::map<std::string, StateBindings> & state_inputs, const nlohmann::json & work) const {
+TemplateEntry NativeActionGraphs::select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+                                        const std::map<std::string, StateBindings> & state_inputs, const StructuredValue & work) const {
     auto entry = selection_.select(action, NativeTemplates::condition(action, condition), parameters, state_inputs, work);
     const auto & expected = library_.definitions[entry.frame.definition]->parameters;
 
@@ -112,7 +112,7 @@ TemplateEntry NativeActionGraphs::select(std::string_view action, const nlohmann
     return entry;
 }
 
-std::map<std::string, TensorLayout> NativeActionGraphs::outputs(std::string_view action, const nlohmann::json & condition,
+std::map<std::string, TensorLayout> NativeActionGraphs::outputs(std::string_view action, const StructuredValue & condition,
                                                                 const Parameters & parameters) const {
     const auto & entry = select(action, condition, parameters);
     std::map<std::string, TensorLayout> result;
@@ -122,25 +122,26 @@ std::map<std::string, TensorLayout> NativeActionGraphs::outputs(std::string_view
     return result;
 }
 
-CoarseGraph NativeActionGraphs::build(const ServingAction & action, const nlohmann::json & bindings,
+CoarseGraph NativeActionGraphs::build(const ServingAction & action, const StructuredValue & bindings,
                                       std::vector<TemplateInterval> * origins) {
     if (action.task.group != group_) throw std::invalid_argument("action sent to another participant's graph provider");
     const auto state_inputs = worker_.state_inputs(bindings, action.work);
     auto entry = select(action.name, action.condition, action.parameters, state_inputs, action.work);
     auto graph_work = action.work;
-    graph_work.erase("preparation");
+    graph_work.members().erase("preparation");
     worker_.bind(entry.frame, instance_, graph_work);
     graph_work["bindings"] = bindings;
 
     const auto live = action.work.at("live_batches").get<std::set<std::size_t>>();
     std::erase_if(batches_, [&](const auto & batch) { return !live.contains(batch.first); });
-    GraphInvocation call{ action.parameters, resources_, std::make_shared<const nlohmann::json>(std::move(graph_work)),
+    GraphInvocation call{ action.parameters, resources_, std::make_shared<const StructuredValue>(std::move(graph_work)),
                           group_ + "/action/" + std::to_string(action.task.sequence),
                           environment_, library_.domain, {} };
     if (!state_inputs.empty()) {
         for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, state_inputs.at(name));
     }
     call.pools.emplace("local", group_);
+    call.verified_pool_owners.emplace("local", group_);
     if (action.work.contains("pools")) {
         for (const auto & [name, owner] : action.work.at("pools").get<std::map<std::string, std::string>>()) {
             if (!call.pools.emplace(name, owner).second) throw std::invalid_argument("native action overrides its local KV pool");

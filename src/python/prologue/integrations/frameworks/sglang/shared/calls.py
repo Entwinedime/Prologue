@@ -55,6 +55,9 @@ class CallFrame:
     local_copies: dict = field(default_factory=dict)
     local_upload: str | None = None
     device_tail: bool = False
+    prebuilt_members: list[dict[str, Any]] = field(default_factory=list)
+    prebuilt_index: dict = field(default_factory=dict)
+    prebuilt_next: int = 0
 
     @property
     def terminal(self):
@@ -99,6 +102,35 @@ class CallSegments:
 
     def enclosing(self, frame):
         return nullcontext()
+
+    def observe_prebuilt_member(self, frame, member, index):
+        return nullcontext()
+
+    @contextmanager
+    def prebuilt_member(self, operation, request):
+        with self.auxiliary():
+            frame = self.current.get()
+            if frame is None or frame.operation != operation:
+                raise ValueError("prebuilt member is outside its native segment")
+            identity = self.request_id(request.rid)
+            if frame.prebuilt_next == 0:
+                for position, row in enumerate(frame.work["members"]):
+                    if row["id"] in frame.prebuilt_index:
+                        raise ValueError("duplicate request identity in prebuilt batch")
+                    frame.prebuilt_index[row["id"]] = position, row
+            binding = frame.prebuilt_index.get(identity)
+            if binding is None or binding[0] != frame.prebuilt_next:
+                raise ValueError("native prebuilt callback is missing a member or is out of order")
+            frame.prebuilt_next += 1
+            member = binding[1]
+            member = dict(member)
+            if operation != "prebuilt_prepare":
+                member["branch"] = 0
+            index = len(frame.prebuilt_members)
+            frame.prebuilt_members.append(member)
+
+        with self.observe_prebuilt_member(frame, member, index):
+            yield member
 
     def auxiliary(self):
         return nullcontext()
@@ -233,6 +265,7 @@ class CallSegments:
             frame.exit = ""
             frame.exit_context = {}
             frame.segment_facts.clear()
+            frame.prebuilt_members = []
 
             if entry != "call.enter" and tensor_inputs is not None:
 
@@ -312,6 +345,9 @@ class CallSegments:
                 self.resume(frame)
                 try:
                     yield frame
+                    if (operation in {"prebuilt_prepare", "prebuilt_commit", "prebuilt_result"}
+                            and frame.prebuilt_next != len(frame.work.get("members", ()))):
+                        raise ValueError("native prebuilt call returned before visiting every member")
                 except BaseException as error:
                     self.suspend(frame, "call.error", error=error)
                     raise

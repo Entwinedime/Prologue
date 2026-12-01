@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from functools import partial
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
+from prologue.integrations.frameworks.sglang.abi.native_callbacks import current_slot
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 
 
@@ -147,15 +148,20 @@ class PipelineABI:
     @staticmethod
     def control_context(calls):
         scheduler = calls.scheduler
+        slot = current_slot(scheduler)
+        current = scheduler.cur_batch if slot is None or slot.has_batch else None
 
-        # Fixed native slots identify placement, not polling rounds; absent and empty batches remain distinct.
-        return {
-            "current": None if scheduler.cur_batch is None else calls.progress(scheduler.cur_batch.reqs),
+        result = {
+            "current": None if current is None else calls.progress(current.reqs),
             "slots": [None if batch is None else calls.progress(batch.reqs) for batch in scheduler.mbs],
             "running_slots": [
                 index for index, batch in enumerate(scheduler.running_mbs) if batch is scheduler.running_batch
             ],
         }
+        if slot is not None:
+            result.update(round=slot.round, slot=slot.slot, pp_loop_size=slot.pp_loop_size,
+                          has_batch=slot.has_batch, is_empty_sync=slot.is_empty_sync)
+        return result
 
     @staticmethod
     def proxy_tensors(proxy):

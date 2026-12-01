@@ -228,8 +228,7 @@ class PageAllocator:
             self.free_group.append(indices)
             return
         pages = torch.unique(PoolCoordinates.page(indices, self.page_size)).tolist()
-        destination_empty = self.peer.call("release_pages", pages=pages)
-        return destination_empty, len(pages)
+        return self.peer.call("release_pages", pages=pages)
 
 
 DecLockRefResult = resolve(symbols().dec_lock_ref_result)

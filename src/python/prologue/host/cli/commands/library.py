@@ -45,6 +45,7 @@ def publication(parser, args):
         return publish_session
     elif args.from_collection:
         parser.add_argument("--costs", type=Path, help="optional fitted costs for the release")
+        modeling(parser, required=False)
         args.portable_library = True
         return publish_archived
     else:
@@ -83,5 +84,6 @@ def publish_session(args):
 
 
 def publish_archived(args):
-    published = SourceProductions(args.from_collection).publish(args.libraries, args.costs)
+    model = NativeEngineRunner(args.binary, 60) if args.binary is not None else None
+    published = SourceProductions(args.from_collection).publish(args.libraries, args.costs, model=model)
     print(json.dumps({"release": published.identity, "directory": str(published.directory)}))

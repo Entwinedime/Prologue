@@ -1,6 +1,7 @@
-#include "core/legacy/json_io.hpp"
+#include "core/contracts/json.hpp"
 
 #include "adapters/sglang/templates.hpp"
+#include "adapters/sglang/contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,12 +25,11 @@ namespace {
 void declare_payload_agreements(GraphScope & scope) {
     if (!scope.communication) return;
     auto & group = *scope.communication;
-    constexpr std::array<std::string_view, 7> uniform{
-        "all_reduce", "quant_all_reduce", "broadcast", "all_gather", "all_gather_into_tensor", "reduce_scatter", "reduce_scatter_tensor"
-    };
-    const bool fixed_shape = std::ranges::find(uniform, group.operation) != uniform.end();
-    const bool expert = group.operation == "dispatch" || group.operation == "combine";
-    if (!fixed_shape && !expert && group.operation != "all_to_all_single") return;
+    const auto rule = payload_rule(group.operation);
+    if (!rule) throw DiagnosticError({ErrorCode::invalid_value, "/communication/operation", "undeclared collective operation"});
+    const bool fixed_shape = *rule == PayloadRule::uniform;
+    const bool expert = *rule == PayloadRule::expert;
+    if (*rule == PayloadRule::p2p) return;
 
     // Agreement uses observed ports; absent native geometry is not reconstructed from the enclosing model shape.
     group.agreements.clear();
@@ -60,7 +60,7 @@ public:
     explicit ActionDeclarations(const TemplateLibrary & library) : library_(library) {
         for (const auto & entry : library.entries) {
             operations_[native_operation(library, entry)].insert(entry.frame.resources.begin(), entry.frame.resources.end());
-            const auto owner = entry.condition.value("owner", std::string{});
+            const auto owner = entry.condition.get_or("owner", std::string{});
             if (entry.action == "batch_transform" || (entry.action == "segment" && (owner == "preparation" || owner == "allocation")))
                 foreground_.insert(entry.frame.resources.begin(), entry.frame.resources.end());
         }
@@ -122,7 +122,7 @@ public:
         }
     }
 
-    nlohmann::json segment(std::size_t scope, const nlohmann::json & segment) const {
+    StructuredValue segment(std::size_t scope, const StructuredValue & segment) const {
         const auto & info = graph_.scopes[scope].info;
         const auto & continuation = info.work->at("continuation");
         if (continuation.at("owner") != segment.at("owner"))
@@ -132,11 +132,11 @@ public:
                 return port.direction == Direction::Input && port.use == PortUse::Data && port.event == returned;
             }))
             throw std::invalid_argument("completed host reads require their own materialization action: " + info.site);
-        nlohmann::json condition{
+        StructuredValue condition{
             { "owner", segment.at("owner") }
         };
-        if (segment.value("host_only", false)) {
-            validate_host(scope);
+        if (segment.get_or("host_only", false)) {
+            validate_host(scope, graph_.scopes[scope].info.bindings.contains("prebuilt_map"));
             return condition;
         }
 
@@ -157,6 +157,7 @@ public:
         // An action owns only its subtree; unrelated later actions cannot contribute request-state bindings.
         for (std::size_t position = 0; position < pending.size(); ++position) {
             const auto child = pending[position];
+            if (child != scope && graph_.scopes[child].info.bindings.contains("prebuilt_member")) continue;
             for (const auto nested : children_[child]) pending.push_back(nested);
             for (const auto & access : graph_.scopes[child].slot_accesses) {
                 const auto & value = access.value;
@@ -177,7 +178,7 @@ public:
         return accesses;
     }
 
-    void validate(std::size_t scope, std::string_view action, const nlohmann::json & condition) const {
+    void validate(std::size_t scope, std::string_view action, const StructuredValue & condition) const {
         if (action == "query") graph_.scopes[scope].port("caller.return", Direction::Output);
         const bool control_transform = action == "batch_transform" && condition.at("transformation").at("effect") == "control";
         const bool result_continuation = action == "segment" && condition.at("owner") == "result";
@@ -185,7 +186,7 @@ public:
     }
 
 private:
-    void validate_host(std::size_t scope) const {
+    void validate_host(std::size_t scope, bool mapped_members = false) const {
         const auto & observed = graph_.scopes[scope];
         const bool host_ports = observed.ports.size() == 2 && std::ranges::all_of(observed.ports, [&](const auto & port) {
                                     const auto & resource = graph_.resources[graph_.events[port.event].resource];
@@ -196,7 +197,11 @@ private:
                                 });
 
         // A declared control continuation may share its CPU structure, never hidden device or state effects.
-        if (host_work_[scope] != 1 || other_work_[scope] || !children_[scope].empty() || !host_ports || observed.communication || !observed.kv_accesses.empty()
+        const auto children_allowed = std::ranges::all_of(children_[scope], [&](std::size_t child) {
+            return mapped_members && graph_.scopes[child].info.bindings.contains("prebuilt_member");
+        });
+        if ((!mapped_members && host_work_[scope] != 1) || other_work_[scope] || !children_allowed || !host_ports || observed.communication
+            || !observed.kv_accesses.empty()
             || !observed.slot_accesses.empty())
             throw std::invalid_argument("host-only control fragment contains an undeclared execution boundary: " + observed.info.site);
     }
@@ -231,8 +236,9 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         auto bindings = std::move(info.bindings);
 
         // Entry selection is separate from per-worker model and collective bindings.
-        info.bindings = nlohmann::json::object();
-        for (const auto name : { "weights", "collective_group", "local_implementation", "required_peers" }) {
+        info.bindings = StructuredValue::object();
+        for (const auto name : { "weights", "collective_group", "local_implementation", "required_peers",
+                                 "rebinding", "participant_role", "direction", "prebuilt_map", "prebuilt_member" }) {
             if (bindings.contains(name)) info.bindings[name] = std::move(bindings.at(name));
         }
 
@@ -255,13 +261,17 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         // Native selection can run between PD caller segments while remaining an independently submitted action.
         const bool action = info.role == "segment" || bindings.get_or("action", false) || (info.parent == 0 && info.role != "invocation");
         if (scope == 0 || !action) continue;
+        require_action(info.role);
 
-        nlohmann::json condition{
+        StructuredValue condition{
             { "phase", info.work->get_or("phase", std::string("idle")) }
         };
         condition["state_accesses"] = conditions.bind_state(scope, info);
-        if (bindings.contains("condition")) condition.update(legacy_json(bindings.at("condition")));
-        if (info.role == "segment") condition.update(conditions.segment(scope, bindings.at("segment")));
+        if (bindings.contains("condition")) for (const auto & [key, value] : bindings.at("condition").members()) condition[key] = value;
+        if (info.role == "segment") {
+            const auto segment = conditions.segment(scope, bindings.at("segment"));
+            for (const auto & [key, value] : segment.members()) condition[key] = value;
+        }
         if (info.role == "signal_wait") {
             const bool device = bindings.at("device_wait").get<bool>();
             condition["device_wait"] = device;
@@ -278,7 +288,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
     }
     for (const auto & [scope, peers] : transfer_peers) {
         std::vector<std::string> order(peers.size());
-        auto pools = nlohmann::json::object();
+        auto pools = StructuredValue::object();
         for (const auto & [peer, position] : peers) {
             order[position] = peer;
             pools[peer] = peer;
@@ -297,7 +307,7 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
 ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     std::vector<TemplateInterval> origins;
-    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(legacy_json(*graph.environment)), &origins);
+    auto observed = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(StructuredValue(*graph.environment)), &origins);
 
     // Each cost belongs to the implementation that actually ran at this position in the graph.
     observed.validate_observations();
@@ -306,19 +316,19 @@ ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations &
 
 TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
-    const auto environment = legacy_json(*graph.environment);
+    const auto environment = StructuredValue(*graph.environment);
     auto library = TemplateCompiler::extract(graph, entries, NativeTemplates::domain(environment));
 
     // All candidate libraries belong to one initialized model/layout; PD mode and capacity remain caller-owned.
-    library.local_domain = nlohmann::json::object();
+    library.local_domain = StructuredValue::object();
     for (const auto field : { "framework", "device", "torch" }) library.local_domain[field] = environment.at(field);
 
     // A declared key is authoritative. Existing recordings declare their runtime by a single versioned extension.
-    const auto declared_key = environment.value("runtime_domain_key", std::string());
-    const auto & fields = environment.get_ref<const nlohmann::json::object_t &>();
+    const auto declared_key = environment.get_or("runtime_domain_key", std::string());
+    const auto & fields = environment.members();
     auto extensions = fields | std::views::filter([&declared_key](const auto & field) {
         return (declared_key.empty() ? field.first.starts_with("torch_") : field.first == declared_key)
-            && field.second.is_string();
+            && std::holds_alternative<std::string>(field.second.value);
     });
     if (std::ranges::distance(extensions) != 1) throw std::invalid_argument("expected one accelerator runtime version");
     const auto & [key, version] = *extensions.begin();
@@ -326,32 +336,33 @@ TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
 
     const auto & implementation = environment.at("implementation");
     for (const auto field : { "model", "dtype", "load_format", "framework_revision" }) library.local_domain[field] = implementation.at(field);
-    library.local_domain["expert_layout"] = implementation.value("expert_layout", nlohmann::json());
-    library.local_domain["expert_layers"] = environment.value("expert_layers", nlohmann::json::array());
+    library.local_domain["expert_layout"] = implementation.get_or("expert_layout", StructuredValue());
+    library.local_domain["expert_layers"] = environment.get_or("expert_layers", StructuredValue::array());
     for (const auto field : { "logical_tp", "logical_pp", "logical_ep" }) library.local_domain[field] = environment.at("parallel").at(field);
     library.collect_local_implementations();
     library.validate();
     return library;
 }
 
-nlohmann::json NativeTemplates::condition(std::string_view action, nlohmann::json facts) {
+StructuredValue NativeTemplates::condition(std::string_view action, StructuredValue facts) {
     constexpr std::array<std::string_view, 7> resource_calls{
         "eviction", "cache.finished", "cache.unfinished", "pages.free", "pages.flush", "pages.sort", "slots.free"
     };
 
     // Scalar reads use their declared read contract; serving phase remains in the caller's work identity.
-    if (action == "query" && facts.contains("read")) facts.erase("phase");
+    if (action == "query" && facts.contains("read")) facts.members().erase("phase");
     if (action == "segment") {
-        const auto & owner = facts.at("owner").get_ref<const std::string &>();
+        const auto & owner = facts.at("owner").get<std::string>();
+        if (owner == "prebuilt_commit" || owner == "prebuilt_result") facts.members().erase("state_accesses");
 
         // Result reads, resource calls and publication are separate actions; the residual has only CPU work.
         if (owner == "result") {
-            facts.erase("entry");
-            facts.erase("exit");
+            facts.members().erase("entry");
+            facts.members().erase("exit");
         }
 
         // These resource ABIs consume request/pool inputs, not the caller batch's forward mode.
-        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) facts.erase("phase");
+        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) facts.members().erase("phase");
     }
     if (action != "batch_transform") return facts;
     auto & transformation = facts.at("transformation");
@@ -360,37 +371,37 @@ nlohmann::json NativeTemplates::condition(std::string_view action, nlohmann::jso
     // Native filter returns before tensor operations for both empty and unchanged membership.
     const bool control_only = transformation.at("operation") == "filter" && (outcome == "empty" || outcome == "unchanged");
     transformation["effect"] = control_only ? "control" : outcome;
-    transformation.erase("outcome");
+    transformation.members().erase("outcome");
     return facts;
 }
 
-nlohmann::json NativeTemplates::domain(const nlohmann::json & environment) {
+StructuredValue NativeTemplates::domain(const StructuredValue & environment) {
     if (environment.at("framework") != "sglang") throw std::invalid_argument("target framework has no SGLang implementation domain");
-    if (environment.at("implementation").at("framework_revision").get_ref<const std::string &>().empty())
+    if (environment.at("implementation").at("framework_revision").get<std::string>().empty())
         throw std::invalid_argument("SGLang implementation domain requires its upstream revision");
     auto result = environment;
 
     // Placement and initial state are target bindings; implementation and worker layout still require matching evidence.
-    for (const auto field : { "device_index", "initial_state", "closure" }) result.erase(field);
-    result.at("parallel").erase("rank");
+    for (const auto field : { "device_index", "initial_state", "closure", "pool_generations" }) result.members().erase(field);
+    result.at("parallel").members().erase("rank");
     return result;
 }
 
-nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries) {
+StructuredValue link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries) {
     struct Candidate {
         std::size_t source;
         std::size_t entry;
     };
-    std::map<nlohmann::json, std::vector<Candidate>> candidates;
-    std::map<std::size_t, nlohmann::json> domains;
+    std::map<StructuredValue, std::vector<Candidate>> candidates;
+    std::map<std::size_t, StructuredValue> domains;
     std::map<std::size_t, ActionDeclarations> declarations;
     for (const auto & [index, library] : libraries) {
         auto environment = library.domain;
 
         // The initialized implementation stays fixed; an operation's closed ABI qualifies reuse across worker layouts.
-        for (const auto field : { "worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers" }) environment.erase(field);
-        environment.at("implementation").erase("disaggregation_mode");
-        environment.at("implementation").erase("expert_layout");
+        for (const auto field : { "worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers" }) environment.members().erase(field);
+        environment.at("implementation").members().erase("disaggregation_mode");
+        environment.at("implementation").members().erase("expert_layout");
         domains.emplace(index, environment);
 
         // Imported entries cannot authorize more native methods or change the recipient's original lane declarations.
@@ -398,7 +409,7 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
         for (std::size_t entry = 0; entry < library.entries.size(); ++entry) candidates[environment].push_back({ index, entry });
     }
 
-    auto imports = nlohmann::json::array();
+    auto imports = StructuredValue::array();
     for (auto & [index, library] : libraries) {
         const auto found = candidates.find(domains.at(index));
         if (found == candidates.end()) continue;
@@ -420,7 +431,11 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
             const auto & resources = !batch_array(call) && lane ? *lane : declared.foreground();
             const auto bindings = declared.bind(declarations.at(candidate.source), call, resources);
             if (!bindings) continue;
-            if (const auto entry = leaves.add(body, call, *bindings))
+            bool classes_match = bindings->size() == body->resources.size();
+            for (std::size_t slot = 0; classes_match && slot < bindings->size(); ++slot)
+                classes_match = body->resources[slot] == static_cast<const ResourceClass &>(library.resources.at(bindings->at(slot)));
+            if (!classes_match) continue;
+            if (const auto entry = leaves.add(body, call, *bindings, source.resources))
                 imports.push_back({ { "recipient", index }, { "entry", *entry }, { "source", candidate.source }, { "source_entry", candidate.entry } });
         }
     }

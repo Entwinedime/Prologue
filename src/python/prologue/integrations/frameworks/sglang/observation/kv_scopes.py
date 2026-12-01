@@ -5,6 +5,7 @@ from contextvars import ContextVar, copy_context
 from functools import partial
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
+from prologue.common.sglang_contract import sglang_contract
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 
@@ -90,8 +91,9 @@ class NativeKvScopes:
                 scope["bindings"]["action"] = True
 
                 # Remote visibility can begin as soon as the complete payload is handed to the socket.
-                scope["ports"].append({"name": "reservation.ready", "direction": "output", "use": "signal",
-                                       "boundary": {"scope": scope["id"], "interval": "call", "side": "begin"}})
+                scope["ports"].append(sglang_contract().signal_boundary(
+                    "reservation.ready", scope=scope["id"], interval="call", side="begin",
+                ))
                 publication = {"request": work["context"]["request"]["id"],
                     "target": [peer["rank_ip"], peer["rank_port"]]}
                 scope["reservation_publication"] = publication

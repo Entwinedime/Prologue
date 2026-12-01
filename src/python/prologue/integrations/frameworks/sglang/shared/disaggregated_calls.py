@@ -6,6 +6,7 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
+from prologue.integrations.frameworks.sglang.abi.native_callbacks import prebuilt_callbacks
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
 from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
@@ -264,7 +265,11 @@ class DisaggregatedCalls:
         parameters = BatchTensors.parameters(batch, sum(member["new_tokens"] for member in members))
 
         with self.calls.call("prebuilt_prepare", original, parameters=parameters, work=work, inputs=batch) as frame:
-            result = original(batch)
+            token = prebuilt_callbacks.set(self.calls)
+            try:
+                result = original(batch)
+            finally:
+                prebuilt_callbacks.reset(token)
             frame.tensor_outputs = BatchTensors.boundaries(batch)
         return result
 
@@ -278,7 +283,11 @@ class DisaggregatedCalls:
             operation, original, parameters=parameters, work=self.calls.work(batch, members),
             host_only=host_only, device_tail=device_tail,
         ) as frame:
-            result = original(*arguments, **keywords)
+            token = prebuilt_callbacks.set(self.calls)
+            try:
+                result = original(*arguments, **keywords)
+            finally:
+                prebuilt_callbacks.reset(token)
             if operation == "prebuilt_result":
                 frame.outputs = self.calls.completed(batch.reqs)
 

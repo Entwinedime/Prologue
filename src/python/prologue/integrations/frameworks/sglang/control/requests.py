@@ -1,10 +1,10 @@
 """Deliver simulated arrivals to native scheduling and witness exact request publication."""
 
-import sys
 
 import zmq
 
 from prologue.common.workload import RoutedContent
+from prologue.integrations.frameworks.sglang.abi.native_callbacks import current_slot
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
 from prologue.integrations.frameworks.sglang.shared.batches import (
     RequestSubmissions,
@@ -99,7 +99,10 @@ class NativeRequestReceiver:
         scheduler = self.scheduler
 
         # The native loop owns this cursor. A PP round includes every slot, not each individual receive.
-        first_slot = scheduler.ps.pp_size == 1 or sys._getframe(1).f_locals["mb_id"] == 0
+        slot = current_slot(scheduler)
+        if slot is None and scheduler.ps.pp_size > 1:
+            raise ValueError("PP request reception has no native slot")
+        first_slot = slot is None or slot.slot == 0
         inbox = scheduler.request_input
         inbox.waiting = False
         inbox.poll_deadline_ns = None

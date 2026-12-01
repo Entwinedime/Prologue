@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 
 from prologue.common.cost import ServiceSamples, cost_features, cost_identity
 from prologue.common.io import read_json
+from prologue.common.sglang_contract import sglang_contract
 from prologue.integrations.platforms.ascend.analysis.trace import SynchronousCopy
 
 
@@ -105,8 +106,6 @@ class AscendTransportProfile:
     # HcclDataType is the native payload ABI. Names in tensor ports come from PyTorch.
     dtypes = ("int8", "int16", "int32", "float16", "float32", "int64", "uint64", "uint8",
               "uint16", "uint32", "float64", "bfloat16")
-    uniform = {"all_reduce", "all_gather", "all_gather_into_tensor", "reduce_scatter", "reduce_scatter_tensor",
-               "broadcast", "transfer"}
 
     def __init__(self, worker_sources, peers, trace, observation, image, deployment):
         self.qualification = {"observation": observation, "source_image": image}
@@ -191,7 +190,7 @@ class AscendTransportProfile:
 
             operation = identity["operation"]
             row_axes = identity.get("row_axes", ())
-            if operation not in self.uniform and not row_axes:
+            if sglang_contract().collective_rules.get(operation) not in ("uniform", "p2p") and not row_axes:
                 absent["requires_peer_payload_distribution"] += 1
                 continue
 

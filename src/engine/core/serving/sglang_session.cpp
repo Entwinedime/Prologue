@@ -1,6 +1,6 @@
 #include "core/legacy/json_io.hpp"
 
-#include "adapters/sglang/serving.hpp"
+#include "core/serving/sglang_session.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -98,6 +98,8 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
                               policy.at("mixed_batches").get<bool>(),
                               description.at("expert_routes") });
         auto & instance = instances.back();
+        if (const auto depth = settings.find("pp_async_batch_depth"); depth != settings.end())
+            instance.pp_async_batch_depth = depth->second;
         nlohmann::json implementation;
         nlohmann::json runtime;
         std::vector<std::size_t> ranks;
@@ -119,6 +121,8 @@ nlohmann::json serve(TemplateSelections & selections, const nlohmann::json & tas
                 pp = parallel.at("logical_pp").get<std::int64_t>();
                 ep = parallel.at("logical_ep").get<std::int64_t>();
                 if (tp <= 0 || pp <= 0 || ep <= 0 || ep > tp || tp % ep != 0) throw std::invalid_argument("invalid native parallel topology");
+                if (instance.pp_async_batch_depth < 0 || instance.pp_async_batch_depth > INT64_MAX - pp)
+                    throw std::invalid_argument("pp_async_batch_depth exceeds the native pipeline slot range");
             }
             if (environment.at("implementation") != implementation || parallel.at("logical_tp") != tp || parallel.at("logical_pp") != pp
                 || parallel.at("logical_ep") != ep || implementation.at("page_size") != capacity.page_size || environment.at("torch") != runtime.at("torch"))

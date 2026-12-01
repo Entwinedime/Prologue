@@ -1,11 +1,12 @@
-"""Run the deterministic Stage 1 gate against an existing Release build."""
+"""Run the deterministic CTest gate against an existing Release build."""
 
 import subprocess
 from collections import Counter
 
 from prologue.common.io import decode_json
 
-SUITES = {"stage1_codec_digest", "stage1_graph_trace", "stage1_native_runner"}
+SUITES = {"stage1_codec_digest", "stage1_graph_trace", "stage1_native_runner",
+          "stage2_template_closure", "stage2_sglang_contract"}
 
 
 def self_check(args):
@@ -14,7 +15,7 @@ def self_check(args):
     known = Counter(test["name"] for test in decode_json(registration)["tests"])
     invalid = {name: known[name] for name in sorted(SUITES) if known[name] != 1}
     if invalid:
-        raise ValueError(f"expected one registration for each Stage 1 CTest, found {invalid}")
+        raise ValueError(f"expected one registration for each required CTest, found {invalid}")
     tests = "^(" + "|".join(sorted(SUITES)) + ")$"
-    command = ["ctest", "--test-dir", directory, "--output-on-failure", "--parallel", "3", "-R", tests]
+    command = ["ctest", "--test-dir", directory, "--output-on-failure", "--parallel", str(len(SUITES)), "-R", tests]
     return subprocess.run(command, check=False).returncode

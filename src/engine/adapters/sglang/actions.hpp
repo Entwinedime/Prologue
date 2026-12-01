@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "adapters/sglang/workers.hpp"
 #include "core/serving/action_graphs.hpp"
@@ -20,24 +20,24 @@ namespace prologue::sglang {
 
 class NativeActionGraphs final : public ActionGraphs {
 public:
-    NativeActionGraphs(const TemplateSelection & selection, nlohmann::json environment, std::vector<Resource> resources,
+    NativeActionGraphs(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
                        std::string group, std::string instance);
-    CoarseGraph build(const ServingAction & action, const nlohmann::json & bindings,
+    CoarseGraph build(const ServingAction & action, const StructuredValue & bindings,
                       std::vector<TemplateInterval> * origins) override;
-    std::map<std::string, TensorLayout> outputs(std::string_view action, const nlohmann::json & condition, const Parameters & parameters) const override;
+    std::map<std::string, TensorLayout> outputs(std::string_view action, const StructuredValue & condition, const Parameters & parameters) const override;
     void append_retained_bindings(std::vector<std::string_view> & bindings) const override;
 
 private:
-    TemplateEntry select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
-                         const std::map<std::string, StateBindings> & state_inputs = {}, const nlohmann::json & work = nullptr) const;
-    std::set<std::string> bind_values(const TemplateEntry & entry, const nlohmann::json & values, Direction direction, GraphInvocation & call) const;
+    TemplateEntry select(std::string_view action, const StructuredValue & condition, const Parameters & parameters,
+                         const std::map<std::string, StateBindings> & state_inputs = {}, const StructuredValue & work = nullptr) const;
+    std::set<std::string> bind_values(const TemplateEntry & entry, const StructuredValue & values, Direction direction, GraphInvocation & call) const;
     void bind_inputs(const TemplateFrame & frame, const std::map<std::string, StorageBinding> & fields, const std::set<std::string> & explicit_inputs,
                      GraphInvocation & call) const;
     void bind_buffers(const TemplateFrame & frame, GraphInvocation & call);
 
     const TemplateLibrary & library_;
     const TemplateSelection & selection_;
-    std::shared_ptr<const nlohmann::json> environment_;
+    std::shared_ptr<const StructuredValue> environment_;
     std::vector<Resource> resources_;
     WorkerBindings worker_;
     std::string group_;

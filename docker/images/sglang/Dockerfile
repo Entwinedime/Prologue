@@ -1,5 +1,5 @@
 ARG BASE_IMAGE=prologue-sglang-env:ubuntu22.04
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS sglang-patched
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -9,8 +9,13 @@ ENV PROLOGUE_SGLANG_REVISION=${SGLANG_REVISION}
 LABEL org.prologue.sglang.revision=${SGLANG_REVISION}
 
 COPY docker/images/sglang/install_sglang.sh /opt/prologue/install-sglang.sh
-COPY third_party/sglang /opt/prologue/sglang
+COPY third_party/sglang /tmp/sglang-build/checkout
+COPY src/python/prologue/integrations/frameworks/sglang/abi/patch_4e155ecc.py /tmp/sglang-build/patch_4e155ecc.py
+RUN PYTHONDONTWRITEBYTECODE=1 python3 /tmp/sglang-build/patch_4e155ecc.py /tmp/sglang-build/checkout --revision "$SGLANG_REVISION" \
+ && mv /tmp/sglang-build/checkout /opt/prologue/sglang \
+ && rm /tmp/sglang-build/patch_4e155ecc.py && rmdir /tmp/sglang-build
 
+FROM sglang-patched
 RUN bash /opt/prologue/install-sglang.sh /opt/prologue/sglang && rm /opt/prologue/install-sglang.sh
 
 # FA keeps the paged KV layout consumed by native mixed-batch attention.
@@ -40,6 +45,7 @@ ENV PROLOGUE_FRAMEWORK=sglang PROLOGUE_PLATFORM=ascend PROLOGUE_FRAMEWORK_REVISI
 
 WORKDIR /opt/prologue/collector
 COPY docker/images/sglang/pyproject.toml .
+COPY src/shared/sglang_contract.json ./src/shared/sglang_contract.json
 COPY src/python/prologue/__init__.py ./python/prologue/
 COPY src/python/prologue/integrations/__init__.py src/python/prologue/integrations/bindings.py ./python/prologue/integrations/
 COPY src/python/prologue/integrations/frameworks/__init__.py ./python/prologue/integrations/frameworks/

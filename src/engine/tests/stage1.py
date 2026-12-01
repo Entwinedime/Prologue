@@ -34,7 +34,7 @@ from prologue.common.io import (
     write_json,
 )
 from prologue.host.acquisition.production import CaptureProduction
-from prologue.host.libraries.release import TemplateCatalog
+from prologue.host.libraries.release import TemplateCatalog, template_projection
 from prologue.host.runtime import docker
 from prologue.host.runtime.limits import OperationLimit
 from prologue.host.runtime.native import NativeEngineRunner, reap_process_group
@@ -242,7 +242,8 @@ def observation():
     parallel = dict.fromkeys(("rank", "tp_rank", "pp_rank", "ep_rank"), 0)
     parallel.update(logical_tp=1, logical_pp=1, logical_ep=1)
     implementation = {
-        "framework_revision": "fixture", "model": {}, "dtype": "float32", "load_format": "fixture",
+        "framework_revision": "4e155ecc31af486c2878af4943a41c8378f69525",
+        "model": {}, "dtype": "float32", "load_format": "fixture",
         "page_size": 1, "allocator": "fixture", "attention_backend": "fixture", "disaggregation_mode": "none",
         "cache": {"disabled": True}, "scheduling": {"chunked_prefill": False, "mixed_batches": False},
     }
@@ -258,7 +259,7 @@ def observation():
         "environment": environment,
         "resources": [{"kind": "thread", "role": "control", "identity": "host.0", "rank": 0,
                        "serial": True, "observed": True, "payload": []}],
-        "scopes": [scope(None, "window", []), scope(0, "fixture_action", ports)],
+        "scopes": [scope(None, "window", []), scope(0, "output_skip", ports)],
         "spans": [{"scope": 1, "resource": 0, "begin": 0, "end": 10, "kind": "host"}],
         "dependencies": [],
     }
@@ -669,7 +670,7 @@ def nested_layout_case(runner, path, base):
     graph = deepcopy(base)
     parent = graph["scopes"][1]
     child = deepcopy(parent)
-    child.update(id=2, parent=1, role="fixture_child", site="nested-action", bindings={"action": True})
+    child.update(id=2, parent=1, role="output_prepare", site="nested-action", bindings={"action": True})
     for port in child["ports"]:
         port["event"] += 2
     graph["scopes"].append(child)
@@ -1036,7 +1037,7 @@ def serving_fixture(build, path, *, host=False):
     assert records[-1]["built"] == 1
 
     native_action = {key: extracted[key] for key in ("action", "condition", "parameters", "work")}
-    header = read_json(library)
+    header = template_projection(read_json(library))
     definition = next(item for item in header["definitions"] if item["work"])
     assert definition["work"][0]["repeat_count"] == 2
     points, costs = path / "points.json", path / "costs.json"
@@ -1445,6 +1446,7 @@ else:
 
 
 def container_grace(path):
+    path.mkdir(parents=True, exist_ok=True)
     name = "prologue-stage1-cpu-" + uuid4().hex
     attempt = CaptureProduction.__new__(CaptureProduction)
     attempt.capture = path
@@ -1543,8 +1545,8 @@ if __name__ == "__main__":
             serving_fixture(Path(build_dir), Path(directory), host=True)
         raise SystemExit
     if suite == "container_grace":
-        with TemporaryDirectory(prefix="container-grace-", dir="/tmp/prologue-codex") as directory:
-            container_grace(Path(directory))
+        with TemporaryDirectory(prefix="container-grace-", dir=build_dir) as directory:
+            container_grace(Path(directory) / "output")
         raise SystemExit
     if suite == "stubborn":
         stubborn(Path(build_dir) / "prologue", grace=float(cxx))

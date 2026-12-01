@@ -1,4 +1,4 @@
-#include "core/legacy/json_io.hpp"
+#include "core/contracts/json.hpp"
 
 #include "adapters/sglang/workers.hpp"
 
@@ -14,7 +14,7 @@
 
 namespace prologue::sglang {
 
-WorkerBindings::WorkerBindings(const TemplateLibrary & library, const nlohmann::json & environment)
+WorkerBindings::WorkerBindings(const TemplateLibrary & library, const StructuredValue & environment)
     : library_(library),
       source_(library.domain.at("worker_roles").at(std::to_string(library.resources.at(0).rank))),
       target_(library.domain.at("worker_roles").at(std::to_string(environment.at("parallel").at("rank").get<std::int64_t>()))) {
@@ -24,7 +24,7 @@ WorkerBindings::WorkerBindings(const TemplateLibrary & library, const nlohmann::
         if (!source_.contains(name)) continue;
         if (target_.at(name) != environment.at(name)) throw std::invalid_argument("target worker differs from its observed role binding");
         auto binding = source_.at(name);
-        if (std::string_view(name) == "parallel") binding.erase("rank");
+        if (std::string_view(name) == "parallel") binding.members().erase("rank");
         if (binding != library.domain.at(name)) throw std::invalid_argument("source worker facts disagree with the template domain");
         domain[name] = std::move(binding);
     }
@@ -40,7 +40,7 @@ WorkerBindings::WorkerBindings(const TemplateLibrary & library, const nlohmann::
     }
     bind_pool("local", source_.at("kv_layout"), target_.at("kv_layout"));
     if (source_.contains("kv_peers")) {
-        for (const auto & [name, peer] : source_.at("kv_peers").items()) bind_pool(name, peer.at("layout"), target_.at("kv_peers").at(name).at("layout"));
+        for (const auto & [name, peer] : source_.at("kv_peers").members()) bind_pool(name, peer.at("layout"), target_.at("kv_peers").at(name).at("layout"));
     }
 
     std::vector<const TemplateFrame *> frames;
@@ -65,7 +65,7 @@ WorkerBindings::WorkerBindings(const TemplateLibrary & library, const nlohmann::
     }
 }
 
-std::map<std::string, StateBindings> WorkerBindings::state_inputs(const nlohmann::json & bindings, const nlohmann::json & work) const {
+std::map<std::string, StateBindings> WorkerBindings::state_inputs(const StructuredValue & bindings, const StructuredValue & work) const {
     std::map<std::string, StateBindings> result;
     if (!bindings.is_object()) throw std::invalid_argument("native invocation bindings require an object");
     if (bindings.empty()) return result;
@@ -90,7 +90,7 @@ std::map<std::string, StateBindings> WorkerBindings::state_inputs(const nlohmann
     return result;
 }
 
-void WorkerBindings::bind_pool(const std::string & name, const nlohmann::json & source, const nlohmann::json & target) {
+void WorkerBindings::bind_pool(const std::string & name, const StructuredValue & source, const StructuredValue & target) {
     const auto source_begin = source.at("start_layer").get<std::int64_t>();
     const auto source_end = source.at("end_layer").get<std::int64_t>();
     const auto target_begin = target.at("start_layer").get<std::int64_t>();
@@ -100,7 +100,7 @@ void WorkerBindings::bind_pool(const std::string & name, const nlohmann::json & 
     for (auto layer = source_begin; layer < source_end; ++layer) layers.emplace(layer, target_begin + (layer - source_begin));
 }
 
-void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, nlohmann::json & work) const {
+void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, StructuredValue & work) const {
     bind_worker(frame, instance, work);
     if (work.contains("transfer") || (frame.communication && frame.communication->operation == "transfer")) {
         auto & communication = frame.communication;
@@ -121,10 +121,10 @@ void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, n
     }
 
     // Concrete communication scopes own the invocation's traffic after binding.
-    work.erase("expert_traffic");
+    work.members().erase("expert_traffic");
 }
 
-void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & instance, const nlohmann::json & work) const {
+void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & instance, const StructuredValue & work) const {
     if (const auto site = sites_.find(frame.site); site != sites_.end()) frame.site = site->second;
 
     // Local and remote pools each use their own initialized layer correspondence.
@@ -133,7 +133,7 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
         auto & communication = *frame.communication;
         communication.rank = target_.at("parallel").at("rank").get<std::int64_t>();
         if (communication.operation != "transfer") {
-            const auto & role = frame.bindings.at("collective_group").get_ref<const std::string &>();
+            const auto & role = frame.bindings.at("collective_group").get<std::string>();
             const auto & source = source_.at("groups").at(role);
             const auto & target = target_.at("groups").at(role);
             const auto members = target.at("members").get<std::vector<std::int64_t>>();
@@ -150,7 +150,7 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
             communication.members = members;
             communication.channel = instance + "/" + target.at("channel").get<std::string>();
             if (frame.bindings.contains("required_peers")) {
-                const auto & key = frame.bindings.at("required_peers").get_ref<const std::string &>();
+                const auto & key = frame.bindings.at("required_peers").get<std::string>();
                 auto rows = PeerRows::read(work.at("expert_traffic").at(key));
 
                 // Dispatch and combine traverse the same row split in opposite directions.

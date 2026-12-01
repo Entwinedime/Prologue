@@ -63,7 +63,7 @@ docker run --rm --runtime runc --network none \
 | `prologue project <facts> <coarse> [--evidence]` | 将原生观测事实投影为粗粒度执行图 |
 | `prologue templates <coarse> <templates>` | 将粗图编译为来源子图模板库 |
 | `prologue link-templates <source-libraries> <out-dir>` | 连接同一次采集中相容的局部实现 |
-| `prologue query-template` / `join-observation` / `template-evidence` / `supplement-template` | 模板库缺项查询、局部观测合并与局部证据补充编译 |
+| `prologue compile-templates` / `query-template` / `import-templates` | 编译内容寻址模板库、查询结构缺口、导入通过校验的闭合叶 |
 | `prologue instantiate <templates> <invocation> <coarse>` | 实例化单次动作调用为目标粗图 |
 | `prologue action-layouts <observed-coarse> <layouts>` | 导出动作切图的来源端点映射，供受控执行输入使用 |
 | `prologue work-identities` / `work-costs` / `cost-points` | 生成工作身份坐标、按图或按点批量执行 C++23 成本查询（支持 `--bindings` 溯源） |

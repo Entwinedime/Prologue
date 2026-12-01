@@ -15,6 +15,7 @@
 
 #include "core/legacy/json_io.hpp"
 #include "adapters/registry.hpp"
+#include "adapters/sglang/contract.hpp"
 #include "core/graph/graph.hpp"
 #include "core/templates/library.hpp"
 #include "core/templates/selection.hpp"
@@ -26,19 +27,19 @@ using prologue::read_json;
 // Only action metadata crosses this boundary; target work, ports and edges cannot enter the constructor.
 class LocalGraphs {
 public:
-    LocalGraphs(const prologue::Framework & adapter, const prologue::TemplateLibrary & library, nlohmann::json environment)
-        : library_(library), selection_(library), environment_(std::make_shared<const nlohmann::json>(std::move(environment))),
+    LocalGraphs(const prologue::Framework & adapter, const prologue::TemplateLibrary & library, prologue::StructuredValue environment)
+        : library_(library), selection_(library), environment_(std::make_shared<const prologue::StructuredValue>(std::move(environment))),
           worker_(adapter.local_bindings(library, *environment_)) {}
 
     prologue::CoarseGraph build(const prologue::EntrySpecification & action, const prologue::Parameters & parameters,
-                             const nlohmann::json & work) const {
-        const auto states = worker_->state_inputs(work.value("bindings", nlohmann::json::object()), work);
+                             const prologue::StructuredValue & work) const {
+        const auto states = worker_->state_inputs(work.get_or("bindings", prologue::StructuredValue::object()), work);
         auto entry = selection_.select(action.action, action.condition, parameters, states, work);
         auto graph_work = work;
         worker_->bind(entry.frame, "local", graph_work);
         auto resources = library_.resources;
         for (auto & resource : resources) resource.rank = environment_->at("parallel").at("rank").get<std::int64_t>();
-        prologue::GraphInvocation call{ parameters, resources, std::make_shared<const nlohmann::json>(std::move(graph_work)),
+        prologue::GraphInvocation call{ parameters, resources, std::make_shared<const prologue::StructuredValue>(std::move(graph_work)),
                                       "local/" + std::to_string(action.scope), environment_, library_.domain, {} };
         if (!states.empty()) {
             for (const auto & [name, state] : entry.frame.state_inputs()) call.state_inputs.emplace(name, states.at(name));
@@ -66,7 +67,7 @@ private:
 
     const prologue::TemplateLibrary & library_;
     prologue::TemplateSelection selection_;
-    std::shared_ptr<const nlohmann::json> environment_;
+    std::shared_ptr<const prologue::StructuredValue> environment_;
     std::unique_ptr<prologue::LocalWorkerBindings> worker_;
 };
 
@@ -107,7 +108,7 @@ int main(int argc, char ** argv) {
         std::map<std::size_t, prologue::TemplateLibrary> libraries;
         for (const auto & path : read_json(argv[2])) {
             const prologue::JsonFile file(path.get<std::string>());
-            libraries.emplace(libraries.size(), prologue::TemplateLibrary::read(root_view(file)));
+            libraries.emplace(libraries.size(), prologue::sglang::read_library(prologue::structured_json(root_view(file).materialize())));
         }
         if (libraries.empty()) throw std::invalid_argument("local expansion requires a primary source library");
 
@@ -117,7 +118,7 @@ int main(int argc, char ** argv) {
 
         const auto inputs = read_json(argv[3]);
         const auto & target = inputs.at("environment");
-        if (&adapter != &prologue::framework(target)) throw std::invalid_argument("target and source libraries must use the same framework");
+        if (&adapter != &prologue::framework(prologue::structured_json(target))) throw std::invalid_argument("target and source libraries must use the same framework");
         const LocalGraphs graphs(adapter, libraries.at(0), target);
         prologue::Publication output(argv[4]);
         std::size_t built = 0;

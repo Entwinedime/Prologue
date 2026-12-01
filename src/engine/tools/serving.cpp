@@ -18,11 +18,13 @@
 #include <unistd.h>
 
 #include "adapters/registry.hpp"
+#include "adapters/sglang/contract.hpp"
 #include "core/legacy/json_io.hpp"
 #include "core/contracts/serving.hpp"
 #include "core/serving/controller/control_peer.hpp"
 #include "core/serving/service_times.hpp"
 #include "core/templates/selection.hpp"
+#include "core/serving/sglang_session.hpp"
 #include "tools/execution_trace.hpp"
 
 namespace prologue {
@@ -102,20 +104,30 @@ public:
 
     prologue::TemplateLibrary read(std::size_t index, const nlohmann::json & header) {
         const JsonFile body(directory_ / (std::to_string(index) + ".json"));
-        return prologue::TemplateLibrary::read(root_view(body), &header, [this](const auto & declaration) {
+        auto document = structured_json(root_view(body).materialize());
+        if (document.contains("schema_version")) {
+            auto library = sglang::read_library(document);
+            if (library.domain != structured_json(header.at("domain")))
+                throw DiagnosticError({ErrorCode::invalid_reference, "/domain", "serving header disagrees with addressed library"});
+            return library;
+        }
+        const auto environment = structured_json(header);
+        auto library = prologue::TemplateLibrary::read(document, &environment, [this](const auto & declaration) {
             return definition(declaration);
         });
+        for (const auto & entry : library.entries) sglang::require_action(entry.action);
+        return library;
     }
 
 private:
     std::filesystem::path directory_;
     std::map<std::string, prologue::SharedTemplateDefinition> definitions_;
 
-    prologue::SharedTemplateDefinition definition(const nlohmann::json & declaration) {
+    prologue::SharedTemplateDefinition definition(const StructuredValue & declaration) {
         using prologue::TemplateDefinition;
         const auto reference = declaration.find("object");
-        if (reference == declaration.end()) return TemplateDefinition::freeze(TemplateDefinition::read(declaration));
-        const auto & key = reference->get_ref<const std::string &>();
+        if (!reference) return TemplateDefinition::freeze(TemplateDefinition::read(declaration));
+        const auto & key = reference->get<std::string>();
         if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
             throw std::invalid_argument("invalid published template definition key");
         if (const auto found = definitions_.find(key); found != definitions_.end()) return found->second;
@@ -153,7 +165,7 @@ public:
     Json run(const Json & task, const Json & timing, ControlPeer & peer, const std::filesystem::path & trace_path = {}) {
         std::unique_ptr<ExecutionTrace> trace;
         if (!trace_path.empty()) trace = std::make_unique<ExecutionTrace>(trace_path);
-        auto result = adapter_.serve(selections_, task, timing, costs_, peer, trace.get(), trace.get(), trace.get());
+        auto result = sglang::serve(selections_, task, timing, costs_, peer, trace.get(), trace.get(), trace.get());
         result["template_imports"] = imports_;
         if (trace) trace->finish();
         return result;

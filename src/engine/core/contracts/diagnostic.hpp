@@ -8,7 +8,9 @@
 
 namespace prologue {
 
-enum class ErrorCode { invalid_json, limit, invalid_value, invalid_reference, overflow, conflict, io, internal };
+enum class ErrorCode { invalid_json, limit, invalid_value, invalid_reference, overflow, conflict, io, internal,
+                       unsupported_abi, unsupported_version, ambiguous_template, unauthorized_rebinding, cycle,
+                       unproven_template };
 
 constexpr std::string_view error_name(ErrorCode code) noexcept {
     switch (code) {
@@ -20,6 +22,12 @@ constexpr std::string_view error_name(ErrorCode code) noexcept {
         case ErrorCode::conflict: return "conflict";
         case ErrorCode::io: return "io";
         case ErrorCode::internal: return "internal";
+        case ErrorCode::unsupported_abi: return "unsupported_abi";
+        case ErrorCode::unsupported_version: return "unsupported_version";
+        case ErrorCode::ambiguous_template: return "ambiguous_template";
+        case ErrorCode::unauthorized_rebinding: return "unauthorized_rebinding";
+        case ErrorCode::cycle: return "cycle";
+        case ErrorCode::unproven_template: return "unproven_template";
     }
     return "internal";
 }

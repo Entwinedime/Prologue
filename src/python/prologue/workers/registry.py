@@ -2,6 +2,18 @@
 
 from prologue.integrations.bindings import route
 
+_activation_failure = None
+
+
+def deactivate(error):
+    global _activation_failure
+    if _activation_failure is None:
+        _activation_failure = str(error)
+
+
+def activation_failure():
+    return _activation_failure
+
 
 def entry(component, job=None):
     selected = route()

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from prologue.common.io import read_json
-from prologue.workers.registry import entry
+from prologue.workers.registry import deactivate, entry
 
 
 def install():
@@ -15,5 +15,9 @@ def install():
         return
 
     # The upstream plugin can load outside any capture, including a CPU-only worker.
-    description = read_json(Path(session))
-    entry("observation.plugin", description).install(description)
+    try:
+        description = read_json(Path(session))
+        entry("observation.plugin", description).install(description)
+    except Exception as error:
+        deactivate(error)
+        raise

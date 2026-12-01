@@ -68,6 +68,7 @@ struct RowCall {
     std::string parent_port;
     std::string source_port;
     std::string destination_port;
+    std::size_t packing_depth = 1;
 
     static RowCall read(const StructuredValue & source);
     StructuredValue document() const;

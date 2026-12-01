@@ -1,0 +1,40 @@
+# Stage 2 Step 4R-4 极速合议书 · reviewer-astra
+
+**评级 D，暂缓 Stage 2 封板。建议开 Step 3R-5，沿用 `U4-MF-01`、`U4-MF-02` 两个编号定点修复。** 本次复核收窄了两项修复的范围。第一项的决定性证据是同一父候选仅交换两个独立子调用，就会在正常缺口和硬错误之间切换。第二项的决定性证据是给合法模板追加一个永不发射的分支，读库就会报告确定环。两者都改变了 Stage 2 公共入口的可观察结果，符合 §4.2 的“证实存在的正确性错误”。原生 SGLang 路径的低触发率影响修复范围，不能使这两个结果成立。[评级契约 §4.1](/home/prologue/docs/review-contract.md:243) · [处置契约 §4.2](/home/prologue/docs/review-contract.md:258) · [Stage 2 缺口与成环诊断约定](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/spec.md:21)
+
+| Must Fix | Should Improve | Nice to Have | Leave Alone |
+|---:|---:|---:|---:|
+| **2** | **0** | **0** | **5** |
+
+按原裁决编号计数。`U4-MF-03` 已销号。五项 `Leave Alone` 为串行菱形内链、会话与归档发布统一、packing 共同见证、子族记忆化及 `J-LA-01` 既有结转，各依回执原排期处理。[销号及结转记录](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/build-receipt.md:41)
+
+## 焦点 1 · 候选适用性与溢出的求值顺序
+
+| 核验项 | 源码、反例与裁决 |
+|---|---|
+| **固定调用与 map 的对称性** | **对称性成立，但镜像例须改一个变量。** 原例在 B 的观测点先算固定实参 `INT64_MAX + 1`，尚未检查就会拒绝 A 的 map 守卫，v5 因此在读库重放时抛出 `/expression/add`。镜像例不能直接在映射实参中写父级 `width + 1`，验证器只允许读取 `new_tokens` 和 `context_tokens`。合法镜像是父 `width=INT64_MAX`、成员 `new_tokens=INT64_MAX`、固定子守卫 `width<=16`、映射实参 `["add","new_tokens",1]`。固定先行可淘汰 A，map 先行则溢出。对两个独立子句 `拒绝 ∧ 溢出` 和 `溢出 ∧ 拒绝`，任何固定短路顺序都至少错过一边的拒绝。恢复 v4 顺序不能销号。原例为 v5 ELF 实测，镜像为源码推导。[原例及单变量对照](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:28) · [v4 根 map 先行](/tmp/prologue-codex/stage2-r4-v4/src/engine/core/templates/selection.cpp:428) · [映射实参作用域](/home/prologue/src/engine/core/templates/validation.cpp:191) · [v5 映射实参求值](/home/prologue/src/engine/core/templates/selection.cpp:549) |
+| **兄弟 copy 与 `FrameChoice::overflow`** | **直接相关。** `fp16[4,2^60]` 需要 `2×4×2^60 = 2^63` 字节，超出 `int64`。固定子调用先遇 copy 时，`resolve` 返回带暂存溢出的无 frame 结果，父循环在第 490 行 `break`，没有访问独立的 `width<=16` 守卫。交换后，先得到守卫拒绝。映射子树则在深度优先访问第一个孩子时抛出诊断，后一个兄弟同样没有机会否决父候选。`FrameChoice::merge` 实现了**不同备选实现**之间的溢出隔离，父候选所需的**多个必选孩子**仍缺少一致的归并规则。在无赢家时，顶层先抛暂存溢出，故差异最终出现在调用方。[固定子调用退出](/home/prologue/src/engine/core/templates/selection.cpp:483) · [映射递归](/home/prologue/src/engine/core/templates/selection.cpp:535) · [备选归并](/home/prologue/src/engine/core/templates/selection.cpp:349) · [最终诊断](/home/prologue/src/engine/core/templates/selection.cpp:590) |
+| **现实触发与阶段归属** | 原生 `lower_member_calls` 设置 `empty_members_no_effects=true`，验证器要求这种 map 的所有孩子均为映射槽。因此原例中“同一层既有 map 又有固定孩子”的布局不会由这条正常生成路径产出。兄弟 copy 例也需要远超实际张量的宽度。两点均降低生产暴露。不过，公共读端接受普通 map，并会重放每条直接观测，原例中连小宽度请求也在读库时失败。即使单独把一般表达式的错误模型留给 Stage 2.5(b)，兄弟 copy 例仍直接落在 Step 3R-4 已裁定的 `/copy/operand_bytes` 隔离范围内，足以维持 **Must Fix**。[原生 map 生成](/home/prologue/src/engine/core/templates/production.cpp:238) · [有效布局限制](/home/prologue/src/engine/core/templates/validation.cpp:155) · [整库观测重放](/home/prologue/src/engine/core/templates/validation.cpp:311) · [原裁决](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/rulings-r4.md:20) |
+
+**Step 3R-5 的最小修法。** 在一个候选内部暂存当前子调用的算术诊断，继续检查具有独立输入的兄弟和 map。任何一个必选子句已证拒绝，就丢弃这个候选的暂存诊断并保留拒绝位置；没有独立拒绝时，保留原始错误指针。实参绑定失败的孩子无需下降，也不能产生半成品 frame。映射递归须采用同一规则，且暂存范围要覆盖不同发射成员。最后再按现有规则归并备选实现。按现有控制流估算，**仅处理兄弟 copy 约需改动 20–40 行生产代码**，分布在固定循环、映射遍历和候选收尾；覆盖一般绑定加法还需调整 `call.bind` 与映射实参的异常边界。这是静态估算，未经补丁编译。全局翻转 `rejection` 与 `overflow` 的优先级会误吞另一个真正适用候选的溢出。[固定绑定与候选收尾](/home/prologue/src/engine/core/templates/selection.cpp:483) · [映射发射循环](/home/prologue/src/engine/core/templates/selection.cpp:546)
+
+## 焦点 2 · 确定 `cycle` 需要可行的成员序列
+
+| 核验项 | 源码、反例与裁决 |
+|---|---|
+| **恒假分支如何制造确定环** | 原位置守卫给出的非空发射语言是 `AB*`，其中没有 `BA`。追加 `["eq",0,1]→A` 或 `["lt","row.new_tokens","row.new_tokens"]→A` 后，对字段已定义的合法行，逐行求值结果相同。接口摘要只跳过字面量 `0`，却给这两种守卫 `either` 并保留 `exact_positions=true`。前者让 A 获得 `later`，足以虚构 `ABA`；同一错误出现在恒假的 `child_slot=null` 时，则会虚构“索引 0 已跳过，B 可首发”。第 335 行因此把仅在摘要中出现的环报为 `cycle /causality`。这里没有极端数值要求。[逐行唯一分支选择](/home/prologue/src/engine/core/templates/member_map.cpp:133) · [位置和跳过掩码](/home/prologue/src/engine/core/templates/interface.cpp:268) · [确定环与首发转移](/home/prologue/src/engine/core/templates/interface.cpp:334) · [v5 ELF 三组对照](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:42) |
+| **真实生成路径** | SGLang 的 `prebuilt_prepare` 声明成员输入，`prebuilt_commit/result` 另声明 `branch_field="branch"`。原生编译器从实测成员取得 tag，发射 `1` 或 `eq(member.<field>,tag)`；无分支时生成 `guard=0, child_slot=null`。这条路径不会合成上述两种恒假表达式。本轮只读抽查一份已有 `prebuilt_prepare` 构建夹具，其中 `segment` 的 map 守卫确为 `1`。另一方面，库读端明确接受线性 `eq/lt/le` 守卫，两组反例都在公开语法内。[SGLang 声明](/home/prologue/src/python/prologue/integrations/frameworks/sglang/shared/resources.py:385) · [原生守卫生成](/home/prologue/src/engine/core/templates/production.cpp:396) · [map 读端](/home/prologue/src/engine/core/templates/member_map.cpp:69) · [守卫语法](/home/prologue/src/engine/core/templates/guard.cpp:170) |
+| **实查已有混合环正例** | **确有非索引正例。** `member_causality()` 明写 `A: row.branch==0`、`B: row.branch==1`，第 402 行重新装入这两个分支，第 405–408 行加相邻边与根反边，断言只有混合 `[A,B]` 才闭环。两行的 `branch` 依次取 `0,1` 就是具体见证。若将所有非字面量、非纯位置守卫统一置 `exact_positions=false`，这个现有正例会从 `cycle` 退成 `unproven_template`。另一个 `positional_member_causality()` 才使用 `i=0` 和 `i>=1`。两组正例必须分别保留。[行标签定义](/home/prologue/src/engine/tests/stage2_templates.cpp:373) · [混合环断言](/home/prologue/src/engine/tests/stage2_templates.cpp:402) · [位置守卫定义](/home/prologue/src/engine/tests/stage2_templates.cpp:463) · [反向位置链断言](/home/prologue/src/engine/tests/stage2_templates.cpp:492) |
+
+**维持 Must Fix。** 确定 `cycle` 是对可行图的事实判断。Stage 2 已提供 `unproven_template` 表达证据不足，并要求保留有见证的混合环。最小修复可限于守卫进入位置摘要的边界：折叠可安全求值的闭合常量比较，识别已定义标量字段的 `lt(x,x)`，在合并槽或跳过掩码前剔除恒假分支；对现有纯位置分派以及同一行字段对互异常量的互斥分派保留可行性。其余依赖未知守卫的抽象环若缺少可行见证，返回 `unproven_template`。这比一行改 `exact_positions` 多一处守卫分类，但可复用现有前沿和诊断出口。实现范围不需要 SMT、任意 `K` 展开或可达关系交集。完整的 `MapMembers` 代数表示适合 Stage 2.5(b)。[前沿保留与降级出口](/home/prologue/src/engine/core/templates/interface.cpp:350) · [Step 3R-4 硬护栏](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/rulings-r4.md:23)
+
+## Step 3R-5 封板验收清单
+
+| 编号 | 输入与必须断言的结果 |
+|---|---|
+| **01a · 观测重放** | A 的直接观测为 `(width=4,new_tokens=1)`，B 的为 `(INT64_MAX,2)`。A、B 单库及含两份观测的合库均须读入；合库小点选 A、大点选 B，小点可实例化。保留“只移除 B 观测”和“仅把 A 的固定实参改为 `width`”两个通过对照。镜像另测 `new_tokens+1` 与固定子守卫 `width<=16`，两种计算方向都应能排除 A。[原始差分向量](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:30) |
+| **01b · 必选兄弟** | `width=2^60`，排列 `copy,guard` 与 `guard,copy`，分别覆盖固定孩子、同一映射成员的两个后代。四种情况均须在 `query-template` 返回 `unmatched_conditions`，`instantiate` 保留相应选择缺口。将守卫改为真，唯一 copy 必须恢复 `overflow /copy/operand_bytes`。另加一个可行候选，两种候选顺序都须选中它；两个不同的可行实现加一个溢出实现，仍须报 `ambiguous_template /selection`。唯一需要计算的 `INT64_MAX+1` 仍须报 `/expression/add`。[兄弟排列实测](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:38) · [原有同族、跨族及唯一溢出回归](/home/prologue/src/engine/tests/stage2_templates.cpp:550) |
+| **02a · 死分支不改变库** | 在 `i=0→A, i>=1→B` 的基线上，分别追加 `0→A`、`eq(0,1)→A`、`lt(row.new_tokens,row.new_tokens)→A`。要求库可读，`K=1,2,3` 的选择、发射顺序、实例化和根接口因果与基线相同。在“仅 B 首发会闭环”的图上单独追加恒假 `child_slot=null`，索引 0 仍发射 A。对于这几组已证恒假的输入，`unproven_template` 也不能算通过。[位置基线](/home/prologue/src/engine/tests/stage2_templates.cpp:480) · [恒假空槽对照](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:46) |
+| **02b · 诊断边界** | `row.branch=[0,1]` 产生的真实 `[A,B]` 混合环、位置分支反转后的可达环，均须保持 `cycle /causality`。含未识别索引条件且可行性未证的现有例保持 `unproven_template /map_members/body`。保留真实跳过索引 0、普通 map 的 `K=0` 根图和显式空接口对照。验证前沿状态数仍按槽数线性有界。[行标签混合环](/home/prologue/src/engine/tests/stage2_templates.cpp:408) · [位置、跳过及空接口回归](/home/prologue/src/engine/tests/stage2_templates.cpp:492) · [前沿容量](/home/prologue/src/engine/core/templates/interface.cpp:340) |
+
+**证据边界。** 本轮由只读沙箱会话（`gpt-6.2-astra xhigh`, session `01a23221-862f-72c0-9a5f-4d364c7a662f`）独立读取源码、核对 v5 静态 `prologue` 的 SHA-256 与版本握手，并由 `reviewer-astra` 落盘至 `stages/stage-02/debate-r5-astra.md`。反例的 ELF 运行结果取自 Astra 第五轮实测；镜像例按当前绑定作用域推导。本机重跑动态 `stage2_templates_consumer` 时，加载器缺少 `GLIBCXX_3.4.29/3.4.31`，未进入测试主体。离线构建环境中的三个 C++ 程序通过及 CTest 5/5 均有原始日志。以上四组语义验收通过后，即可销掉两个阻塞；Stage 2.5(b) 可按原计划承担表示重构。[v5 ELF 核验记录](/home/prologue/docs/multi-agent-worflow-20261130/stages/stage-02/review-r5-astra.md:55) · [离线测试原始日志](/tmp/prologue-codex/stage2-r4-offline-final.log:88)

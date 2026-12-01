@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -65,6 +66,15 @@ struct StructuredValue {
     }
 
     template<class T>
+    StructuredValue(const std::set<T> & input) : value(Array{}) {
+        elements().reserve(input.size());
+        for (const auto & entry : input) elements().emplace_back(entry);
+    }
+
+    template<class First, class Second>
+    StructuredValue(const std::pair<First, Second> & input) : value(Array{input.first, input.second}) {}
+
+    template<class T>
     StructuredValue(const std::map<std::string, T> & input) : value(SortedObject{}) {
         for (const auto & [key, entry] : input) members().emplace(key, entry);
     }
@@ -84,8 +94,11 @@ struct StructuredValue {
 
     const StructuredValue * find(std::string_view key) const;
     StructuredValue & operator[](std::string_view key) { return members()[std::string(key)]; }
+    StructuredValue & operator[](std::size_t index) { return elements().at(index); }
     const StructuredValue & operator[](std::size_t index) const { return elements().at(index); }
+    StructuredValue & at(std::string_view key) { return const_cast<StructuredValue &>(std::as_const(*this).at(key)); }
     const StructuredValue & at(std::string_view key) const;
+    StructuredValue & at(std::size_t index) { return elements().at(index); }
     const StructuredValue & at(std::size_t index) const { return elements().at(index); }
 
     template<class T>
@@ -104,6 +117,14 @@ struct StructuredValue {
             const auto stored = std::get<std::int64_t>(value);
             if (!std::in_range<T>(stored)) throw std::out_of_range("JSON integer out of range");
             return static_cast<T>(stored);
+        } else if constexpr (requires { typename T::mapped_type; }) {
+            T result;
+            for (const auto & [key, entry] : members()) result.emplace(key, entry.get<typename T::mapped_type>());
+            return result;
+        } else if constexpr (requires { typename T::key_type; }) {
+            T result;
+            for (const auto & entry : elements()) result.emplace(entry.get<typename T::value_type>());
+            return result;
         } else {
             T result;
             result.reserve(elements().size());
@@ -118,12 +139,14 @@ struct StructuredValue {
         return fallback;
     }
 
-    void push_back(StructuredValue item) { elements().push_back(std::move(item)); }
-    std::size_t size() const { return is_array() ? elements().size() : members().size(); }
+    void push_back(StructuredValue item);
+    std::size_t size() const { return is_array() ? elements().size() : is_object() ? members().size() : !is_null(); }
     bool empty() const { return size() == 0; }
     bool operator<(const StructuredValue & other) const;
     bool operator==(const StructuredValue &) const = default;
 
+    Array::iterator begin() { return elements().begin(); }
+    Array::iterator end() { return elements().end(); }
     Array::const_iterator begin() const { return elements().begin(); }
     Array::const_iterator end() const { return elements().end(); }
 

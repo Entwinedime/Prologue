@@ -218,7 +218,7 @@ class CaptureProduction:
 
         if templates:
             self.step(f"{rank}-templates", template, "native", [
-                "templates", self.output / graph, self.output / template,
+                "compile-templates", self.output / graph, self.output / template,
             ])
 
         if self.sampling_input:

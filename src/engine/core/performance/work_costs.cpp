@@ -146,6 +146,7 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
     std::size_t index = 0;
     for (const nlohmann::json & definition : definitions) {
         auto & model = model_indices_[index++];
+        if (definition.is_null()) continue;
         if (definition.contains("external")) {
             const auto kind = work_kind(definition.at("work").at(0).at("kind").get<std::string>());
             model = external_index(definition.at("external"), kind);
@@ -157,6 +158,8 @@ WorkCosts::WorkCosts(nlohmann::json domain, JsonValue asset, const Definitions &
 
 WorkCosts::WorkCosts(nlohmann::json domain, std::span<const SharedTemplateDefinition> definitions, JsonValue asset)
     : WorkCosts(std::move(domain), asset, definitions | std::views::transform([](const auto & definition) {
+        if (definition->map_members || std::ranges::any_of(definition->work, [](const auto & work) { return work.repeat.has_value(); }))
+            return StructuredValue(nullptr);
         return definition->document();
     })) {
     definitions_ = definitions;
@@ -240,7 +243,8 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
         const auto & origin = origins[index];
         const auto & scope = graph.scopes[work.scope];
         const auto & geometry = coordinates[coordinates.index(work)];
-        const auto cost = work_estimate(model_indices_.at(origin.definition), origin.interval, work.kind, geometry);
+        const auto cost = origin.legacy
+            ? work_estimate(model_indices_.at(origin.definition), origin.interval, work.kind, geometry) : Estimate{};
 
         if (!cost.service_ns && (!first_gap || first_gap->is_null())) {
             auto missing = gap(cost, geometry, {
@@ -248,6 +252,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
                 { "site", scope.info.site }, { "implementation", scope.info.implementation },
                 { "scope", scope.info.role }, { "work", work_name(work.kind) }, { "resource", graph.resources[work.resource].role },
                 { "definition", definitions_[origin.definition]->document() }, { "interval", origin.interval },
+                { "legacy_origin", origin.legacy },
             });
             if (!first_gap) throw missing;
             *first_gap = missing.details();
@@ -274,7 +279,18 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
     for (const auto group : groups.array()) {
         const auto document = group.at("definitions").materialize();
         const auto & definitions = document.get_ref<const nlohmann::json::array_t &>();
-        for (const auto & definition : definitions) validate_cost_definition(definition);
+        std::vector<bool> symbolic;
+        for (const auto & definition : definitions) {
+            const bool new_work = definition.contains("map_members") || definition.contains("empty_members_no_effects")
+                || definition.value("symbolic_origin", false)
+                || std::ranges::any_of(definition.at("work"), [](const auto & item) { return item.contains("repeat"); });
+            if (new_work) {
+                auto body = definition;
+                body.erase("symbolic_origin");
+                TemplateDefinition::freeze(TemplateDefinition::read(structured_json(body)));
+            } else validate_cost_definition(definition);
+            symbolic.push_back(new_work);
+        }
         const WorkCosts costs(group.at("domain").materialize(), asset, definitions);
         auto estimates = nlohmann::json::array();
         for (const auto point : group.at("points").array()) {
@@ -286,8 +302,9 @@ nlohmann::json WorkCosts::evaluate(JsonValue groups, JsonValue asset, bool bindi
             const auto & declared = definitions.at(definition);
             const auto kind = work_kind(declared.at("work").at(interval).at("kind").get<std::string>());
             const auto service = declared.find("external");
-            const auto estimate = costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(row[2]),
-                                                      service == declared.end() ? nullptr : &*service);
+            const auto estimate = symbolic.at(definition) ? Estimate{} :
+                costs.work_estimate(costs.model_indices_[definition], interval, kind, RecordedFeatures(row[2]),
+                                    service == declared.end() ? nullptr : &*service);
             const auto & work_item = declared.at("work").at(interval);
             const auto count = work_item.contains("repeat_count")
                 ? require_repeat(JsonValue(work_item.at("repeat_count")).integer()) : 1;

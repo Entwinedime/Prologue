@@ -262,6 +262,10 @@ StructuredValue::StructuredValue(std::initializer_list<SortedObject::value_type>
     }
 }
 
+void StructuredValue::push_back(StructuredValue item) {
+    elements().push_back(std::move(item));
+}
+
 const StructuredValue * StructuredValue::find(std::string_view key) const {
     if (!is_object()) return nullptr;
     const auto found = members().find(key);

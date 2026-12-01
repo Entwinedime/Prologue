@@ -1,4 +1,4 @@
-#include "core/legacy/json_io.hpp"
+#include "core/contracts/json.hpp"
 
 #include "core/templates/entries.hpp"
 

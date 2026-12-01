@@ -1,0 +1,5 @@
+#pragma once
+
+namespace prologue::sglang {
+inline constexpr unsigned char embedded_contract[] = {@sglang_contract_hex@};
+}

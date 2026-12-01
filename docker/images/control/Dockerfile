@@ -7,6 +7,7 @@ ENV LD_PRELOAD=""
 RUN python3 -m pip uninstall -y torch-npu flash-attn-npu prologue-collection
 
 WORKDIR /opt/prologue/control
+COPY src/shared/sglang_contract.json ./share/prologue/sglang_contract.json
 COPY src/python/prologue/__init__.py ./prologue/
 COPY src/python/prologue/integrations/__init__.py src/python/prologue/integrations/bindings.py ./prologue/integrations/
 COPY src/python/prologue/integrations/frameworks/__init__.py ./prologue/integrations/frameworks/

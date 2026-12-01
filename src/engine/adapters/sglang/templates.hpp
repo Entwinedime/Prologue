@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "core/contracts/json.hpp"
 
 #include "core/graph/graph.hpp"
 #include "core/templates/production.hpp"
@@ -19,10 +19,10 @@ public:
     static TemplateDeclarations describe(CoarseGraph graph);
     static TemplateLibrary compile(const TemplateDeclarations & source);
     static ObservedTemplateWork observed_work(const TemplateDeclarations & source);
-    static nlohmann::json condition(std::string_view action, nlohmann::json facts);
-    static nlohmann::json domain(const nlohmann::json & environment);
+    static StructuredValue condition(std::string_view action, StructuredValue facts);
+    static StructuredValue domain(const StructuredValue & environment);
 };
 
-nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries);
+StructuredValue link_serving_libraries(std::map<std::size_t, TemplateLibrary> & libraries);
 
 } // namespace prologue::sglang
