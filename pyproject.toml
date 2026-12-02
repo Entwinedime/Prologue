@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "prologue-collection"
 version = "0.0.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 description = "Serving execution prediction, evidence acquisition and verification"
 
 [project.scripts]
@@ -24,7 +24,7 @@ namespaces = false
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

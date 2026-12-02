@@ -3,7 +3,7 @@
 import argparse
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -63,7 +63,7 @@ def main():
     if options.libraries is None:
         parser.error("--libraries is required")
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     output = (options.output or repository / "data" / f"{stamp}_exploration").resolve()
     libraries = options.libraries.resolve()
     source, binary = options.input.resolve(strict=True), options.binary.resolve(strict=True)

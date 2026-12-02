@@ -3,7 +3,7 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from prologue.host.workflow.targets import ExplorationTarget
 
 class ExplorationTask:
     def __init__(self, args: ExplorationOptions, adapter, framework: str, source):
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
         self.root = (args.output or Path("data") / f"{stamp}_exploration").resolve()
         self.release = LibraryRelease(args.libraries)
         self.adapter = adapter

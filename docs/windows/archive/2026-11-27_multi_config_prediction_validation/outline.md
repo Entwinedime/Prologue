@@ -1,5 +1,7 @@
 # 多配置模拟预测大范围验证与独立采集收益对照 — 窗口纲领（Outline）
 
+**已关闭**（阶段完成并归档，2026-12-02）。M1（Qwen3-8B TP2/TP4/TP8 + Mistral-7B TP2）与 M2（PD + Mistral PP3 / TP2×PP3 + Qwen3-30B-A3B TP4×EP4）共 8 个拓扑域均通过独立盲测验收（TTFT/TPOT 全部 `< 6% MAPE`，落袋基线 `5ee06f7` / `7d6539d`）。原 M3（Azure 2024 长流与大范围实验验证）连同后续性能优化与物理建模重构统一移交新窗口 `2026-12-02_physics_modeling_and_modernization`（Phase 5），本窗口迁入 `docs/windows/archive/` 归档。
+
 > **权威边界声明**：本文件为本窗口的**不可变战略纲领**，由 AGY 唯一维护，**Codex 只读严禁修改**。本窗口从上一窗口阶段收口基线 `53f1464`（分支 `large-scale-validation`）切出新分支 `multi-config-prediction-validation`，聚焦**“以多配置模拟预测为主线、短里程碑停机门控、严禁堆砌调度特例”**；分阶段执行细节见同目录 [plan.md](plan.md)。
 
 **开始日期**　2026-11-27（开发分支 `multi-config-prediction-validation`，源码与基线提交 `53f1464`；已验收的 L0 底座、L1 单卡复杂调度 5/5 留出与 S06 多卡本地/通信底座均已封存进基线）
