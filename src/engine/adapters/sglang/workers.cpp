@@ -49,7 +49,10 @@ Result<void> WorkerBindings::initialize(const JsonCursor & source, const JsonCur
         if (!observed || !supplied || *observed != *supplied)
             return invalid_value("target worker differs from its observed role binding");
         if (name == "parallel" && !original->is_object()) return invalid_value("source worker parallel binding must be an object");
-        auto binding = name == "parallel" ? without_fields(*original, {"rank"}) : *original;
+        auto binding = name == "parallel" ? StructuredValue::object() : *original;
+        if (name == "parallel")
+            for (const auto & [key, value] : original->members())
+                if (key != "rank") binding.members().emplace(key, value);
         const auto * field = library.domain.find(name);
         if (!field || binding != *field) return invalid_value("source worker facts disagree with the template domain");
         (*domain)[name] = std::move(binding);
@@ -131,10 +134,10 @@ Result<void> WorkerBindings::initialize(const JsonCursor & source, const JsonCur
 
 Result<std::map<std::string, StateBindings>> WorkerBindings::state_inputs(const StructuredValue & bindings, const StructuredValue & work) const {
     std::map<std::string, StateBindings> result;
-    if (!bindings.is_object()) return invalid_value("native invocation bindings require an object");
+    const JsonCursor input(bindings, "/work/bindings");
+    if (auto known = input.require_fields({"transport_order"}); !known) return std::unexpected(known.error());
     if (bindings.empty()) return result;
-    if (bindings.size() != 1) return invalid_value("native graph received unknown invocation bindings");
-    const auto order_value = JsonCursor(bindings, "/bindings").read<std::vector<std::string>>("transport_order");
+    const auto order_value = input.read<std::vector<std::string>>("transport_order");
     if (!order_value) return std::unexpected(order_value.error());
     const auto & order = *order_value;
     const auto pools = JsonCursor(work, "/work").read<std::map<std::string, std::string>>("pools");
@@ -145,13 +148,14 @@ Result<std::map<std::string, StateBindings>> WorkerBindings::state_inputs(const 
     }
     const std::set<std::string> unique(order.begin(), order.end());
     if (unique.size() != order.size() || order.size() != destinations.size())
-        return invalid_value("native transport order does not cover each destination once");
+        return invalid_value("native transport order does not cover each destination once", "/work/bindings/transport_order");
 
     // Geometry comes from captured endpoint facts; only the invocation's iteration order is dynamic.
-    for (const auto & [kind, peers] : states_) {
-        for (std::size_t index = 0; index < order.size(); ++index) {
-            const auto destination = destinations.find(order[index]);
-            if (destination == destinations.end()) return invalid_value("unlisted native transport destination", "/bindings/transport_order");
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        const auto destination = destinations.find(order[index]);
+        if (destination == destinations.end())
+            return invalid_value("unlisted native transport destination", "/work/bindings/transport_order/" + std::to_string(index));
+        for (const auto & [kind, peers] : states_) {
             const auto peer = peers.find(destination->second);
             if (peer == peers.end()) return invalid_value("unknown native transport destination", "/work/pools");
             auto state = peer->second;
@@ -216,7 +220,10 @@ Result<void> WorkerBindings::bind(TemplateFrame & frame, const std::string & ins
     }
 
     // Concrete communication scopes own the invocation's traffic after binding.
-    work = without_fields(work, {"expert_traffic"});
+    auto bound_work = StructuredValue::object();
+    for (auto & [name, value] : work.members())
+        if (name != "expert_traffic") bound_work.members().emplace(name, std::move(value));
+    work = std::move(bound_work);
     return {};
 }
 

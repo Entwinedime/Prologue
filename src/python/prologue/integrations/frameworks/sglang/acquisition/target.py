@@ -24,10 +24,14 @@ class SGLangTask:
     def execution_domains(self):
         return (WorkerDomain.execution_domain(w["environment"]) for i in self.instances for w in i["participants"])
 
-    def require_control(self, image):
+    def require_control(self, image: dict) -> str:
         revision = WorkerDomain.image_revision(image)
         if any(worker["domain"]["implementation"]["framework_revision"] != revision for worker in self.workers):
             raise ValueError("control image and primary source use different upstream SGLang revisions")
+        image_id = image.get("Id")
+        if type(image_id) is not str or not image_id:
+            raise ValueError("control image has no immutable ID")
+        return image_id
 
     def bind_gap(self, action, domain):
         return BatchOperands.bind(action, self.serving, domain)

@@ -274,8 +274,8 @@ Result<TemplateDeclarations> NativeTemplates::describe(CoarseGraph source) {
         if (!declared_bindings) return std::unexpected(declared_bindings.error());
 
         // Entry selection is separate from per-worker model and collective bindings.
-        constexpr std::string_view worker_fields[]{"weights", "collective_group", "local_implementation", "required_peers",
-            "rebinding", "participant_role", "direction", "prebuilt_map", "prebuilt_member"};
+        constexpr auto worker_fields = std::to_array<std::string_view>({"weights", "collective_group", "local_implementation", "required_peers",
+            "rebinding", "participant_role", "direction", "prebuilt_map", "prebuilt_member"});
         StructuredValue::SortedObject retained;
         for (const auto & [name, value] : **declared_bindings)
             if (std::ranges::find(worker_fields, name) != std::end(worker_fields)) retained.emplace(name, value);
@@ -380,7 +380,7 @@ Result<TemplateDeclarations> NativeTemplates::describe(CoarseGraph source) {
 Result<ObservedTemplateWork> NativeTemplates::observed_work(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
     std::vector<TemplateInterval> origins;
-    auto domain = NativeTemplates::domain(*graph.environment);
+    auto domain = NativeTemplates::domain(*graph.environment());
     if (!domain) return std::unexpected(std::move(domain.error()));
     auto observed = TemplateCompiler::extract(graph, entries, *std::move(domain), &origins);
 
@@ -392,7 +392,7 @@ Result<ObservedTemplateWork> NativeTemplates::observed_work(const TemplateDeclar
 
 Result<TemplateLibrary> NativeTemplates::compile(const TemplateDeclarations & source) {
     const auto & [graph, entries] = source;
-    const auto environment = StructuredValue(*graph.environment);
+    const auto environment = StructuredValue(*graph.environment());
     auto domain = NativeTemplates::domain(environment);
     if (!domain) return std::unexpected(std::move(domain.error()));
     auto library = TemplateCompiler::extract(graph, entries, *std::move(domain));
@@ -447,27 +447,84 @@ Result<TemplateLibrary> NativeTemplates::compile(const TemplateDeclarations & so
     return library;
 }
 
+Result<void> NativeTemplates::qualify_action(std::string_view action, const StructuredValue & facts,
+                                             const StructuredValue & work) {
+    if (auto known = require_action(action); !known) return known;
+    if (auto checked = condition(action, facts); !checked) return std::unexpected(checked.error());
+    const JsonCursor conditions(facts, "/condition");
+    if (const auto * phase = facts.find("phase"); phase && !phase->is_type<std::string>())
+        return invalid_value("phase must be a string", "/condition/phase");
+    if (facts.contains("state_accesses")) {
+        if (auto accesses = conditions.read<std::vector<std::string>>("state_accesses"); !accesses)
+            return std::unexpected(accesses.error());
+    }
+    bool pd_query = false;
+    if (action == "query") {
+        const auto query = conditions.read<std::string>("query");
+        if (!query) return std::unexpected(query.error());
+        pd_query = *query == "transport";
+    }
+    const JsonCursor row(work, "/work");
+    const auto members = admitted_members(work);
+    if (!members) return std::unexpected(members.error());
+    for (std::size_t index = 0; index < members->size(); ++index) {
+        const auto pointer = "/work/members/" + std::to_string(index);
+        if (auto features = member_parameters((*members)[index], pointer); !features)
+            return std::unexpected(features.error());
+    }
+    for (const auto field : {"values", "allocations"}) {
+        auto bindings = row.as<StructuredValue::SortedObject>(field);
+        if (!bindings) return std::unexpected(bindings.error());
+        for (const auto & [name, value] : **bindings) {
+            const JsonCursor binding(value, append_json_pointer(append_json_pointer(row.pointer(), field), name));
+            if (auto identity = binding.read<std::string>("identity"); !identity) return std::unexpected(identity.error());
+            if (auto version = binding.read<std::size_t>("version"); !version) return std::unexpected(version.error());
+        }
+    }
+    if (auto batches = row.read<std::set<std::size_t>>("live_batches"); !batches) return std::unexpected(batches.error());
+    if (auto values = row.read<std::set<std::string>>("live_values"); !values) return std::unexpected(values.error());
+    if (auto signals = row.read_or("live_signals", std::set<std::string>{}); !signals) return std::unexpected(signals.error());
+    if (auto signals = row.read_or("signals", std::map<std::string, std::string>{}); !signals) return std::unexpected(signals.error());
+    if (auto pools = row.read_or("pools", std::map<std::string, std::string>{}); !pools) return std::unexpected(pools.error());
+    if (auto batch = row.field("batch"); !batch) return std::unexpected(batch.error());
+    else if (!batch->value().is_null()) {
+        if (auto id = batch->read<std::size_t>(); !id) return std::unexpected(id.error());
+    }
+    if (pd_query || work.contains("pd_transition")) {
+        const auto transition = row.read<std::string>("pd_transition");
+        if (!transition) return std::unexpected(transition.error());
+        if (!pd_query || (*transition != "kv_ready" && *transition != "kv_success"))
+            return invalid_value("invalid PD poll transition", "/work/pd_transition");
+        const auto request = row.field("context").and_then([](const auto & ctx) { return ctx.field("request"); });
+        if (!request) return std::unexpected(request.error());
+        if (auto id = request->read<std::string>("id"); !id) return std::unexpected(id.error());
+    }
+    return {};
+}
+
 Result<StructuredValue> NativeTemplates::condition(std::string_view action, StructuredValue facts) {
     if (!facts.is_object()) return invalid_value("expected native action condition object", "/condition");
     constexpr std::array<std::string_view, 7> resource_calls{
         "eviction", "cache.finished", "cache.unfinished", "pages.free", "pages.flush", "pages.sort", "slots.free"
     };
 
-    // Scalar reads use their declared read contract; serving phase remains in the caller's work identity.
-    if (action == "query" && facts.contains("read")) facts = without_fields(facts, {"phase"});
+    const bool scalar_read = action == "query" && facts.contains("read");
+    bool resource_phase = false, prebuilt = false, result = false;
     if (action == "segment") {
         auto parsed = JsonCursor(facts, "/condition").read<std::string>("owner");
-        if (!parsed) return std::unexpected(std::move(parsed.error()));
-        const auto & owner = *parsed;
-        if (owner == "prebuilt_commit" || owner == "prebuilt_result") facts = without_fields(facts, {"state_accesses"});
-
-        // Result reads, resource calls and publication are separate actions; the residual has only CPU work.
-        if (owner == "result") {
-            facts = without_fields(facts, {"entry", "exit"});
+        if (!parsed) return std::unexpected(parsed.error());
+        resource_phase = std::ranges::find(resource_calls, *parsed) != resource_calls.end();
+        prebuilt = *parsed == "prebuilt_commit" || *parsed == "prebuilt_result";
+        result = *parsed == "result";
+    }
+    if (scalar_read || resource_phase || prebuilt || result) {
+        StructuredValue::SortedObject condition;
+        for (auto & [key, value] : facts.members()) {
+            if (((scalar_read || resource_phase) && key == "phase") ||
+                (prebuilt && key == "state_accesses") || (result && (key == "entry" || key == "exit"))) continue;
+            condition.emplace(key, std::move(value));
         }
-
-        // These resource ABIs consume request/pool inputs, not the caller batch's forward mode.
-        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) facts = without_fields(facts, {"phase"});
+        return StructuredValue(std::move(condition));
     }
     if (action != "batch_transform") return facts;
     const auto transformation = JsonCursor(facts, "/condition").field("transformation");
@@ -479,7 +536,9 @@ Result<StructuredValue> NativeTemplates::condition(std::string_view action, Stru
 
     // Native filter returns before tensor operations for both empty and unchanged membership.
     const bool control_only = *operation == "filter" && (*outcome == "empty" || *outcome == "unchanged");
-    auto projected = without_fields(transformation->value(), {"outcome"});
+    auto projected = StructuredValue::object();
+    for (const auto & [key, value] : transformation->value().members())
+        if (key != "outcome") projected.members().emplace(key, value);
     projected["effect"] = control_only ? "control" : *outcome;
     facts["transformation"] = std::move(projected);
     return facts;
@@ -504,8 +563,14 @@ Result<StructuredValue> NativeTemplates::domain(const StructuredValue & environm
     }
 
     // Placement and initial state are target bindings; implementation and worker layout still require matching evidence.
-    auto result = without_fields(environment, {"device_index", "initial_state", "closure", "pool_generations", "parallel"});
-    result["parallel"] = without_fields(parallel->value(), {"rank"});
+    auto result = StructuredValue::object();
+    for (const auto & [name, value] : environment.members()) {
+        if (name != "device_index" && name != "initial_state" && name != "closure" &&
+            name != "pool_generations" && name != "parallel") result.members().emplace(name, value);
+    }
+    auto & workers = result["parallel"] = StructuredValue::object();
+    for (const auto & [name, value] : parallel->value().members())
+        if (name != "rank") workers.members().emplace(name, value);
     return result;
 }
 
@@ -522,7 +587,10 @@ Result<StructuredValue> link_serving_libraries(std::map<std::size_t, TemplateLib
         const JsonCursor domain(library.domain, "/domain");
         const auto implementation = domain.as<StructuredValue::SortedObject>("implementation");
         if (!implementation) return std::unexpected(implementation.error());
-        auto environment = without_fields(library.domain, {"worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers", "implementation"});
+        auto environment = StructuredValue::object();
+        for (const auto & [name, value] : library.domain.members())
+            if (name != "worker_roles" && name != "kv_peers" && name != "parallel" && name != "kv_layout" &&
+                name != "expert_layers" && name != "implementation") environment.members().emplace(name, value);
         StructuredValue::SortedObject projected;
         for (const auto & [name, value] : **implementation)
             if (name != "disaggregation_mode" && name != "expert_layout") projected.emplace(name, value);

@@ -80,9 +80,8 @@ class CallFrame:
     def child(self, work):
 
         # Preserve the caller's logical position, not a run-local call counter or resource binding.
-        for key in ("observation_context", "preparation"):
-            if key in self.work:
-                work.setdefault(key, self.work[key])
+        if "observation_context" in self.work:
+            work.setdefault("observation_context", self.work["observation_context"])
         work["callers"] = [*self.work.get("callers", ()), {
             "owner": self.operation, "context": self.work.get("context", {}),
             "entry": self.entry, "entry_context": self.entry_context,

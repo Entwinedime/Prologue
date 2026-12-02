@@ -8,7 +8,7 @@ from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
 
 
-@dataclass
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class ControlSignal:
     identity: str
     context: dict
@@ -43,7 +43,7 @@ class PipelineSignals:
     def publish(self, event, context):
 
         # Re-recording a handle creates a fresh generation; old waits retain their already submitted graph edge.
-        identity = f"{self.scheduler.group}/signal/{self.sequence}"
+        identity = f"{self.scheduler.group}/signal/{self.scheduler.world_epoch}/{self.sequence}"
         self.sequence += 1
         signal = ControlSignal(identity, context)
         event._prologue_signal = signal

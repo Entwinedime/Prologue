@@ -4,10 +4,11 @@ import subprocess
 import time
 from dataclasses import replace
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.io import read_json, write_json
 from prologue.host.runtime.limits import AllowanceExhausted
 from prologue.host.workflow.latency import RequestLatency
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import PredictionSession, ResidentPrediction
 
 
 class ExplorationTarget:
@@ -17,7 +18,7 @@ class ExplorationTarget:
         self.source = source
         self.identity = {"configuration": configuration, "workload": source["workload"]["id"]}
 
-    def predict(self, adapter, options, release, limit, basis):
+    def predict(self, adapter, options, release, limit, basis, session: PredictionSession):
         outcome = self.root / "outcome.json"
         if outcome.is_file():
             row = read_json(outcome)
@@ -33,9 +34,10 @@ class ExplorationTarget:
 
         if previous:
             output = self.root / "attempts" / str(previous["number"])
-            PredictionProcess.recover(output)
+            if session.broker_output != output:
+                ResidentPrediction.recover(output)
             if previous["basis"] == basis:
-                process = PredictionProcess(replace(options, output=output), release, self.source, adapter, limit)
+                process = ResidentPrediction(replace(options, output=output), release, self.source, adapter, limit)
                 result, evidence = self.evidence(process)
 
         if result is None:
@@ -46,12 +48,17 @@ class ExplorationTarget:
             start = time.monotonic_ns()
 
             try:
-                process = PredictionProcess(replace(options, output=output), release, self.source, adapter, limit)
-                process.run()
+                process = ResidentPrediction(replace(options, output=output), release, self.source, adapter, limit)
+                process.run(session)
                 result, evidence = self.evidence(process)
             except AllowanceExhausted:
                 raise
-            except (ValueError, RuntimeError, subprocess.SubprocessError, TimeoutError) as failure:
+            except ContractError as failure:
+                if failure.code is ErrorCode.ALLOWANCE_EXHAUSTED:
+                    raise AllowanceExhausted(str(failure)) from failure
+                status = "prediction_timeout" if failure.code is ErrorCode.CONTROL_TIMEOUT else "prediction_failed"
+                result = {"status": status, "message": str(failure), "diagnostic": failure.document()}
+            except (ValueError, RuntimeError, subprocess.SubprocessError, OSError, EOFError) as failure:
                 timed_out = isinstance(failure, (subprocess.TimeoutExpired, TimeoutError))
                 result = {"status": "prediction_timeout" if timed_out else "prediction_failed", "message": str(failure)}
 
@@ -75,4 +82,9 @@ class ExplorationTarget:
         if gap := process.gap():
             status, path = gap
             return {"status": status}, path
+        if process.outcome is not None:
+            if process.outcome["status"] == "cost_diagnostic":
+                return {"status": "cost_diagnostic", "diagnostic": process.outcome["error"]}, None
+            result = process.outcome["result"]
+            return {"status": process.outcome["status"], "diagnostic": result.get("diagnostic")}, None
         return None, None

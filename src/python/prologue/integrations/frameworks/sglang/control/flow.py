@@ -32,12 +32,7 @@ class FlowExecution(CallSegments):
 
         HostReads(self).install()
 
-        # Ordinary dense decode can merge cohorts with different admission histories too.
-        retain = (
-            scheduler.ps.pp_size == 1 and scheduler.experts is None
-            and scheduler.server_args.disaggregation_mode == "null"
-        )
-        self.selection = BatchSelection(self, retain_preparation=retain)
+        self.selection = BatchSelection(self)
         self.selection.install()
         self.resources = ResourceCalls(self)
         self.resources.install()
@@ -69,10 +64,7 @@ class FlowExecution(CallSegments):
         return self.scheduler.request_input.request_id(native_id)
 
     def work(self, batch, members=None, *, phase="prefill"):
-        work = self.scheduler.batch_names.describe(batch) | super().work(batch, members, phase=phase)
-        if preparation := self.selection.preparation(batch):
-            work["preparation"] = preparation
-        return work
+        return self.scheduler.batch_names.describe(batch) | super().work(batch, members, phase=phase)
 
     @staticmethod
     def completed(requests):

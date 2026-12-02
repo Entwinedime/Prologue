@@ -429,7 +429,11 @@ class MatrixRun:
         path = output / "result.json"
         if not path.exists():
             return {"status": "verification-error", "verification_exit": code}
-        return {"status": read_json(path)["status"], "report": str(path)}
+        report = read_json(path)
+        result = {"status": report["status"], "report": str(path)}
+        if report["status"] == "cost_diagnostic" and "evidence" in report:
+            result["evidence"] = report["evidence"]
+        return result
 
     def run(self, phase, domain_name):
         if self.matrix["status"] != "frozen":

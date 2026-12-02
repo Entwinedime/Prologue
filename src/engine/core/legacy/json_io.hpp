@@ -5,11 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
-#include <functional>
 #include <initializer_list>
 #include <iterator>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,7 +16,6 @@
 #include "core/contracts/json.hpp"
 #include "core/contracts/expression.hpp"
 #include "core/contracts/serving.hpp"
-#include "core/contracts/sha256.hpp"
 
 namespace prologue {
 
@@ -89,7 +85,6 @@ nlohmann::json legacy_json(const StructuredValue & input);
 inline void to_json(nlohmann::json & destination, const StructuredValue & input) { destination = legacy_json(input); }
 std::int64_t read_integer(const nlohmann::json & value, std::string_view name);
 std::int64_t read_nonnegative_integer(const nlohmann::json & value, std::string_view name);
-std::vector<Request> read_requests(const nlohmann::json & value);
 Parameters read_parameters(const nlohmann::json & value);
 std::span<const nlohmann::json> admitted_members(const nlohmann::json & work);
 
@@ -98,25 +93,6 @@ inline Expression read_expression(const nlohmann::json & value) {
 }
 std::string content_id(DigestDomain domain, const nlohmann::json & value);
 nlohmann::json diagnostic_json(const Diagnostic & diagnostic);
-
-class Publication {
-public:
-    explicit Publication(std::filesystem::path destination);
-    ~Publication();
-
-    void append(const nlohmann::json & record);
-    void write(const nlohmann::json & last);
-    void encode(const std::function<void(std::ostream &)> & output);
-
-private:
-    void append_bytes(std::string_view bytes);
-    void publish();
-
-    std::filesystem::path destination_;
-    std::filesystem::path temporary_;
-    std::ofstream stream_;
-    Sha256 written_;
-};
 
 } // namespace prologue
 

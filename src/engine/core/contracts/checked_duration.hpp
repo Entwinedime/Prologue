@@ -7,10 +7,20 @@
 
 namespace prologue {
 
+// Addition, multiplication and division report overflow under the Stage 1–2 contract.
+// Subtraction reports integer_overflow under the Stage 3 PollMargins contract.
+
 [[nodiscard]] inline Result<std::int64_t> checked_add(std::int64_t left, std::int64_t right, std::string_view pointer) {
     std::int64_t result{};
     if (__builtin_add_overflow(left, right, &result))
         return std::unexpected(Diagnostic{ErrorCode::overflow, std::string(pointer), "addition exceeds int64"});
+    return result;
+}
+
+[[nodiscard]] inline Result<std::int64_t> checked_sub(std::int64_t left, std::int64_t right, std::string_view pointer = {}) {
+    std::int64_t result{};
+    if (__builtin_sub_overflow(left, right, &result))
+        return std::unexpected(Diagnostic{ErrorCode::integer_overflow, std::string(pointer), "subtraction exceeds int64"});
     return result;
 }
 

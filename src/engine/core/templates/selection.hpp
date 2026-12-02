@@ -14,6 +14,17 @@
 
 namespace prologue {
 
+template<class T>
+[[nodiscard]] Result<T> selection_value(Result<SelectionOutcome<T>> selected) {
+    if (!selected) return std::unexpected(std::move(selected.error()));
+    if (const auto * gap = std::get_if<SelectionGap>(&*selected)) {
+        auto detail = wire_json(gap->details);
+        if (!detail) return std::unexpected(std::move(detail.error()));
+        return std::unexpected(Diagnostic{ErrorCode::template_gap, gap->pointer, *std::move(detail)});
+    }
+    return std::get<T>(*std::move(selected));
+}
+
 using SelectionResult = SelectionOutcome<TemplateEntry>;
 
 struct SelectionMemoStats {

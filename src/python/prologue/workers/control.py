@@ -3,7 +3,7 @@
 from prologue.workers.registry import entry
 
 
-def main():
+def main() -> None:
     entry("control.entry").main()
 
 

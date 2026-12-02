@@ -19,6 +19,8 @@ public:
     [[nodiscard]] static Result<TemplateDeclarations> describe(CoarseGraph graph);
     [[nodiscard]] static Result<TemplateLibrary> compile(const TemplateDeclarations & source);
     [[nodiscard]] static Result<ObservedTemplateWork> observed_work(const TemplateDeclarations & source);
+    [[nodiscard]] static Result<void> qualify_action(std::string_view action, const StructuredValue & facts,
+                                                    const StructuredValue & work);
     [[nodiscard]] static Result<StructuredValue> condition(std::string_view action, StructuredValue facts);
     [[nodiscard]] static Result<StructuredValue> domain(const StructuredValue & environment);
 };

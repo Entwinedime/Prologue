@@ -34,6 +34,7 @@ class TaskCommands:
                 mounts.append((Path(name).resolve(strict=True), Path(name), True))
 
         mounts.extend([
+            (Path("/dev/shm"), Path("/dev/shm"), False),
             (Path("/var/run/docker.sock"), Path("/var/run/docker.sock"), False),
             (Path(shutil.which("docker")).resolve(strict=True), Path("/usr/bin/docker"), True),
         ])

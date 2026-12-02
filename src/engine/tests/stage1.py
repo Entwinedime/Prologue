@@ -8,7 +8,6 @@ import os
 import random
 import re
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -45,7 +44,15 @@ from prologue.common.schema import Discriminator, Sha256Hex, index_rows, parse_a
 from prologue.host.runtime import docker
 from prologue.host.runtime.limits import OperationLimit
 from prologue.host.runtime.native import NativeEngineRunner, reap_process_group
-from stage_fixtures import observation
+from stage_fixtures import (
+    broker,
+    fixture_timeout,
+    observation,
+    rank_program,
+    resident,
+    simulate_input,
+    simulate_resident,
+)
 
 FINGERPRINT = "67b7ff7a400d02ad320cd9b281115ca63e37b073e97bb0b7d9ae7958284152ae"
 ROOT = Path(__file__).resolve().parents[3]
@@ -411,7 +418,9 @@ def negative_codec_compile(build: Path, compiler: str) -> None:
     for root in ("core/contracts", "core/graph"):
         for header in (ENGINE / root).glob("*.hpp"):
             assert f"{root}/{header.name}" in includes
-    command = [compiler, "-std=c++23", "-fsyntax-only", "-I", ENGINE,
+    command = [compiler, "-std=c++23", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror",
+               "-fstack-protector-strong", "-ftrivial-auto-var-init=zero",
+               '-DPROLOGUE_BUILD_ID="audit"', '-DPROLOGUE_COST_FAMILIES_DIGEST="audit"', "-fsyntax-only", "-I", ENGINE,
                "-include", build / "stage1_headers.hpp", "-x", "c++", "-"]
     negative = '''#include "core/contracts/json.hpp"
 using namespace prologue;
@@ -542,6 +551,7 @@ def graph_trace(build, compiler):
         runner = NativeEngineRunner(build / "prologue", 5)
         runner.run_model("project", graph, source)
         document = read_json(graph)
+        graph_input_boundaries(runner, path, document)
         assert len(document["work"]) == 1
         document["work"][0]["repeat_count"] = 2
         write_json(graph, document)
@@ -549,7 +559,7 @@ def graph_trace(build, compiler):
         runner.run_model("execute", result, graph, timing, options=("--trace", trace))
         assert read_json(result)["completed_ns"] == 20
         rows = list(TraceReader(trace))
-        assert rows[-1] == {"kind": "end"}
+        assert rows[-1] == {"kind": "end", "complete": True}
         [work] = rows[0]["work_ns"]
         assert work == 20
         value = rows[0]["graph"]["scopes"][1]["work"]["context"]
@@ -601,14 +611,42 @@ def graph_trace(build, compiler):
             coarsening.result()
 
 
+def graph_input_boundaries(runner, path, coarse):
+    input_path, output_path = path / "boundary-input.json", path / "boundary-output.json"
+    facts = observation()
+    at = facts["scopes"][1]["ports"][0]["at"]
+    for kind in ("order", "state", "signal", "communication"):
+        write_json(input_path, facts | {"dependencies": [{"source": at, "target": at, "kind": kind}]})
+        failed_command(runner, "project", output_path, input_path, code="cycle")
+
+    boundary = facts["spans"][0] | {"kind": "boundary", "begin": 0, "end": 0}
+    facts["spans"].extend([boundary | {"id": 1}, boundary | {"id": 2}])
+    facts["dependencies"] = [{"source": {"span": 1, "order": 0}, "target": {"span": 2, "order": 0}, "kind": "order"}]
+    write_json(input_path, facts)
+    runner.run_model("project", output_path, input_path)
+    assert read_json(output_path) == coarse
+    output_path.unlink()
+    facts["dependencies"][0]["kind"] = "state"
+    write_json(input_path, facts)
+    failed_command(runner, "project", output_path, input_path, code="cycle")
+
+    for operation, document in (("project", observation()), ("action-layouts", deepcopy(coarse))):
+        # The root's input ordinal differs from the decoder's topological scope order.
+        document["scopes"].reverse()
+        document["scopes"][0]["ports"][1]["extra/~"] = True
+        write_json(input_path, document)
+        error = failed_command(runner, operation, output_path, input_path)
+        assert error["pointer"] == "/scopes/0/ports/1/extra~1~0", error
+
+
 def layout_cases(build, path):
     from prologue.verification.core.action_order import ActionBoundaries
     from prologue.verification.core.graph_contents import GraphContents
     from prologue.verification.engine import CausalIndex, TraceReader
     from prologue.verification.structure.execution_inputs import NativeInputs
 
-    runner = NativeEngineRunner(build / "prologue", 8)
-    local = NativeEngineRunner(build / "prologue_local_graphs", 5, tool="prologue_local_graphs")
+    runner = NativeEngineRunner(build / "prologue", fixture_timeout(8))
+    local = NativeEngineRunner(build / "prologue_local_graphs", fixture_timeout(5), tool="prologue_local_graphs")
     source, graph_file, timing, output = (path / filename for filename in
                                           ("observation.json", "graph.json", "timing.json", "rejected.json"))
     write_json(source, observation())
@@ -1214,62 +1252,6 @@ def project_coarsening(build, path):
           "shared ancestor with distinct releases stayed separate; same-release 12 ns, F04 121/102 ns, F05 edge kept")
 
 
-def control_peer(listener, native_action, *, batch=False, failed=False):
-    with listener.accept()[0] as connection, connection.makefile("rwb") as stream:
-        connection.settimeout(5)
-
-        def expect(kind):
-            row = decode_json(stream.readline())
-            assert row["kind"] == kind, row
-            return row
-
-        def send(row):
-            stream.write((encode_json(row) + "\n").encode())
-            stream.flush()
-
-        def call(identity, kind, **fields):
-            assert expect("turn")["next"]
-            send({"kind": "call", "id": identity, "message": {"kind": kind, "group": "instance/0", **fields}})
-
-        expect("source")
-        expect("configure")
-        assert expect("turn")["next"]
-        send({"kind": "call", "message": {"kind": "ready"}})
-        call(0, "idle", waiting=True)
-        assert expect("turn")["reply"] == 0
-        send({"kind": "call", "id": 1, "message": {
-            "kind": "input", "group": "instance/0", "waiting": False, "in_flow": False,
-            "context": {"phase": "fixture"}, "poll_deadline_ns": None,
-        }})
-        turn = expect("turn")
-        assert turn["reply"] == 1 and turn["result"]["arrivals"] == [0]
-        sequence = native_action if isinstance(native_action, list) else [native_action]
-        for position, action in enumerate(sequence):
-            call_id = position + 2
-            outputs = ([{"request": 0, "finished": True, "emits_output": False}]
-                       if position + 1 == len(sequence) else [])
-            send({"kind": "call", "id": call_id,
-                  "message": {"kind": "action", "group": "instance/0", **action, "outputs": outputs},
-                  "waiting": True})
-            if failed:
-                expect("reset")
-                send({"kind": "reset_done"})
-                expect("close")
-                return
-            assert expect("turn")["reply"] == call_id
-        idle = len(sequence) + 2
-        send({"kind": "call", "id": idle, "message": {"kind": "idle", "group": "instance/0", "waiting": True}})
-        assert expect("turn")["reply"] == idle
-        send({"kind": "call", "id": idle + 1, "message": {"kind": "idle", "group": "instance/0", "waiting": True},
-              "waiting": True})
-        expect("shutdown")
-        call(idle + 2, "stopped")
-        if batch:
-            expect("reset")
-            send({"kind": "reset_done"})
-            expect("close")
-
-
 def serving_fixture(build, path, *, host=False):
     from prologue.host.acquisition.production import CaptureProduction
     from prologue.host.libraries.release import TemplateCatalog, template_projection
@@ -1408,15 +1390,18 @@ def serving_fixture(build, path, *, host=False):
                 "actors": {"instance/0": {"steps": [input_record, action_record]}},
                 "ingress": None, "notifications": [], "transfers": []}
     write_json(timing, measured)
-    address = path / "control.sock"
-    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
-        listener.bind(str(address))
-        listener.listen(1)
-        listener.settimeout(5)
-        peer = pool.submit(control_peer, listener, native_action)
-        runner.run_model("serve", result, prefix, task, options=("--control-socket", address,
-                                                               "--execution-inputs", timing, "--trace", trace))
-        peer.result()
+    def serve(actions, basis, outputs, *, identity="fixture"):
+        with TemporaryDirectory(prefix="plg-") as directory:
+            address = Path(directory) / "worker.sock"
+            with rank_program(actions, context={"phase": "fixture"}) as program, broker(address, program):
+                with resident(runner.binary) as (client, *_):
+                    return simulate_resident(client, simulate_input(task, prefix, address, basis, outputs=outputs),
+                                             identity=identity)
+
+    measured_basis = {"mode": "measured", "measured_input_path": str(timing)}
+    assert serve([native_action], measured_basis, {
+        "result_path": str(result), "trace_path": str(trace),
+    })["status"] == "done"
     assert read_json(result)["actions"] == {native_action["action"]: 1}
     rows = list(TraceReader(trace))
     assert next(row for row in rows if row["kind"] == "graph")["work_ns"] == [10]
@@ -1429,15 +1414,10 @@ def serving_fixture(build, path, *, host=False):
     ]
     modeled_actions = [native_action | {"work": native_action["work"] | {"context": phase}} for phase in phases]
     modeled, modeled_trace = path / "modeled.json", path / "modeled.jsonl"
-    address.unlink()
-    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
-        listener.bind(str(address))
-        listener.listen(1)
-        listener.settimeout(5)
-        peer = pool.submit(control_peer, listener, modeled_actions)
-        runner.run_model("serve", modeled, prefix, task,
-                         options=("--control-socket", address, "--costs", costs, "--trace", modeled_trace))
-        peer.result()
+    modeled_basis = {"mode": "modeled", "performance_path": str(costs)}
+    assert serve(modeled_actions, modeled_basis, {
+        "result_path": str(modeled), "trace_path": str(modeled_trace),
+    })["status"] == "done"
     assert read_json(modeled)["completed_ns"] == 24
     modeled_rows = list(TraceReader(modeled_trace))
     assert [row["work_ns"] for row in modeled_rows if row["kind"] == "graph"] == [[12], [12]]
@@ -1451,61 +1431,36 @@ def serving_fixture(build, path, *, host=False):
     for invalid in (missing_slot, readonly):
         digest = content_id(DigestDomain.LAYOUT, invalid)
         write_json(timing, measured | {"layouts": [{"identity": invalid, "layout_id": digest}]})
-        address.unlink()
         rejected = path / "rejected.json"
-        with socket.socket(socket.AF_UNIX) as listener:
-            listener.bind(str(address))
-            listener.listen(1)
-            with runner.start("serve", prefix, task, rejected, "--control-socket", address,
-                              "--execution-inputs", timing, stderr=subprocess.PIPE) as process:
-                _, diagnostic = process.communicate(timeout=3)
-                assert process.returncode and decode_json(diagnostic)["code"] == "invalid_reference"
+        with resident(runner.binary) as (client, *_):
+            try:
+                simulate_resident(client, simulate_input(task, prefix, None, measured_basis,
+                    outputs={"result_path": str(rejected)}))
+            except ContractError as failure:
+                assert failure.code.value == "invalid_reference"
+            else:
+                raise AssertionError("invalid measured layout was accepted")
         assert not rejected.exists()
 
-    address.unlink()
-    jobs = path / "jobs"
-    (jobs / "0").mkdir(parents=True)
-    (jobs / "1").mkdir()
-    task_body = serving_task | {"given_work_ns": 5}
-    task_body.pop("template_sources")
-    write_json(jobs / "0/task.json", task_body)
-    write_json(task, serving_task | {"given_work_ns": 5})
-    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
-        listener.bind(str(address))
-        listener.listen(1)
-        listener.settimeout(5)
-        peer = pool.submit(control_peer, listener, native_action, batch=True)
-        command = ("serve-batch", prefix, task, jobs, "--control-socket", address)
-        with runner.start(*command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-            output, _ = process.communicate(b"0\n", timeout=5)
-            assert process.returncode == 0 and decode_json(output)["status"] == "complete"
-        peer.result()
-    assert read_json(jobs / "0/result.json")["completed_ns"] == 10
+    model["knots"] = [[0, 5]]
+    write_json(costs, {"domains": [{"domain": domain, "definitions": [definition], "models": [model]}]})
+    assert serve([native_action], modeled_basis, {})["result"]["now_ns"] == 10
+    assert serve([native_action], {"mode": "nominal"}, {})["result"]["now_ns"] == 2
     if not host:
-        failed_jobs = path / "failed-jobs"
-        (failed_jobs / "0").mkdir(parents=True)
-        write_json(failed_jobs / "0/task.json", task_body | {"given_work_ns": (1 << 63) - 1})
-        failing_command = ("serve-batch", prefix, task, failed_jobs, "--control-socket", address)
-        address.unlink()
-        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
-            listener.bind(str(address))
-            listener.listen(1)
-            listener.settimeout(3)
-            peer = pool.submit(control_peer, listener, native_action, batch=True, failed=True)
-            with runner.start(*failing_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-                output, _ = process.communicate(b"0\n", timeout=3)
-                status = decode_json(output)
-                assert process.returncode == 0 and status["error"]["code"] == "overflow" and status["error"]["pointer"]
-            peer.result()
-        assert {item.name for item in (failed_jobs / "0").iterdir()} == {"task.json"}
-        print("template and unreferenced cost schema negatives, 2 × INT64_MAX cost/batch errors, "
-              "10 + 10 = 20 ns, measured 10 ns, UDS serve and serve-batch")
-    if host:
-        print("project, action-layouts, templates, link-templates, local actions and expand, "
-              "measured and modeled UDS serve, serve-batch")
+        model["knots"] = [[0, (1 << 63) - 1]]
+        write_json(costs, {"domains": [{"domain": domain, "definitions": [definition], "models": [model]}]})
+        failed = path / "overflow-job.json"
+        try:
+            serve([native_action], modeled_basis, {"result_path": str(failed)})
+        except ContractError as failure:
+            assert failure.code.value == "overflow" and failure.pointer
+        else:
+            raise AssertionError("repeated modeled duration overflow was accepted")
+        assert not failed.exists()
+    print("resident measured timing, modeled 2 × 5 ns, nominal 2 × 1 ns and transactional overflow")
 
 
-def stubborn(binary, *, grace, leader_exits=False, interrupted=False):
+def stubborn(binary, *, grace, leader_exits=False, interrupted=False, cached=False):
     with TemporaryDirectory() as directory:
         path = Path(directory)
         script = path / "helper"
@@ -1515,6 +1470,7 @@ if sys.argv[1] == "--version-json":
     print('{{"binary":"prologue","abi_revision":1,"contract_revision":2,"build":"fixture"}}')
     raise SystemExit
 assert not os.path.exists("/proc/self/fd/" + sys.argv[3])
+assert all(int(fd) <= 2 or not os.path.exists("/proc/self/fd/" + fd) for fd in os.listdir("/proc/self/fd"))
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = os.fork()
 if child:
@@ -1553,7 +1509,7 @@ while True:
                 patch("prologue.host.runtime.native.time.sleep", side_effect=interrupt_sleep),
             ):
                 try:
-                    with runner.start(ready, "unused", descriptor) as process:
+                    with runner.start(ready, "unused", descriptor, cached=cached) as process:
                         deadline = time.monotonic() + 2
                         while (not ready.is_file() or not ready.stat().st_size) and time.monotonic() < deadline:
                             time.sleep(0.005)
@@ -1614,48 +1570,14 @@ def receipt_runner(path, binaries):
 
 
 def runtime_lifecycle(path):
-    from prologue.host.workflow.prediction import PredictionPeers
+    control = Mock()
+    control.poll.return_value = 125
 
-    limit = Mock()
-    peers = PredictionPeers(None, [], [], "owned", path, path, limit, 102, False, 2)
-    peers.core = object()
-    peers.control = object()
-    peers.control_deadline = 109
-    limit.wait.side_effect = [12, 0]
-    try:
-        peers.wait()
-    except RuntimeError as failure:
-        assert "core exited with 12" in str(failure)
-    else:
-        raise AssertionError("early core failure was discarded")
-    assert [call.args for call in limit.wait.call_args_list] == [(peers.core, 102), (peers.control, 109)]
-
-    peers.control = Mock()
-    peers.control.poll.return_value = 125
-    limit.wait.side_effect = subprocess.TimeoutExpired("core", 1)
-    with (
-        patch.object(docker.subprocess, "check_output", side_effect=["owned\n", "owned\n"]) as ps,
-        patch.object(docker.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as command,
-    ):
-        calls = Mock()
-        calls.attach_mock(ps, "ps")
-        calls.attach_mock(command, "command")
+    def close():
         try:
-            try:
-                peers.wait()
-            finally:
-                peers.close()
-        except subprocess.TimeoutExpired:
-            pass
-        else:
-            raise AssertionError("core timeout was discarded")
-        assert [(call.args[0], call.kwargs["timeout"]) for call in calls.mock_calls] == [
-            (["docker", "ps", "--format", "{{.Names}}"], docker.COMMAND_TIMEOUT),
-            (["docker", "stop", "--time", "7", "owned"], 7 + docker.COMMAND_TIMEOUT),
-            (["docker", "ps", "--all", "--format", "{{.Names}}"], docker.COMMAND_TIMEOUT),
-            (["docker", "rm", "--force", "owned"], docker.COMMAND_TIMEOUT),
-        ]
-        peers.control.kill.assert_not_called()
+            docker.finish_container("owned", control)
+        finally:
+            docker.OwnedContainers(["owned"]).close()
 
     okay = SimpleNamespace(returncode=0)
     failed = SimpleNamespace(returncode=1, stderr="daemon did not stop container")
@@ -1665,16 +1587,16 @@ def runtime_lifecycle(path):
         (["", "owned\n"], [okay], subprocess.TimeoutExpired),
         (["owned\n", "", ""], [failed], subprocess.TimeoutExpired),
     ):
-        peers.control.reset_mock()
+        control.reset_mock()
         with (
             patch.object(docker.subprocess, "check_output", side_effect=listings) as ps,
             patch.object(docker.subprocess, "run", side_effect=results) as command,
         ):
             try:
                 try:
-                    peers.wait()
+                    raise subprocess.TimeoutExpired("core", 1)
                 finally:
-                    peers.close()
+                    close()
             except expected_error as error:
                 if expected_error is RuntimeError:
                     assert "owned" in str(error) and failed.stderr in str(error)
@@ -1689,15 +1611,15 @@ def runtime_lifecycle(path):
             assert [(call.args[0], call.kwargs["timeout"]) for call in command.call_args_list] == expected_commands
             assert ps.call_count == len(listings)
             assert ps.call_args.args[0] == ["docker", "ps", "--all", "--format", "{{.Names}}"]
-            peers.control.wait.assert_called_once_with()
-            peers.control.kill.assert_not_called()
+            control.wait.assert_called_once_with()
+            control.kill.assert_not_called()
     print("attach rc=125 and core timeout: transient stop retried, persistent stop diagnosed then force-removed, "
           "exited containers skipped or cleared without extra wait")
 
     cancelled = Event()
     running = Mock()
     running.poll.side_effect = [None, None]
-    limit.reset_mock()
+    limit = Mock()
     limit.wait.side_effect = CancelledError()
     with (
         patch.object(docker, "start_container", return_value=running),
@@ -1780,8 +1702,12 @@ def native_runner(build, compiler):
         elf = subprocess.check_output(
             ["readelf", "-h", "-l", "-d", "-V", name], env=os.environ | {"LC_ALL": "C"}, text=True,
         )
-        assert "AArch64" in elf and "INTERP" not in elf and "NEEDED" not in elf
-        assert not re.search(r"libcrypto|libstdc\+\+\.so|libgcc_s\.so", elf)
+        assert "AArch64" in elf
+        if os.environ.get("PROLOGUE_TEST_ASAN_PRELOAD"):
+            assert "INTERP" in elf and "libasan.so" in elf and "libubsan.so" in elf
+        else:
+            assert "INTERP" not in elf and "NEEDED" not in elf
+            assert not re.search(r"libcrypto|libstdc\+\+\.so|libgcc_s\.so", elf)
         runner = NativeEngineRunner(name, 5, tool=name.name)
         with runner.start("--version-json", stdout=subprocess.PIPE) as process:
             version = decode_json(process.stdout.read())
@@ -1818,7 +1744,7 @@ def native_runner(build, compiler):
         local_runner.run_model("actions", actions, graph)
         assert len(read_json(actions)["actions"]) == 1
     stubborn(binary, grace=0.15, leader_exits=True)
-    stubborn(binary, grace=5.0, leader_exits=True, interrupted=True)
+    stubborn(binary, grace=5.0, leader_exits=True, interrupted=True, cached=True)
     process = Mock(pid=42, returncode=0)
     process.poll.return_value = 0
     no_child = ChildProcessError(errno.ECHILD, "no child processes")

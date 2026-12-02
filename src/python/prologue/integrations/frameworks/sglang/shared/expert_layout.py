@@ -1,7 +1,5 @@
 """Bind logical expert routes and per-layer workload to the native MoE schema."""
 
-from __future__ import annotations
-
 from collections import Counter
 
 from prologue.common.workload import ExpertRoutes

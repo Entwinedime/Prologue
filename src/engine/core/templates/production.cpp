@@ -34,16 +34,16 @@ public:
         : source_(source),
           library_(library),
           shared_(shared),
-          scopes_(source.scopes.size()),
-          child_positions_(source.scopes.size()),
-          event_positions_(source.events.size()) {
+          scopes_(source.scopes().size()),
+          child_positions_(source.scopes().size()),
+          event_positions_(source.events().size()) {
         std::map<std::string, std::size_t> value_owners, storage_owners;
         const auto observe_owner = [&](auto & owners, const auto & identity, std::size_t scope) {
             const auto [found, inserted] = owners.try_emplace(identity, scope);
             if (!inserted) found->second = source.common_scope(found->second, scope);
         };
-        for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
-            for (const auto & port : source.scopes[scope].ports) {
+        for (std::size_t scope = 0; scope < source.scopes().size(); ++scope) {
+            for (const auto & port : source.scopes()[scope].ports) {
                 if (!port.tensor) continue;
                 const auto & tensor = *port.tensor;
                 const auto owner = tensor.writer ? source.common_scope(scope, *tensor.writer) : scope;
@@ -54,19 +54,19 @@ public:
                 if (port.use == PortUse::Data && !tensor.allocation) external_.insert(tensor.storage);
             }
         }
-        for (std::size_t scope = 1; scope < source.scopes.size(); ++scope) {
-            auto & siblings = scopes_[*source.scopes[scope].info.parent].children;
+        for (std::size_t scope = 1; scope < source.scopes().size(); ++scope) {
+            auto & siblings = scopes_[*source.scopes()[scope].info.parent].children;
             child_positions_[scope] = siblings.size();
             siblings.push_back(scope);
         }
 
         // Private identities belong to their smallest shared scope, so changing one subtree cannot renumber its siblings.
-        std::vector<std::string> spaces(source.scopes.size(), "scope/");
-        for (std::size_t scope = 1; scope < source.scopes.size(); ++scope)
-            spaces[scope] = spaces[*source.scopes[scope].info.parent] + std::to_string(child_positions_[scope]) + "/";
+        std::vector<std::string> spaces(source.scopes().size(), "scope/");
+        for (std::size_t scope = 1; scope < source.scopes().size(); ++scope)
+            spaces[scope] = spaces[*source.scopes()[scope].info.parent] + std::to_string(child_positions_[scope]) + "/";
         for (const auto & storage : external_) storage_owners.at(storage) = 0;
         std::vector<std::size_t> value_counts(scopes_.size()), storage_counts(scopes_.size());
-        for (const auto & scope : source.scopes) {
+        for (const auto & scope : source.scopes()) {
             for (const auto & port : scope.ports) {
                 if (!port.tensor) continue;
                 const auto & tensor = *port.tensor;
@@ -81,41 +81,41 @@ public:
                     scopes_[*tensor.allocation].frame.allocations.insert(storage_.at(tensor.storage));
             }
         }
-        for (std::size_t event = 0; event < source.events.size(); ++event) {
-            auto & local = scopes_[source.events[event].scope].events;
+        for (std::size_t event = 0; event < source.events().size(); ++event) {
+            auto & local = scopes_[source.events()[event].scope].events;
             event_positions_[event] = local.size();
             local.push_back(event);
         }
-        for (std::size_t work = 0; work < source.work.size(); ++work) scopes_[source.work[work].scope].work.push_back(work);
+        for (std::size_t work = 0; work < source.work().size(); ++work) scopes_[source.work()[work].scope].work.push_back(work);
 
         // Derive interfaces before interning definitions; later callers cannot mutate a shared child's body.
-        std::vector<std::set<std::size_t>> boundaries(source.events.size());
+        std::vector<std::set<std::size_t>> boundaries(source.events().size());
         const auto boundary = [&](std::size_t scope, std::size_t event) {
             boundaries[event].insert(scope);
             expose(scope, event);
         };
-        for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
-            for (const auto & port : source.scopes[scope].ports) {
+        for (std::size_t scope = 0; scope < source.scopes().size(); ++scope) {
+            for (const auto & port : source.scopes()[scope].ports) {
                 boundary(scope, port.event);
                 if (port.wait) boundary(scope, port.wait->begin);
                 if (port.rendezvous) boundary(scope, *port.rendezvous);
             }
-            for (const auto & access : source.scopes[scope].slot_accesses) {
+            for (const auto & access : source.scopes()[scope].slot_accesses) {
                 boundary(scope, access.start);
                 boundary(scope, access.finish);
             }
 
-            for (const auto & access : source.scopes[scope].kv_accesses) {
+            for (const auto & access : source.scopes()[scope].kv_accesses) {
                 boundary(scope, access.start);
                 boundary(scope, access.finish);
             }
         }
-        for (const auto & piece : source.work) {
+        for (const auto & piece : source.work()) {
             boundary(piece.scope, piece.start);
             boundary(piece.scope, piece.finish);
         }
-        for (std::size_t index = 0; index < source.edges.size(); ++index) {
-            const auto & edge = source.edges[index];
+        for (std::size_t index = 0; index < source.edges().size(); ++index) {
+            const auto & edge = source.edges()[index];
             const auto owner = edge_owner(edge, boundaries);
             scopes_[owner].edges.push_back(index);
             expose(owner, edge.source);
@@ -138,20 +138,20 @@ public:
             if (!evidence) continue;
             const auto & compiled = scopes_[scope];
             for (std::size_t interval = 0; interval < compiled.work.size(); ++interval) {
-                const auto & piece = source_.work[compiled.work[interval]];
+                const auto & piece = source_.work()[compiled.work[interval]];
                 const auto bounds = std::pair{original_events[piece.start], original_events[piece.finish]};
                 if (!evidence->try_emplace(bounds, compiled.frame.definition, interval).second)
                     return invalid_value("compiled work repeats an observed interval");
             }
         }
-        const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) {
+        const auto uses_members = std::ranges::any_of(source_.scopes(), [](const auto & scope) {
             return scope.info.row_call || std::ranges::any_of(scope.ports, [](const auto & port) {
                 return port.tensor && port.tensor->packing;
             });
-        }) || std::ranges::any_of(source_.work, [](const auto & piece) {
+        }) || std::ranges::any_of(source_.work(), [](const auto & piece) {
             return piece.copy && piece.copy->tensor.packing;
         });
-        const auto & root = source_.scopes[0].info;
+        const auto & root = source_.scopes()[0].info;
         const auto work = uses_members ? StructuredValue(*root.work) : StructuredValue::object();
         const auto members = admitted_members(work);
         if (!members) return std::unexpected(members.error());
@@ -176,12 +176,12 @@ public:
 
 private:
     std::size_t edge_owner(const GraphEdge & edge, const std::vector<std::set<std::size_t>> & boundaries) const {
-        const auto owner = source_.common_scope(source_.events[edge.source].scope, source_.events[edge.target].scope);
+        const auto owner = source_.common_scope(source_.events()[edge.source].scope, source_.events()[edge.target].scope);
         std::optional<std::size_t> candidate;
         for (const auto & [external, internal] : { std::pair{ edge.source, edge.target }, std::pair{ edge.target, edge.source } }) {
             for (const auto scope : boundaries[external]) {
                 if (scope == owner || !source_.contains(owner, scope)) continue;
-                if (!source_.contains(scope, source_.events[internal].scope) && !boundaries[internal].contains(scope)) continue;
+                if (!source_.contains(scope, source_.events()[internal].scope) && !boundaries[internal].contains(scope)) continue;
 
                 // Shared endpoints may live in the parent while the child declaring both owns their relation.
                 if (!candidate || source_.contains(*candidate, scope)) candidate = scope;
@@ -192,12 +192,12 @@ private:
     }
 
     void expose(std::size_t caller, std::size_t event) {
-        auto owner = source_.events[event].scope;
+        auto owner = source_.events()[event].scope;
         const auto common = source_.common_scope(caller, owner);
         while (owner != common) {
             auto & exports = scopes_[owner].exports;
             exports.try_emplace(event, exports.size());
-            owner = *source_.scopes[owner].info.parent;
+            owner = *source_.scopes()[owner].info.parent;
         }
     }
 
@@ -207,16 +207,16 @@ private:
         }
         const auto index = frame.resources.size();
         frame.resources.push_back(source);
-        definition.resources.push_back(source_.resources[source]);
+        definition.resources.push_back(source_.resources()[source]);
         return index;
     }
 
     TemplateReference reference(std::size_t scope, std::size_t event, TemplateDefinition & definition, TemplateFrame & frame) {
-        const auto owner = source_.events[event].scope;
+        const auto owner = source_.events()[event].scope;
         if (owner == scope) return LocalEventRef{event_positions_[event]};
         if (source_.contains(scope, owner)) {
             auto child = owner;
-            while (*source_.scopes[child].info.parent != scope) child = *source_.scopes[child].info.parent;
+            while (*source_.scopes()[child].info.parent != scope) child = *source_.scopes()[child].info.parent;
             return ChildExportRef{scopes_[child].exports.at(event), child_positions_[child]};
         }
 
@@ -226,7 +226,7 @@ private:
         }
         const auto index = imports.size();
         imports.push_back(event);
-        definition.imports.push_back(resource(source_.events[event].resource, definition, frame));
+        definition.imports.push_back(resource(source_.events()[event].resource, definition, frame));
         return ImportedSlotRef{index};
     }
 
@@ -234,7 +234,7 @@ private:
         std::optional<std::vector<std::size_t>> writer;
         if (tensor.writer) {
             writer.emplace();
-            for (auto scope = *tensor.writer; scope != 0; scope = *source_.scopes[scope].info.parent) writer->push_back(child_positions_[scope]);
+            for (auto scope = *tensor.writer; scope != 0; scope = *source_.scopes()[scope].info.parent) writer->push_back(child_positions_[scope]);
             std::reverse(writer->begin(), writer->end());
         }
         return { values_.at(tensor.value),
@@ -262,13 +262,13 @@ private:
         std::map<std::size_t, std::size_t> occurrences;
         std::vector<TemplateCall> calls;
         std::vector<TemplateFrame> bindings;
-        const auto members = JsonCursor(*source_.scopes[scope].info.work, scope_path + "/work").field(*input);
+        const auto members = JsonCursor(*source_.scopes()[scope].info.work, scope_path + "/work").field(*input);
         if (!members) return std::unexpected(members.error());
         const auto member_rows = members->as<StructuredValue::Array>();
         if (!member_rows) return std::unexpected(member_rows.error());
         const auto path_for = [&](std::size_t index) {
             std::vector<std::size_t> path{index};
-            for (auto owner = scope; owner != 0; owner = *source_.scopes[owner].info.parent)
+            for (auto owner = scope; owner != 0; owner = *source_.scopes()[owner].info.parent)
                 path.push_back(child_positions_[owner]);
             std::ranges::reverse(path);
             return path;
@@ -308,7 +308,7 @@ private:
         for (std::size_t index = 0; index < body.children.size(); ++index) {
             auto & call = body.children[index];
             auto & child = frame.children[index];
-            const auto & native = source_.scopes[scopes_[scope].children[index]].info.bindings;
+            const auto & native = source_.scopes()[scopes_[scope].children[index]].info.bindings;
             const auto * member = native.find("prebuilt_member");
             if (!call.row && !member) {
                 relocations[index] = calls.size();
@@ -375,7 +375,7 @@ private:
             if (port.rendezvous) relocate(*port.rendezvous);
         }
         std::vector<std::size_t> path;
-        for (auto child = scope; child != 0; child = *source_.scopes[child].info.parent)
+        for (auto child = scope; child != 0; child = *source_.scopes()[child].info.parent)
             path.push_back(child_positions_[child]);
         std::ranges::reverse(path);
         const auto rewrite_writers = [&](const auto & rewrite, TemplateFrame & binding, bool parent) -> void {
@@ -438,7 +438,7 @@ private:
 
     Result<void> compile_scope(std::size_t scope) {
         auto & compiled = scopes_[scope];
-        const auto & observed = source_.scopes[scope];
+        const auto & observed = source_.scopes()[scope];
         TemplateDefinition definition;
         definition.role = observed.info.role;
         definition.implementation = observed.info.implementation;
@@ -482,7 +482,12 @@ private:
         if (frame.communication) frame.communication->peer_rows.reset();
         const auto scope_path = "/scopes/" + std::to_string(scope);
         const JsonCursor bindings(observed.info.bindings, scope_path + "/bindings");
-        frame.bindings = without_fields(observed.info.bindings, {"rebinding", "state_input", "prebuilt_map", "prebuilt_member"});
+        frame.bindings = StructuredValue::object();
+        if (observed.info.bindings.is_object()) {
+            for (const auto & [name, value] : observed.info.bindings.members())
+                if (name != "rebinding" && name != "state_input" && name != "prebuilt_map" && name != "prebuilt_member")
+                    frame.bindings.members().emplace(name, value);
+        }
         if (const auto * certificate = observed.info.bindings.find("rebinding")) {
             auto parsed = RebindingCertificate::read(*certificate);
             if (!parsed) return std::unexpected(std::move(parsed.error()));
@@ -496,7 +501,7 @@ private:
         frame.constants = observed.info.constants;
         frame.state_slots = observed.info.state_slots;
         for (auto & slot : frame.state_slots) slot.owner_scope = 0;
-        if (const auto * epochs = source_.environment->find("pool_generations")) {
+        if (const auto * epochs = source_.environment()->find("pool_generations")) {
             const JsonCursor generations(*epochs, "/environment/pool_generations");
             for (const auto & slot : frame.state_slots) {
                 const auto generation = generations.read<std::int64_t>(slot.state_domain);
@@ -530,11 +535,11 @@ private:
                                                reference(scope, access.finish, definition, frame) });
             frame.state.kv.push_back({ access.value.pool, access.value.layer, access.value.slice });
         }
-        for (const auto event : compiled.events) definition.events.push_back(resource(source_.events[event].resource, definition, frame));
+        for (const auto event : compiled.events) definition.events.push_back(resource(source_.events()[event].resource, definition, frame));
         definition.exports.resize(compiled.exports.size());
         for (const auto & [event, position] : compiled.exports) definition.exports[position] = reference(scope, event, definition, frame);
         for (const auto work : compiled.work) {
-            const auto & piece = source_.work[work];
+            const auto & piece = source_.work()[work];
             if (piece.copy) {
                 for (const auto & dimension : piece.copy->tensor.shape) nonnegative(dimension);
                 packing_extents(piece.copy->tensor);
@@ -545,7 +550,7 @@ private:
                                         reference(scope, piece.finish, definition, frame), piece.copy, FixedRepeat{piece.repeat_count} });
         }
         for (const auto edge : compiled.edges) {
-            const auto & link = source_.edges[edge];
+            const auto & link = source_.edges()[edge];
             definition.edges.push_back({ reference(scope, link.source, definition, frame), reference(scope, link.target, definition, frame), link.kind });
         }
 
@@ -592,7 +597,7 @@ private:
 
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
-            const auto & info = source_.scopes[child].info;
+            const auto & info = source_.scopes()[child].info;
             const auto & child_definition = *library_.definitions[result.frame.definition];
             auto interface = library_.call_interface(result.frame);
             if (!interface) return std::unexpected(std::move(interface.error()));
@@ -643,7 +648,7 @@ Result<TemplateLibrary> TemplateCompiler::extract(const CoarseGraph & source, st
                                           std::vector<TemplateInterval> * origins) {
     TemplateLibrary library;
     library.domain = std::move(domain);
-    library.resources = source.resources;
+    library.resources = source.resources();
     std::map<StructuredValue, std::size_t> shared;
     std::map<std::tuple<std::string, StructuredValue, StructuredValue>, std::size_t> shared_entries;
     ObservedIntervals evidence;
@@ -665,8 +670,8 @@ Result<TemplateLibrary> TemplateCompiler::extract(const CoarseGraph & source, st
     // Definitions may be shared across calls. Consumers index costs by the original graph's work order.
     if (origins) {
         origins->clear();
-        origins->reserve(source.work.size());
-        for (const auto & work : source.work) {
+        origins->reserve(source.work().size());
+        for (const auto & work : source.work()) {
             auto binding = evidence.extract({work.start, work.finish});
             if (binding.empty()) return invalid_value("observed work has no unique template interval");
             origins->push_back(binding.mapped());

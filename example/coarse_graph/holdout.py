@@ -171,7 +171,7 @@ class BlindHoldout:
                 raise ValueError("blind prediction no longer matches the published seal")
             entry["prediction"] = {"report": str(path), "sha256": seal["result_sha256"], "seal": str(receipt)}
 
-        for gap in ("template-gap", "cost-gap"):
+        for gap in ("template-gap", "diagnostic"):
             if (path := first / f"{gap}.json").is_file():
                 entry["initial_gap"] = {"kind": gap, "status": read_json(path)["status"], "report": str(path)}
 

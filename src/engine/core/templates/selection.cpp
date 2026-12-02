@@ -1,3 +1,4 @@
+#include "core/templates/expand_action.hpp"
 #include "core/contracts/json.hpp"
 #include "core/contracts/checked_duration.hpp"
 
@@ -1347,7 +1348,7 @@ Result<SelectionResult> TemplateSelection::evaluate_request(std::string_view act
         };
 
         // Preserve the inputs that identify the native cut, including its continuation through resource work.
-        for (const auto key : { "members", "prebuilt_members", "context", "callers", "continuation", "preparation" }) {
+        for (const auto key : { "members", "prebuilt_members", "context", "callers", "continuation" }) {
             if (const auto * field = work.find(key)) details[key] = *field;
         }
         if (!state_inputs.empty()) details["state_inputs"] = StructuredValue::object();
@@ -1367,7 +1368,10 @@ Result<SelectionResult> TemplateSelection::evaluate_request(std::string_view act
                 }
             }
         }
-        return SelectionGap{std::move(details)};
+        const auto reason = roots == roots_.end() ? StructuralGapReason::no_declared_candidates : StructuralGapReason::unmatched_conditions;
+        auto structural = qualify_structural_gap(0, reason, library_.domain, action, condition, *members, work, state_inputs);
+        if (!structural) return std::unexpected(structural.error());
+        return SelectionGap{std::move(details), "/selection", *std::move(structural)};
     }
 
     // A composed target is not an observed whole call; source observations remain on the stored candidates.

@@ -2,12 +2,13 @@
 
 from pathlib import Path
 
+from prologue.common.io import encode_json
 from prologue.host.acquisition.options import ReplenishmentOptions
 from prologue.host.acquisition.replenishment import Replenishment
 from prologue.host.cli.arguments import command, control, modeling, options, paths, source_image, timeout
 from prologue.host.workflow.exploration import ExplorationTask
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import ResidentPrediction
 
 
 def register(group):
@@ -22,6 +23,10 @@ def register(group):
     paths(single, "output")
     single.add_argument("--execution-trace", action="store_true", help="retain expanded graphs and timeline events")
     single.add_argument("--execution-inputs", type=Path, help="use measured execution conditions")
+    single.add_argument("--storage-bytes", type=int)
+    single.add_argument("--nominal", action="store_true")
+    single.add_argument("--poll-margins", action="store_true")
+    single.add_argument("--scan-gaps", action="store_true")
     matrix.add_argument("--output", type=Path, help="task directory, defaults to a new UTC-stamped directory")
     matrix.add_argument("--details", action="store_true", help="retain per-target execution traces")
     matrix.add_argument("--prediction-workers", type=int, default=1)
@@ -34,9 +39,12 @@ def register(group):
 
 
 def run(args):
-    process = PredictionProcess(options(PredictionOptions, args), args.release,
+    process = ResidentPrediction(options(PredictionOptions, args), args.release,
                                 args.source, args.adapters.prediction)
-    return 0 if process.run() else 1
+    succeeded = process.run()
+    if process.zero_quota:
+        print(encode_json(process.outcome))
+    return 0 if succeeded else 1
 
 
 def explore(args):

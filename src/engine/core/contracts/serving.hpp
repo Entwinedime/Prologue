@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
@@ -12,6 +13,8 @@
 #include "core/contracts/expression.hpp"
 
 namespace prologue {
+
+inline constexpr std::int64_t max_dense_pool_units = 16'777'216;
 
 // Native policy reserves zero for unset timestamps; all virtual clock APIs share this origin.
 inline constexpr std::int64_t control_clock_epoch_ns = 1'000'000'000;
@@ -23,6 +26,9 @@ struct Request {
     std::int64_t output_tokens;
     std::optional<std::string> prefix_id{};
 };
+
+[[nodiscard]] Result<std::vector<Request>> read_requests(const StructuredValue & source, std::string pointer = "/workload");
+[[nodiscard]] Result<std::vector<Request>> read_requests(const std::filesystem::path & path);
 
 struct ServingSettings {
     [[nodiscard]] static Result<ServingSettings> make(std::int64_t request_capacity, std::int64_t token_capacity,

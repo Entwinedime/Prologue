@@ -20,7 +20,7 @@ def main(argv=None):
         routing(group)
         module.register(group.add_subparsers(required=True, metavar="COMMAND"))
 
-    check = groups.add_parser("self-check", help="run the Stage 1 CTest gate")
+    check = groups.add_parser("self-check", help="run the seven-suite CTest gate")
     check.add_argument("--build-dir", type=Path, required=True)
     check.set_defaults(run=self_check, portable_library=True)
 

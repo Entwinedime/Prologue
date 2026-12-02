@@ -13,6 +13,10 @@ class PredictionOptions:
     timeout: float
     execution_trace: bool = False
     execution_inputs: Path | None = None
+    storage_bytes: int | None = None
+    nominal: bool = False
+    poll_margins: bool = False
+    scan_gaps: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

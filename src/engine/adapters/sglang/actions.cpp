@@ -161,15 +161,19 @@ Result<SelectionOutcome<std::map<std::string, TensorLayout>>> NativeActionGraphs
 }
 
 Result<SelectionOutcome<CoarseGraph>> NativeActionGraphs::build(const ServingAction & action, const StructuredValue & bindings,
-                                      std::vector<TemplateInterval> * origins) {
+                                      std::vector<TemplateInterval> * origins, std::stop_token stop) {
+    if (stop.stop_requested()) return std::unexpected(Diagnostic{ErrorCode::cancelled, "", "job cancelled"});
     if (action.task.group != group_) return invalid_action("action sent to another participant's graph provider");
     const auto state_inputs = worker_.state_inputs(bindings, action.work);
     if (!state_inputs) return std::unexpected(state_inputs.error());
     auto selected = select(action.name, action.condition, action.parameters, *state_inputs, action.work);
     if (!selected) return std::unexpected(std::move(selected.error()));
-    if (auto * gap = std::get_if<SelectionGap>(&*selected)) return std::move(*gap);
+    if (auto * gap = std::get_if<SelectionGap>(&*selected)) {
+        if (gap->structural) gap->structural->action_id = wire_ordinal(action.task.sequence);
+        return std::move(*gap);
+    }
     auto * entry = std::get_if<TemplateEntry>(&*selected);
-    auto graph_work = without_fields(action.work, {"preparation"});
+    auto graph_work = action.work;
     if (auto bound = worker_.bind(entry->frame, instance_, graph_work); !bound) return std::unexpected(std::move(bound.error()));
     graph_work["bindings"] = bindings;
 
@@ -180,6 +184,7 @@ Result<SelectionOutcome<CoarseGraph>> NativeActionGraphs::build(const ServingAct
     GraphInvocation call{ action.parameters, resources_, std::make_shared<const StructuredValue>(std::move(graph_work)),
                           group_ + "/action/" + std::to_string(action.task.sequence),
                           environment_, library_.domain, {} };
+    call.stop = stop;
     if (!state_inputs->empty()) {
         const auto states = entry->frame.state_inputs();
         if (!states) return std::unexpected(states.error());
@@ -233,16 +238,27 @@ Result<SelectionOutcome<CoarseGraph>> NativeActionGraphs::build(const ServingAct
     auto graph = library_.instantiate(*entry, call, origins);
     if (!graph) return std::unexpected(std::move(graph.error()));
     if (action.name == "query") {
-        const auto result = graph->scopes.front().port("caller.return", Direction::Output);
+        const auto result = graph->scopes().front().port("caller.return", Direction::Output);
         if (!result) return std::unexpected(result.error());
     }
-    for (const auto & port : graph->scopes.front().ports) {
+    for (const auto & port : graph->scopes().front().ports) {
         if (port.use != PortUse::Data || port.direction != Direction::Output) continue;
         const auto & tensor = *port.tensor;
         values_.insert(tensor.storage);
         if (batch_id) batches_.at(*batch_id).insert_or_assign(port.name, StorageBinding{tensor.storage, tensor.version});
     }
     return *std::move(graph);
+}
+
+Result<std::optional<SelectionGap>> NativeActionGraphs::probe(const ServingAction & action, const StructuredValue & bindings) const {
+    const auto state = worker_.state_inputs(bindings, action.work);
+    if (!state) return std::unexpected(state.error());
+    auto selected = select(action.name, action.condition, action.parameters, *state, action.work);
+    if (!selected) return std::unexpected(selected.error());
+    auto * gap = std::get_if<SelectionGap>(&*selected);
+    if (!gap || !gap->structural) return std::nullopt;
+    gap->structural->action_id = wire_ordinal(action.task.sequence);
+    return std::optional(std::move(*gap));
 }
 
 void NativeActionGraphs::append_retained_bindings(std::vector<std::string_view> & bindings) const {

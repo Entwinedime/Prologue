@@ -3,6 +3,7 @@
 #include "core/contracts/checked_duration.hpp"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <optional>
@@ -381,7 +382,7 @@ private:
 
 Result<StructuredValue> ProjectionEvidence::document(const NativeObservation & observation, const CoarseGraph & graph) const {
     if (!observation.measurements) return invalid_value("projection evidence requires interpreted boundary measurements");
-    if (events.size() != graph.events.size() || work.size() != graph.work.size())
+    if (events.size() != graph.events().size() || work.size() != graph.work().size())
         return std::unexpected(Diagnostic{ErrorCode::internal, "/evidence", "projection evidence differs from graph identities"});
     const auto & measurements = *observation.measurements;
     auto event_records = StructuredValue::array();
@@ -402,7 +403,7 @@ Result<StructuredValue> ProjectionEvidence::document(const NativeObservation & o
                                  {"time_ns", *time ? StructuredValue(**time) : StructuredValue(nullptr)},
                                  {"anchors", std::move(anchors)}});
     }
-    constexpr std::string_view rule_names[] = {"atomic", "host_primitive", "host_repeat", "stream_primitive", "stream_repeat"};
+    constexpr std::array<std::string_view, 5> rule_names {"atomic", "host_primitive", "host_repeat", "stream_primitive", "stream_repeat"};
     for (const auto & item : work) {
         const auto work_id = work_records.size();
         auto ranges = StructuredValue::array();
@@ -416,7 +417,7 @@ Result<StructuredValue> ProjectionEvidence::document(const NativeObservation & o
         auto release = StructuredValue::array();
         for (const auto & anchor : item.release) release.push_back({{"span", observation.spans.at(anchor.span).id}, {"order", anchor.order}});
         work_records.push_back({{"work_id", wire_ordinal(work_id)}, {"ranges", std::move(ranges)},
-            {"rule", rule_names[static_cast<std::size_t>(item.rule)]}, {"repeat_count", graph.work[work_id].repeat_count.value()},
+            {"rule", rule_names[static_cast<std::size_t>(item.rule)]}, {"repeat_count", graph.work()[work_id].repeat_count.value()},
             {"submission_sources", std::move(release)}});
     }
     return StructuredValue{{"clock", measurements.clock},
@@ -455,7 +456,11 @@ Result<ProjectedGraph> CoarseProjection::project(NativeObservation observation, 
     for (const auto & dependency : observation.dependencies) {
         const auto source = projection.event(dependency.source);
         const auto target = projection.event(dependency.target);
-        if (source != target) graph.edges.push_back({ source, target, dependency.kind });
+        if (source == target) {
+            if (dependency.kind == Relation::Order && dependency.source != dependency.target) continue;
+            return std::unexpected(Diagnostic{ErrorCode::cycle, "/dependencies", "projected dependency is a self-cycle"});
+        }
+        graph.edges.push_back({ source, target, dependency.kind });
     }
 
     for (auto & resource : observation.resources) graph.resources.push_back(std::move(resource.descriptor));

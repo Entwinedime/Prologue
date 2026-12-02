@@ -1,6 +1,7 @@
 #include "core/templates/member_map.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <string_view>
@@ -101,8 +102,10 @@ Result<MapMembers> MapMembers::read(const StructuredValue & source) {
     const auto body_cursor = root.field("body");
     const auto alternatives = body_cursor->as<Array>();
     if (!alternatives) return std::unexpected(alternatives.error());
-    if (result.row_prefix_ == result.index_ || (**alternatives).empty())
-        return std::unexpected(Diagnostic{ErrorCode::invalid_value, "/map_members", "member map requires distinct slots and at least one branch"});
+    if (result.row_prefix_ == result.index_ || result.index_.starts_with(result.row_prefix_ + '.') ||
+        result.row_prefix_.starts_with(result.index_ + '.'))
+        return invalid_value("member and index binding namespaces overlap", "/map_members/index_slot");
+    if ((**alternatives).empty()) return invalid_value("member map requires at least one branch", "/map_members/body");
     result.row_prefix_ += '.';
 
     const auto column_specs = root.field("results")->as<Object>();
@@ -152,10 +155,10 @@ Result<MapMembers> MapMembers::read(const StructuredValue & source) {
     const auto reducer_cursor = root.field("reductions");
     const auto specs = reducer_cursor->as<Object>();
     if (!specs) return std::unexpected(specs.error());
-    constexpr std::pair<std::string_view, Reduction> modes[]{
+    constexpr std::array<std::pair<std::string_view, Reduction>, 6> modes{{
         {"count", Reduction::count}, {"sum", Reduction::sum}, {"min", Reduction::minimum},
         {"max", Reduction::maximum}, {"all", Reduction::all}, {"any", Reduction::any},
-    };
+    }};
     for (const auto & [name, spec] : **specs) {
         const JsonCursor cursor(spec, append_json_pointer(reducer_cursor->pointer(), name));
         const auto keys = fields(cursor, {"op", "result"});
@@ -248,8 +251,11 @@ Result<MemberExpansion> MapMembers::expand(const StructuredValue & work) const {
     for (std::size_t index = 0; index < members->size(); ++index) {
         Parameters parameters{{index_, static_cast<std::int64_t>(index)}};
         for (const auto & [name, value] : (*members)[index].members()) {
-            if (const auto * integer = std::get_if<std::int64_t>(&value.value)) parameters.emplace(row_prefix_ + name, *integer);
-            else if (const auto * boolean = std::get_if<bool>(&value.value)) parameters.emplace(row_prefix_ + name, *boolean);
+            std::optional<std::int64_t> binding;
+            if (const auto * integer = std::get_if<std::int64_t>(&value.value)) binding = *integer;
+            else if (const auto * boolean = std::get_if<bool>(&value.value)) binding = *boolean;
+            if (binding && !parameters.emplace(row_prefix_ + name, *binding).second)
+                return invalid_value("member binding duplicates the index binding", "/map_members/index_slot");
         }
         const auto chosen = choose(parameters);
         if (!chosen) return std::unexpected(chosen.error());

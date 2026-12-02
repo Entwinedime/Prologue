@@ -1,332 +1,306 @@
-"""Own one prediction process and its isolated core/control lifecycle."""
+"""Submit a prediction to the resident native engine with an isolated Worker broker."""
 
 import math
 import os
 import subprocess
 import time
-from contextlib import ExitStack
-from dataclasses import replace
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from select import select
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from prologue.common.io import MAX_JSON_BYTES, DigestDomain, content_id, decode_json, encode_json, read_json, write_json
+from prologue.common.control_peer import ManagementOp, ResidentClient
+from prologue.common.diagnostic import ContractError, ErrorCode
+from prologue.common.io import DigestDomain, content_id, decode_json, read_json, write_json
 from prologue.host.runtime.docker import (
     STARTUP_TIMEOUT,
     TERM_GRACE,
     DockerImage,
     OwnedContainers,
-    container_deadline,
     finish_container,
     start_container,
 )
-from prologue.host.runtime.limits import OperationLimit
+from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, ram_scratch_root
 from prologue.host.runtime.native import NativeEngineRunner
 from prologue.host.workflow.options import PredictionOptions
 
+_COST_DIAGNOSTICS = frozenset({ErrorCode.UNMODELED, ErrorCode.OUTSIDE_SAMPLE_RANGES})
+_MAX_I64 = (1 << 63) - 1
 
-class PredictionProcess:
-    """Run the native control peer and the C++ engine under one deadline."""
 
+class PredictionSession(ExitStack):
+    """Own a resident engine and the compatible Broker for one prediction worker."""
+
+    def __init__(self, container_ledger: Path | None = None) -> None:
+        super().__init__()
+        self.container_ledger = container_ledger
+        self.engine_resources = ExitStack()
+        self.broker_resources = ExitStack()
+        self.callback(self.retire_broker)
+        self.callback(self.engine_resources.close)
+        self.engine: subprocess.Popen | None = None
+        self.client: ResidentClient | None = None
+        self.binary: Path | None = None
+        self.broker: Path | None = None
+        self.broker_key: tuple[str, tuple[str, ...], bool] | None = None
+        self.broker_output: Path | None = None
+
+    def retire_broker(self) -> None:
+        self.broker = None
+        self.broker_key = None
+        self.broker_output = None
+        self.broker_resources.close()
+
+    def connect(self, prediction: "ResidentPrediction", output: Path, deadline: float) -> ResidentClient:
+        binary = prediction.arguments.binary
+        if (self.engine is not None and self.engine.poll() is None and self.client is not None
+                and self.client.connected and self.binary == binary):
+            return self.client
+        self.engine_resources.close()
+        self.retire_broker()
+        self.engine, self.client = None, None
+        with ExitStack() as resources:
+            scratch = ram_scratch_root() if prediction.zero_quota else None
+            directory = Path(resources.enter_context(TemporaryDirectory(dir=scratch, prefix="plg-")))
+            socket_path = directory / "engine.sock"
+            runner = NativeEngineRunner(binary, remaining(deadline))
+            engine = resources.enter_context(runner.start(
+                "serve", "--socket", socket_path, cached=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=prediction.log(resources, output, "core"),
+            ))
+            if not select([engine.stdout], [], [], remaining(deadline))[0]:
+                raise TimeoutError("resident engine startup timed out")
+            if engine.stdout.readline(6) != b"ready\n":
+                raise RuntimeError("resident engine exited before opening its management socket")
+            client = resources.enter_context(
+                ResidentClient.connect(socket_path, runner.sha256, timeout=remaining(deadline)),
+            )
+            resources.callback(self.shutdown, client, engine)
+            self.engine_resources.enter_context(resources.pop_all())
+        self.engine, self.client, self.binary = engine, client, binary
+        return client
+
+    @staticmethod
+    def shutdown(client: ResidentClient, engine: subprocess.Popen) -> None:
+        with suppress(TimeoutError, subprocess.TimeoutExpired, ContractError, OSError, EOFError):
+            client.request(ManagementOp.SHUTDOWN, {}, timeout=0.5)
+            if engine.wait(timeout=1):
+                raise RuntimeError("resident engine exited with an error")
+
+    def worker(self, prediction: "ResidentPrediction", output: Path, deadline: float, *, persistent: bool) -> Path:
+        image = DockerImage.inspect(prediction.arguments.control_image, timeout=remaining(deadline))
+        image_id = prediction.task.require_control(image)
+        control_command = tuple(prediction.task.control_command)
+        key = (image_id, control_command, prediction.zero_quota)
+        if self.broker is not None and self.broker_key == key:
+            return self.broker
+        self.retire_broker()
+        with ExitStack() as resources:
+            root = ram_scratch_root() if prediction.zero_quota else None
+            scratch = Path(resources.enter_context(TemporaryDirectory(dir=root, prefix="plg-")))
+            broker = prediction.start_broker(
+                scratch, output, deadline, resources, image_id=image_id, control_command=control_command,
+                persistent=persistent, ledger=self.container_ledger,
+            )
+            self.broker_resources.enter_context(resources.pop_all())
+        self.broker, self.broker_key, self.broker_output = broker, key, output
+        return broker
+
+
+class ResidentPrediction:
     def __init__(self, arguments: PredictionOptions, release, source, adapter, limit=None) -> None:
         self.arguments = arguments
         self.release = release
         self.limit = limit if limit is not None else OperationLimit()
-
-        self.given_work_ns = source.get("given_work_ns")
-        if "given_work_ns" in source and (
-            type(self.given_work_ns) is not int or not 0 <= self.given_work_ns < 1 << 63 or arguments.execution_inputs
-        ):
-            raise ValueError(
-                "given_work_ns requires nonnegative signed 64-bit nanoseconds and no measured timing input"
-            )
-
-        self.source = {key: value for key, value in source.items() if key != "given_work_ns"}
-        self.task = adapter(self.source, release.templates)
+        self.task = adapter(source, release.templates)
+        self.outcome = None
+        quota = arguments.storage_bytes if arguments.storage_bytes is not None else self.limit.storage_bytes
+        if quota is not None and (type(quota) is not int or not 0 <= quota <= _MAX_I64):
+            raise ValueError("storage_bytes must be a nonnegative int64")
+        self.zero_quota = quota == 0
 
     @staticmethod
-    def recover(output):
+    def recover(output: Path) -> None:
         path = output / "containers.json"
         if path.exists():
             OwnedContainers(read_json(path)).close()
 
     @staticmethod
-    def basis(source, release, adapter):
+    def basis(source, release, adapter) -> str:
         task = adapter(source, release.templates)
         if task.binding is None:
             return content_id(DigestDomain.WORK, ["missing_workers", task.domain])
-
         workers = {content_id(DigestDomain.WORK, domain) for domain in task.execution_domains()}
         costs = {worker: release.cost_identities.get(worker) for worker in workers}
         return content_id(DigestDomain.WORK, [release.templates.program_identity(task.binding), costs])
 
     def gap(self):
         output = self.arguments.output
-        for status, name in (("template_gap", "template-gap.json"), ("cost_gap", "cost-gap.json")):
+        for status, name in (("template_gap", "template-gap.json"), ("cost_diagnostic", "diagnostic.json")):
             evidence = output / name
             if evidence.is_file():
-                detail = read_json(evidence)
-                action = detail.get("invocation", detail)
-                if "native_inputs" not in action and self.task.bind_gap(action, detail["domain"]):
-                    write_json(evidence, detail)
                 return status, evidence
         return None
 
-    def output(self):
+    def output(self) -> Path:
         output = self.arguments.output.resolve()
         if output.is_relative_to(self.release.root):
             raise ValueError("prediction output must be outside the published libraries")
         return output
 
-    def deadline(self):
+    def deadline(self) -> float:
         timeout = self.arguments.timeout
         if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Prediction timeout must be positive")
+            raise ValueError("prediction timeout must be finite and positive")
         self.limit.check()
         return time.monotonic() + timeout
 
-    def document(self):
-        document = self.task.document()
-        if self.given_work_ns is not None:
-            document["given_work_ns"] = self.given_work_ns
-        return document
-
-    def run(self) -> bool:
+    def run(self, session: PredictionSession | None = None) -> bool:
         deadline = self.deadline()
         output = self.output()
-        output.mkdir(parents=True)
+        options = self.arguments
+        if self.zero_quota and options.execution_trace:
+            raise AllowanceExhausted("trace output requires a storage allowance")
+        scratch_root = ram_scratch_root() if self.zero_quota else output
+        if not self.zero_quota:
+            output.mkdir(parents=True)
         if self.task.binding is None:
-            write_json(output / "template-gap.json", self.task.missing_workers(), replace=False)
+            if session is not None:
+                session.retire_broker()
+            self.outcome = {"status": "template_gap", "result": self.task.missing_workers()}
+            if not self.zero_quota:
+                write_json(output / "template-gap.json", self.outcome["result"], replace=False)
             return False
 
-        task = output / ".task.json"
+        persistent = session is not None
+        with ExitStack() as resources:
+            if session is None:
+                session = resources.enter_context(PredictionSession())
+            scratch = Path(resources.enter_context(TemporaryDirectory(dir=scratch_root, prefix="plg-")))
+            task = scratch / "task.json"
+            document = self.task.document()
+            write_json(task, document, replace=False)
+            structure = scratch / "structure"
+            structure.mkdir()
+            binding = self.task.binding
+            for index, source in enumerate(binding.paths):
+                (structure / f"{index}.json").symlink_to(source)
+            if binding.definitions:
+                (structure / "definitions").symlink_to(binding.definitions, target_is_directory=True)
+
+            try:
+                client = session.connect(self, output, deadline)
+                broker = session.worker(self, output, deadline, persistent=persistent)
+                self.simulate(client, self.job_input(task, structure, broker, output), deadline)
+            finally:
+                if self.outcome is None or self.outcome["status"] != "done":
+                    session.retire_broker()
+
+        self.limit.check()
+        if self.outcome["status"] == "done":
+            if not self.zero_quota:
+                print(f"Created {output / 'result.json'}")
+            return True
+        if self.outcome["status"] == "gap" and not self.zero_quota:
+            gaps = self.outcome["result"]["gaps"]
+            evidence = {"status": "structural_gap", "gaps": gaps}
+            for gap in gaps:
+                query = gap["body"]["state_summary"].get("recipe")
+                if query is not None and self.task.bind_gap(query, query["domain"]):
+                    evidence = query
+                    break
+            write_json(output / "template-gap.json", evidence, replace=False)
+        if self.outcome["status"] == "cost_diagnostic" and not self.zero_quota:
+            write_json(output / "diagnostic.json", self.outcome, replace=False)
+        return False
+
+    def simulate(self, client: ResidentClient, inputs: dict, deadline: float) -> None:
+        identity = uuid4().hex
+        future = client.submit(ManagementOp.RUN_JOB, {"job_id": identity, "kind": "simulate", "input": inputs})
         try:
-            write_json(task, self.document(), replace=False)
-            with TemporaryDirectory(dir=output, prefix=".link-") as directory:
-                try:
-                    with self.launch(task, output, Path(directory), deadline) as peers:
-                        peers.wait()
-                except RuntimeError:
-                    if self.gap():
-                        return False
-                    raise
+            self.outcome = future.result(timeout=remaining(deadline))
+        except TimeoutError:
+            with suppress(TimeoutError, ContractError, OSError, EOFError):
+                client.request(ManagementOp.CANCEL_JOB, {"job_id": identity}, timeout=0.5)
+                future.result(timeout=1.0)
+            raise
+        except ContractError as error:
+            if error.code not in _COST_DIAGNOSTICS:
+                raise
+            self.outcome = {"status": "cost_diagnostic", "error": {
+                "code": error.code.value, "pointer": error.pointer, "detail": decode_json(str(error)),
+            }}
 
-            # Both peers must close before the existing standalone result becomes consumable.
-            self.limit.check()
-            if self.arguments.execution_trace:
-                os.link(output / "execution.partial.jsonl", output / "execution.jsonl")
-                (output / "execution.partial.jsonl").unlink()
-            os.link(output / ".result.json", output / "result.json")
-        finally:
-            (output / ".result.json").unlink(missing_ok=True)
-            task.unlink(missing_ok=True)
+    def job_input(self, task: Path, structure: Path, broker: Path, output: Path) -> dict:
+        options = self.arguments
+        if options.execution_inputs is not None:
+            basis = {"mode": "measured", "measured_input_path": str(options.execution_inputs.resolve(strict=True))}
+        elif options.nominal:
+            basis = {"mode": "nominal"}
+        else:
+            if self.release.costs is None:
+                raise ValueError("modeled prediction requires a performance asset in the release")
+            basis = {"mode": "modeled", "performance_path": str(self.release.costs.resolve(strict=True))}
+        storage_bytes = options.storage_bytes
+        if storage_bytes is None:
+            storage_bytes = self.limit.storage_bytes
+        if storage_bytes is None:
+            storage_bytes = _MAX_I64
+        outputs = {} if self.zero_quota else {"result_path": str(output / "result.json")}
+        if options.execution_trace:
+            outputs["trace_path"] = str(output / "execution.jsonl")
+        return {"task_path": str(task), "structure_path": str(structure), "broker_socket": str(broker),
+                "basis": basis, "limits": {"storage_bytes": storage_bytes, "max_same_ns_events": 1_000_000},
+                "scan_gaps": options.scan_gaps, "poll_margins": options.poll_margins, "outputs": outputs}
 
-        print(f"Created {output / 'result.json'}")
-        return True
+    def log(self, resources: ExitStack, output: Path, role: str):
+        return (subprocess.DEVNULL if self.zero_quota
+                else resources.enter_context((output / f"{role}.log").open("x", encoding="utf-8")))
 
-    def launch(self, task, output, link, deadline, *, batch=False):
-        args = self.arguments
-        description = DockerImage.inspect(args.control_image, timeout=remaining(deadline))
-        self.task.require_control(description)
+    def start_broker(self, scratch: Path, output: Path, deadline: float, resources: ExitStack, *,
+                     image_id: str, control_command: tuple[str, ...], persistent: bool,
+                     ledger: Path | None = None) -> Path:
         name = f"prologue-serve-{uuid4().hex}-control"
-        write_json(output / "containers.json", [name], replace=False)
+        owned = OwnedContainers([name])
 
-        soft_timeout = remaining(deadline)
-        control = [
+        def remove_container() -> None:
+            owned.close()
+            if ledger is not None and not self.zero_quota:
+                ledger.unlink(missing_ok=True)
+
+        if not self.zero_quota:
+            write_json(ledger or output / "containers.json", [name], replace=False)
+        resources.callback(remove_container)
+        log = self.log(resources, output, "control")
+        startup_timeout = remaining(deadline)
+        entrypoint, arguments = control_command[0], control_command[1:]
+        if not persistent:
+            entrypoint = "/usr/bin/timeout"
+            arguments = (f"--kill-after={TERM_GRACE:g}s", "--signal=TERM", f"{startup_timeout}s",
+                         *control_command)
+        command = [
             "docker", "create", "--init", "--runtime", "runc", "--network", "none",
-            "--shm-size", "512m", "--name", name, *mount(link, "/link", writable=True),
-            "--entrypoint", "/usr/bin/timeout", description["Id"],
-            f"--kill-after={TERM_GRACE:g}s", "--signal=TERM", f"{soft_timeout}s",
-            *self.task.control_command, "--socket", "/link/control.sock",
+            "--shm-size", "512m", "--name", name, "--user", f"{os.geteuid()}:{os.getegid()}",
+            *(("--log-driver", "none") if self.zero_quota else ()),
+            "-e", "HOME=/tmp", "-e", "TMPDIR=/link", "-e", "PYTHONDONTWRITEBYTECODE=1",
+            "--mount", f"type=bind,src={scratch},dst=/link",
+            "--entrypoint", entrypoint, image_id, *arguments, "--socket", "/link/control.sock",
         ]
-        if batch:
-            control.append("--batch")
-
-        templates = output / "templates"
-        templates.mkdir()
-        binding = self.task.binding
-        for index, source in enumerate(binding.paths):
-            (templates / f"{index}.json").symlink_to(source)
-        if binding.definitions:
-            (templates / "definitions").symlink_to(binding.definitions, target_is_directory=True)
-
-        core = [
-            "serve-batch" if batch else "serve", templates, task,
-            output / ("jobs" if batch else ".result.json"), "--control-socket", link / "control.sock",
-        ]
-        if args.execution_trace:
-            core.extend(("--trace", output / "execution.partial.jsonl"))
-
-        if self.given_work_ns is None:
-            timing = (args.execution_inputs or self.release.costs).resolve(strict=True)
-            core.extend(("--execution-inputs" if args.execution_inputs else "--costs", timing))
-        engine = NativeEngineRunner(args.binary, remaining(deadline))
-        return PredictionPeers(engine, core, control, name, output, link, self.limit, deadline, batch, soft_timeout)
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log, check=True,
+                       timeout=min(STARTUP_TIMEOUT, remaining(deadline)))
+        process = start_container(name, log, stdout=subprocess.DEVNULL)
+        resources.callback(finish_container, name, process)
+        path = scratch / "control.sock"
+        while not path.is_socket():
+            if process.poll() is not None:
+                raise RuntimeError(f"Worker broker exited before listening ({process.returncode})")
+            time.sleep(min(0.01, remaining(deadline)))
+        return path
 
 
-def remaining(deadline):
+def remaining(deadline: float) -> float:
     seconds = deadline - time.monotonic()
     if seconds <= 0:
-        raise TimeoutError("Prediction deadline expired")
+        raise TimeoutError("prediction deadline expired")
     return seconds
-
-
-def mount(source, destination, *, writable=False):
-    return "--mount", f"type=bind,src={source},dst={destination}" + ("" if writable else ",readonly")
-
-
-class PredictionPeers:
-    """Own core and control processes and their private, data-free socket directory."""
-
-    def __init__(self, engine, core, control, name, output, link, limit, deadline, batch, soft_timeout):
-        self.engine, self.core_command, self.control_command = engine, core, control
-        self.name, self.output, self.link = name, output, link
-        self.limit, self.deadline, self.batch = limit, deadline, batch
-        self.resources = ExitStack()
-        self.control = None
-        self.soft_timeout = soft_timeout
-
-    def log(self, role, command):
-        log = self.resources.enter_context((self.output / f"{role}.log").open("x"))
-        log.write(encode_json(list(map(str, command))) + "\n")
-        log.flush()
-        return log
-
-    def __enter__(self):
-        try:
-            log = self.log("control", self.control_command)
-            subprocess.run(
-                self.control_command, stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=STARTUP_TIMEOUT,
-            )
-            self.control = start_container(self.name, log, stdout=subprocess.DEVNULL)
-            self.control_deadline = container_deadline(self.soft_timeout)
-            while not (self.link / "control.sock").is_socket():
-                if self.control.poll() is not None:
-                    raise RuntimeError(f"control exited with {self.control.returncode}; inspect {self.output}")
-                time.sleep(min(0.01, remaining(self.deadline)))
-
-            io = subprocess.PIPE if self.batch else subprocess.DEVNULL
-            self.core = self.resources.enter_context(self.engine.start(
-                *self.core_command, stdin=io, stdout=io,
-                stderr=self.log("core", [self.engine.binary, *self.core_command]),
-            ))
-            if self.batch:
-                self.resources.callback(self.core.stdin.close)
-                self.resources.callback(self.core.stdout.close)
-            return self
-        except BaseException:
-            self.close()
-            raise
-
-    def wait(self):
-        core_code = self.limit.wait(self.core, self.deadline)
-        control_code = self.wait_control()
-        if core_code:
-            raise RuntimeError(f"core exited with {core_code}; inspect {self.output}")
-        if control_code:
-            raise RuntimeError(f"control exited with {control_code}; inspect {self.output}")
-
-    def wait_control(self):
-        code = self.limit.wait(self.control, self.control_deadline)
-        return code
-
-    def job(self, ordinal):
-        self.core.stdin.write(f"{ordinal}\n".encode())
-        self.core.stdin.flush()
-        buffer = bytearray()
-        while b"\n" not in buffer:
-            if not select([self.core.stdout], [], [], remaining(self.deadline))[0]:
-                raise TimeoutError("Timed out waiting for batch result")
-            block = os.read(self.core.stdout.fileno(), 65536)
-            if not block:
-                raise RuntimeError(f"Batch engine exited during workload {ordinal}; inspect {self.output}")
-            buffer.extend(block)
-            if len(buffer) > MAX_JSON_BYTES:
-                raise ValueError("batch response exceeds its byte budget")
-        result = decode_json(buffer)
-        if result["run"] != ordinal:
-            raise RuntimeError("Batch engine returned an out-of-order workload")
-        return result
-
-    def close(self):
-        try:
-            self.resources.close()
-        finally:
-            try:
-                if self.control is not None:
-                    finish_container(self.name, self.control)
-            finally:
-                OwnedContainers([self.name]).close()
-
-    def __exit__(self, *error):
-        self.close()
-
-
-class PredictionSession:
-    """Reuse a single release and deployment across serial, independent workload predictions."""
-
-    def __init__(self, arguments, release, source, adapter):
-        if arguments.execution_inputs or arguments.execution_trace:
-            raise ValueError("A resident prediction session requires autonomous or uniform work timing")
-        self.prediction = PredictionProcess(arguments, release, source, adapter)
-        self.release, self.adapter = release, adapter
-        self.source = source
-        self.resources = ExitStack()
-        self.closed = False
-        self.ordinal = 0
-
-    def __enter__(self):
-        self.deadline = self.prediction.deadline()
-        self.output = self.prediction.output()
-        self.output.mkdir(parents=True)
-        (self.output / "jobs").mkdir()
-        binding = self.prediction.task.binding
-        if binding is None:
-            raise ValueError("A resident prediction session requires a published worker binding")
-
-        program = self.output / "program.json"
-        write_json(program, {"template_sources": binding.headers}, replace=False)
-        try:
-            link = Path(self.resources.enter_context(TemporaryDirectory(dir=self.output, prefix=".link-")))
-            self.peers = self.resources.enter_context(self.prediction.launch(
-                program, self.output, link, self.deadline, batch=True
-            ))
-            return self
-        except BaseException:
-            self.resources.close()
-            raise
-
-    def run(self, workload):
-        if self.closed:
-            raise RuntimeError("Prediction session is closed")
-        output = self.output / "jobs" / str(self.ordinal)
-        job = PredictionProcess(replace(self.prediction.arguments, output=output), self.release,
-                                self.source | {"workload": workload}, self.adapter)
-        document = job.document()
-        del document["template_sources"]
-        write_json(output / "task.json", document, replace=False)
-
-        try:
-            receipt = self.peers.job(self.ordinal)
-        except BaseException:
-            self.closed = True
-            self.resources.close()
-            raise
-
-        self.ordinal += 1
-        write_json(output / "receipt.json", receipt, replace=False)
-        if receipt["status"] == "complete":
-            return output / "result.json"
-        if job.gap():
-            return None
-        raise RuntimeError(receipt["error"])
-
-    def __exit__(self, exception, *_):
-        try:
-            if not self.closed and exception is None:
-                self.peers.core.stdin.close()
-                self.peers.wait()
-        finally:
-            self.closed = True
-            self.resources.close()

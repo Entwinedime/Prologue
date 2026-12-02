@@ -1,6 +1,14 @@
 #include "core/contracts/sha256.hpp"
 
 #include <bit>
+#include <cstring>
+#include <fstream>
+
+#if defined(__linux__) && defined(__aarch64__)
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 namespace prologue {
 namespace {
@@ -16,9 +24,46 @@ constexpr std::array<std::uint32_t, 64> round_constants{
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 
+#if defined(__linux__) && defined(__aarch64__)
+[[gnu::target("+crypto")]]
+void compress_arm(std::array<std::uint32_t, 8> & state, const std::array<std::uint8_t, 64> & block) noexcept {
+    std::array<uint32x4_t, 4> schedule{};
+    for (std::size_t lane = 0; lane < 4; ++lane) {
+        auto bytes = vld1q_u8(block.data() + 16 * lane);
+        if constexpr (std::endian::native == std::endian::little) bytes = vrev32q_u8(bytes);
+        schedule[lane] = vreinterpretq_u32_u8(bytes);
+    }
+    const auto first = vld1q_u32(state.data());
+    const auto second = vld1q_u32(state.data() + 4);
+    auto abcd = first;
+    auto efgh = second;
+    for (std::size_t group = 0; group < 16; ++group) {
+        const auto lane = group % 4;
+        const auto round = vaddq_u32(schedule[lane], vld1q_u32(round_constants.data() + 4 * group));
+        const auto next_abcd = vsha256hq_u32(abcd, efgh, round);
+        efgh = vsha256h2q_u32(efgh, abcd, round);
+        abcd = next_abcd;
+        if (group < 12) {
+            const auto next = vsha256su0q_u32(schedule[lane], schedule[(lane + 1) % 4]);
+            schedule[lane] = vsha256su1q_u32(next, schedule[(lane + 2) % 4], schedule[(lane + 3) % 4]);
+        }
+    }
+    vst1q_u32(state.data(), vaddq_u32(first, abcd));
+    vst1q_u32(state.data() + 4, vaddq_u32(second, efgh));
+}
+#endif
+
 } // namespace
 
 void Sha256::compress() noexcept {
+#if defined(__linux__) && defined(__aarch64__)
+    static const bool has_sha2 = (::getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+    if (has_sha2) {
+        compress_arm(state_, block_);
+        used_ = 0;
+        return;
+    }
+#endif
     std::array<std::uint32_t, 64> words{};
     for (std::size_t i = 0; i < 16; ++i) {
         for (std::size_t j = 0; j < 4; ++j) words[i] = (words[i] << 8) | block_[4 * i + j];
@@ -55,10 +100,14 @@ Result<void> Sha256::update(std::string_view bytes) {
     if (bytes.size() > max_bytes - size_)
         return std::unexpected(Diagnostic{ErrorCode::overflow, "", "SHA-256 bit length exceeds uint64"});
     size_ += bytes.size();
-    for (const auto byte : bytes) {
-        block_[used_++] = static_cast<std::uint8_t>(byte);
-        if (used_ == block_.size()) compress();
+    while (bytes.size() >= block_.size() - used_) {
+        const auto count = block_.size() - used_;
+        std::memcpy(block_.data() + used_, bytes.data(), count);
+        bytes.remove_prefix(count);
+        compress();
     }
+    if (!bytes.empty()) std::memcpy(block_.data() + used_, bytes.data(), bytes.size());
+    used_ += bytes.size();
     return {};
 }
 
@@ -85,12 +134,27 @@ Result<Sha256::Digest> Sha256::finalize() {
 Result<std::string> sha256(std::string_view bytes) {
     Sha256 hash;
     if (auto updated = hash.update(bytes); !updated) return std::unexpected(std::move(updated.error()));
-    const auto digest = hash.finalize();
-    if (!digest) return std::unexpected(digest.error());
+    return hash.finalize().transform(sha256_hex);
+}
+
+Result<std::string> sha256_file(const std::filesystem::path & path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot open " + path.string()});
+    Sha256 hash;
+    std::array<char, 16384> buffer;
+    while (file.read(buffer.data(), buffer.size()) || file.gcount() != 0) {
+        if (auto updated = hash.update({buffer.data(), static_cast<std::size_t>(file.gcount())}); !updated)
+            return std::unexpected(std::move(updated.error()));
+    }
+    if (file.bad() || !file.eof()) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot read " + path.string()});
+    return hash.finalize().transform(sha256_hex);
+}
+
+std::string sha256_hex(const Sha256::Digest & digest) {
     constexpr std::string_view hex = "0123456789abcdef";
     std::string result;
-    result.reserve(2 * digest->size());
-    for (const auto byte : *digest) {
+    result.reserve(2 * digest.size());
+    for (const auto byte : digest) {
         result += hex[byte >> 4];
         result += hex[byte & 15];
     }

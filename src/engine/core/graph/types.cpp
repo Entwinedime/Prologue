@@ -174,6 +174,8 @@ Result<std::shared_ptr<const TensorCopy>> TensorCopy::read(const StructuredValue
     const auto found = work.find("copy");
     if (!found) return std::shared_ptr<const TensorCopy>{};
     const JsonCursor cursor(*found, "/copy");
+    if (auto known = cursor.require_fields({"operand", "tensor", "element_bytes", "caller", "implementation", "direction"}); !known)
+        return std::unexpected(known.error());
     auto result = [&]() -> Result<TensorCopy> {
         auto decoded_operand = cursor.read<std::string>("operand");
         if (!decoded_operand) return std::unexpected(std::move(decoded_operand.error()));
@@ -394,6 +396,7 @@ StructuredValue ScopeInfo::document() const {
 
 Result<PeerRows> PeerRows::read(const StructuredValue & source) {
     const JsonCursor cursor(source);
+    if (auto known = cursor.require_fields({"send", "receive"}); !known) return std::unexpected(known.error());
     auto decoded_send = cursor.read<std::vector<std::int64_t>>("send");
     if (!decoded_send) return std::unexpected(std::move(decoded_send.error()));
     auto decoded_receive = cursor.read<std::vector<std::int64_t>>("receive");
@@ -407,7 +410,9 @@ StructuredValue PeerRows::document() const {
 
 Result<CommunicationGroup> CommunicationGroup::read(const StructuredValue & source) {
     const JsonCursor cursor(source, "/communication");
-    if (!source.is_object()) return invalid_value("communication must be an object", "/communication");
+    if (auto known = cursor.require_fields({"channel", "operation", "members", "required", "rank", "order",
+                                            "agreements", "ordered_service", "peer_rows"}); !known)
+        return std::unexpected(known.error());
     for (const auto name : {"channel", "operation", "members", "required", "rank", "order"}) {
         const auto * field = source.find(name);
         if (!field || field->is_null()) return invalid_value("missing communication field", append_json_pointer("/communication", name));
@@ -431,8 +436,10 @@ Result<CommunicationGroup> CommunicationGroup::read(const StructuredValue & sour
     if (!result) return result;
     if (const auto * fields = source.find("agreements")) {
         if (!fields->is_array()) return invalid_value("expected an array", "/communication/agreements");
-        for (const auto & field : fields->elements()) {
-            const JsonCursor agreement(field, "/communication/agreements");
+        for (std::size_t index = 0; index < fields->size(); ++index) {
+            const JsonCursor agreement(fields->at(index), "/communication/agreements/" + std::to_string(index));
+            if (auto known = agreement.require_fields({"port", "direction", "shape"}); !known)
+                return std::unexpected(known.error());
             auto parsed = [&]() -> Result<PayloadAgreement> {
                 auto decoded_port = agreement.read<std::string>("port");
                 if (!decoded_port) return std::unexpected(std::move(decoded_port.error()));

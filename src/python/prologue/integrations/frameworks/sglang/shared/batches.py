@@ -1,7 +1,5 @@
 """Observe request ingress and bind native batch and request state."""
 
-from __future__ import annotations
-
 import importlib
 import time
 from collections import defaultdict
@@ -209,7 +207,6 @@ class DecisionClocks:
 
 class BatchOperands:
     queues = ("running", "previous", "waiting", "chunked")
-    replay_phases = {"prefill", "decode", "mixed", "scheduler"}
 
     @classmethod
     def queue_input(cls, query):
@@ -262,11 +259,6 @@ class BatchOperands:
         if action == "segment":
             owners.add(condition.get("owner"))
 
-        # A call inside selection owns local operands, but its preparation can depend on all live queues.
-        if "selection" in owners and query.get("preparation", {}).get("replay"):
-            if queues := cls.queue_input(query):
-                return cls.queue_cut(queues)
-
         # Cache bookkeeping may own only one request. Recreate its enclosing batch from the result entry.
         if not members and "result" in owners:
             result = next((parent for parent in reversed(callers) if parent["owner"] == "result"), None)
@@ -314,13 +306,9 @@ class BatchOperands:
                 "output_tokens": content.requests[identity]["output_tokens"],
             }
 
-        phase, members = cut
+        _, members = cut
         expected = {member["id"]: request(member["id"]) for member in members}
-        native = {"configuration": instance.configuration.values, "requests": list(expected.values())}
-        if phase in cls.replay_phases and (replay := query.get("preparation", {}).get("replay")):
-            native["prior_requests"] = [request(identity) for identity, _ in replay["admissions"]
-                                        if identity not in expected]
-        query["native_inputs"] = native
+        query["native_inputs"] = {"configuration": instance.configuration.values, "requests": list(expected.values())}
         return True
 
 

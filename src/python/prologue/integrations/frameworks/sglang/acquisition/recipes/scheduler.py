@@ -210,22 +210,13 @@ class LocalSchedulerBatch(LocalRule):
 
     @staticmethod
     def supports(query):
-        cut = BatchOperands.cut(query)
-        if cut is None or not WorkerDomain.dense_worker(query["domain"]):
-            return False
-
-        # Stateful scheduling cuts (cache, chunking, mixed batches) rely on native replay, never synthetic seeding.
-        impl = query["domain"]["implementation"]
-        stateful = not impl["cache"]["disabled"] or any(impl["scheduling"].values())
-        return not stateful or bool(query.get("preparation", {}).get("replay"))
+        return BatchOperands.cut(query) is not None and WorkerDomain.dense_worker(query["domain"])
 
     @staticmethod
     def session_key(query, deployment):
         cut = BatchOperands.cut(query)
         phase = cut[0] if cut else None
-        queues = query.get("preparation") if phase in BatchOperands.replay_phases else None
-        if queues is None and phase == "scheduler":
-            queues = BatchOperands.queue_input(query)
+        queues = BatchOperands.queue_input(query) if phase == "scheduler" else None
 
         separate = query.get("context", {}).get("right", []) if phase == "selection" else []
         if phase == "scheduler" and queues is not None:
@@ -277,14 +268,10 @@ class LocalSchedulerBatch(LocalRule):
             raise ValueError("supplied native configuration differs from the requested worker")
 
         values, rows = configuration.values, inputs["requests"]
-        replay = queues.get("replay") if queues is not None else None
-        if replay is None and (values["prefix_cache"] or values["prefill_chunk_tokens"] or values["mixed_batches"]):
-            raise EvidenceGap("requires_native_replay", required="scheduler_preparation_replay")
-
-        prefix = [] if replay is not None else cls.priming(phase, members, separate, rows)
-        batch = {"cut": "model" if model else "host", "phase": phase, "requests": rows, "priming": prefix}
-        if replay is not None:
-            batch["replay"] = {**replay, "prior_requests": inputs["prior_requests"]}
+        if values["prefix_cache"] or values["prefill_chunk_tokens"] or values["mixed_batches"]:
+            raise EvidenceGap("scheduler_history_required", required="independent_scheduler_state")
+        batch = {"cut": "model" if model else "host", "phase": phase, "requests": rows,
+                 "priming": cls.priming(phase, members, separate, rows)}
         if phase == "scheduler":
             batch["waiting"] = [m["id"] for m in queues["waiting"]]
 

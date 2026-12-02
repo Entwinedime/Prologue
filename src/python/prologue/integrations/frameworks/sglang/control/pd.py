@@ -106,10 +106,12 @@ class NativePdBackend:
         self.failures = {}
 
     def exchange(self, deliveries=(), *, completion=None):
-        for packet in self.scheduler.peer.exchange(
-            "messages", {"deliveries": list(deliveries), "completion": completion}
-        ):
+        epoch = self.scheduler.world_epoch
+        packets = [{**packet, "value": {**packet["value"], "world_epoch": epoch}} for packet in deliveries]
+        for packet in self.scheduler.peer.exchange("messages", {"deliveries": packets, "completion": completion}):
             source, value = packet["source"], packet["value"]
+            if value.get("world_epoch") != epoch:
+                raise ValueError("PD message belongs to a retired Worker epoch")
             if source not in self.topology.peers and source != self.local:
                 raise ValueError("PD message came from a worker outside its native transfer topology")
 
@@ -254,6 +256,9 @@ class NativeKvManager(BaseKVManager):
 
 
 class NativeKvPolling:
+    def poll_transition(self) -> str:
+        return "kv_success"
+
     def packet(self, target, kind, **fields):
         return {"target": target, "value": {"kind": kind, "room": self.bootstrap_room, **fields}}
 
@@ -263,7 +268,9 @@ class NativeKvPolling:
             self.poll_state = self._poll()
             return self.poll_state
 
-        with calls.read("transport", self.poll, calls.request_work(self._prologue_request)) as query:
+        work = calls.request_work(self._prologue_request)
+        work["pd_transition"] = self.poll_transition()
+        with calls.read("transport", self.poll, work) as query:
             self.poll_state = self._poll()
 
             # Record only the state actually read, not unrelated deliveries collected in the same inbox drain.
@@ -286,6 +293,9 @@ class NativeKvSender(NativeKvPolling, MooncakeKVSender):
         self.signals = set()
         self.poll_state = None
         self.backend.senders[bootstrap_room] = self
+
+    def poll_transition(self) -> str:
+        return "kv_ready" if self.aux_index is None else "kv_success"
 
     def _poll(self):
         if self.backend.failed(self.bootstrap_room):

@@ -1,6 +1,7 @@
 #include "core/contracts/json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cmath>
@@ -124,9 +125,9 @@ void canonical_real(std::string & out, double number) {
         return;
     }
     if (number < 0) out += '-';
-    char bytes[64];
-    const auto result = std::to_chars(bytes, bytes + sizeof(bytes), std::abs(number), std::chars_format::scientific);
-    const std::string_view shortest(bytes, result.ptr);
+    std::array<char, 64> bytes{};
+    const auto result = std::to_chars(bytes.data(), bytes.data() + bytes.size(), std::abs(number), std::chars_format::scientific);
+    const std::string_view shortest(bytes.data(), result.ptr);
     const auto marker = shortest.find('e');
     std::string digits(shortest.substr(0, marker));
     if (const auto dot = digits.find('.'); dot != digits.npos) digits.erase(dot, 1);
@@ -175,9 +176,9 @@ Result<void> encode(std::string & out, const StructuredValue & value, bool canon
                 return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "nonfinite JSON number"});
             if (canonical) canonical_real(out, item);
             else {
-                char bytes[64];
-                const auto result = std::to_chars(bytes, bytes + sizeof(bytes), item, std::chars_format::general);
-                const std::string_view token(bytes, result.ptr);
+                std::array<char, 64> bytes{};
+                const auto result = std::to_chars(bytes.data(), bytes.data() + bytes.size(), item, std::chars_format::general);
+                const std::string_view token(bytes.data(), result.ptr);
                 out += token;
                 if (token.find_first_of(".eE") == token.npos) out += ".0";
             }
@@ -222,7 +223,7 @@ bool digest_shape(std::string_view digest) {
 }
 
 bool release_preimage(const StructuredValue & value) {
-    constexpr std::string_view digest_fields[] = {"structure_id", "performance_id", "sglang_contract_digest",
+    constexpr std::array<std::string_view, 5> digest_fields {"structure_id", "performance_id", "sglang_contract_digest",
                                                    "cost_families_digest", "engine_binary_digest"};
     if (!value.is_object() || value.size() != std::size(digest_fields) + 2) return false;
     const auto * revision = value.find("abi_revision");
@@ -254,6 +255,11 @@ StructuredValue::StructuredValue(std::initializer_list<SortedObject::value_type>
     }
 }
 
+std::string StructuredValue::diagnostic_text() const {
+    auto text = wire_json(*this);
+    return text ? *std::move(text) : std::string{};
+}
+
 void StructuredValue::push_back(StructuredValue item) {
     elements().push_back(std::move(item));
 }
@@ -277,7 +283,8 @@ bool StructuredValue::operator<(const StructuredValue & other) const {
     }, value);
 }
 
-Result<JsonDocument> JsonDocument::parse(std::string_view input) {
+Result<JsonDocument> JsonDocument::parse(std::string_view input, std::int64_t * root_request_id) {
+    if (root_request_id) *root_request_id = 0;
     if (input.size() > max_json_bytes)
         return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds byte budget"});
     yyjson_read_err error{};
@@ -286,32 +293,59 @@ Result<JsonDocument> JsonDocument::parse(std::string_view input) {
         yyjson_doc_free);
     if (!document)
         return std::unexpected(Diagnostic{ErrorCode::invalid_json, "", std::string(error.msg) + " at byte " + std::to_string(error.pos)});
+    auto * node = yyjson_doc_get_root(document.get());
+    if (root_request_id && yyjson_is_obj(node)) {
+        auto fields = yyjson_obj_iter_with(node);
+        bool seen = false;
+        for (auto * key = yyjson_obj_iter_next(&fields); key; key = yyjson_obj_iter_next(&fields)) {
+            if (std::string_view(yyjson_get_str(key), yyjson_get_len(key)) != "id") continue;
+            auto * id = yyjson_obj_iter_get_val(key);
+            if (seen || !yyjson_is_raw(id)) {
+                *root_request_id = 0;
+                break;
+            }
+            seen = true;
+            const auto * begin = yyjson_get_raw(id);
+            const auto * end = begin + yyjson_get_len(id);
+            std::int64_t value{};
+            const auto parsed = std::from_chars(begin, end, value);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && value > 0) *root_request_id = value;
+        }
+    }
     std::size_t remaining = max_json_nodes;
-    auto root = decode(yyjson_doc_get_root(document.get()), "", 0, remaining);
+    auto root = decode(node, "", 0, remaining);
     if (!root) return std::unexpected(std::move(root.error()));
     return JsonDocument(std::move(*root));
 }
 
-Result<JsonDocument> JsonDocument::read(const std::filesystem::path & path) {
+Result<std::string> read_json_bytes(const std::filesystem::path & path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot open JSON " + path.string()});
     std::string bytes;
-    char buffer[8192];
-    while (stream.read(buffer, sizeof(buffer)) || stream.gcount()) {
-        bytes.append(buffer, static_cast<std::size_t>(stream.gcount()));
+    std::array<char, 8192> buffer{};
+    while (stream.read(buffer.data(), buffer.size()) || stream.gcount()) {
+        bytes.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
         if (bytes.size() > max_json_bytes)
             return std::unexpected(Diagnostic{ErrorCode::limit, "", "JSON exceeds byte budget: " + path.string()});
     }
     if (stream.bad()) return std::unexpected(Diagnostic{ErrorCode::io, "", "cannot read JSON " + path.string()});
-    return parse(bytes);
+    return bytes;
+}
+
+Result<JsonDocument> JsonDocument::read(const std::filesystem::path & path) {
+    return read_json_bytes(path).and_then([](const std::string & bytes) { return parse(bytes); });
 }
 
 const StructuredValue & root_view(const JsonDocument & document) noexcept { return *document.root_; }
 Result<std::string> wire_json(const StructuredValue & value) { return serialize(value, false); }
 Result<std::string> canonical_utf8(const StructuredValue & value) { return serialize(value, true); }
 
+StructuredValue diagnostic_document(const Diagnostic & diagnostic) {
+    return {{"code", error_name(diagnostic.code())}, {"pointer", diagnostic.pointer()}, {"detail", diagnostic.detail()}};
+}
+
 Result<std::string> content_id(DigestDomain domain, const StructuredValue & value) {
-    constexpr std::string_view names[] = {"template", "template-frame", "interface", "layout", "action", "primitive",
+    constexpr std::array<std::string_view, 11> names {"template", "template-frame", "interface", "layout", "action", "primitive",
                                           "work", "manifest", "release", "build-step", "shared"};
     const auto index = static_cast<std::size_t>(domain);
     if (index >= std::size(names)) return std::unexpected(Diagnostic{ErrorCode::invalid_value, "", "unknown digest domain"});

@@ -18,6 +18,7 @@ Result<NativeOrder> order(const JsonCursor & coordinate) {
 }
 
 Result<NativeAnchor> anchor(const JsonCursor & source, const WireIds & span_ids, const std::vector<NativeSpan> & spans) {
+    if (auto known = source.require_fields({"span", "order"}); !known) return std::unexpected(known.error());
     auto result = [&]() -> Result<NativeAnchor> {
         auto decoded_span = span_ids.resolve(source, "span");
         if (!decoded_span) return std::unexpected(std::move(decoded_span.error()));
@@ -39,10 +40,12 @@ Result<void> read_accesses(const JsonCursor & scope, std::string_view name, cons
     const auto rows = scope.as<StructuredValue::Array>(name);
     if (!rows) return std::unexpected(rows.error());
     const auto endpoint = [&](const JsonCursor & field) { return anchor(field, span_ids, spans); };
-    for (const auto & value : **rows) {
-        const JsonCursor row(value, append_json_pointer(scope.pointer(), name));
+    const auto pointer = append_json_pointer(scope.pointer(), name);
+    for (std::size_t index = 0; index < (**rows).size(); ++index) {
+        const auto & value = (**rows)[index];
+        const JsonCursor row(value, append_json_pointer(pointer, std::to_string(index)));
         auto parsed = [&]() -> Result<NativeAccess> {
-            auto decoded_value = Access::read(value);
+            auto decoded_value = Access::read(row);
             if (!decoded_value) return std::unexpected(std::move(decoded_value.error()));
             auto decoded_start = row.field("start").and_then(endpoint);
             if (!decoded_start) return std::unexpected(std::move(decoded_start.error()));
@@ -112,7 +115,8 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
     if (!result.environment.is_object()) return invalid_value("observation environment must be an object");
 
     for (const auto * declaration : resource_ids->rows()) {
-        const JsonCursor row(*declaration, "/resources");
+        const auto row = resource_ids->row(*declaration);
+        if (auto known = row.require_fields({"id", "kind", "role", "serial", "rank", "identity", "binding", "observed", "payload"}); !known) return std::unexpected(known.error());
         auto observed = [&]() -> Result<NativeResource> {
             auto decoded_declaration = Resource::read(*declaration);
             if (!decoded_declaration) return std::unexpected(std::move(decoded_declaration.error()));
@@ -143,7 +147,10 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
     }
 
     for (const auto * declaration : scope_ids->rows()) {
-        const JsonCursor scope(*declaration, "/scopes");
+        const auto scope = scope_ids->row(*declaration);
+        if (auto known = scope.require_fields({"id", "parent", "role", "site", "implementation", "parameters",
+                                             "constants", "arguments", "work", "bindings", "guards", "state_slots",
+                                             "row_call", "ports", "kv_accesses", "slot_accesses", "communication"}); !known) return std::unexpected(known.error());
         auto info = ScopeInfo::read(*declaration);
         if (!info) return std::unexpected(std::move(info.error()));
         if (info->parent) {
@@ -166,10 +173,9 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
     if (result.scopes.empty()) return invalid_value("observation requires a window root scope");
 
     for (const auto * declaration : span_ids->rows()) {
-        if (auto checked = require_fields(declaration->members(), {"id", "scope", "resource", "kind", "begin", "end", "protocol_operand",
-                                         "copy", "operand_bytes", "work_point"}, "/spans"); !checked)
-            return std::unexpected(std::move(checked.error()));
-        const JsonCursor span(*declaration, "/spans");
+        const auto span = span_ids->row(*declaration);
+        if (auto known = span.require_fields({"id", "scope", "resource", "kind", "begin", "end", "protocol_operand",
+                                              "copy", "operand_bytes", "work_point"}); !known) return std::unexpected(known.error());
         auto region = [&]() -> Result<NativeSpan> {
             auto decoded_scope = scope_ids->resolve(span, "scope");
             if (!decoded_scope) return std::unexpected(std::move(decoded_scope.error()));
@@ -213,16 +219,21 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
     const auto endpoint = [&](const JsonCursor & field) { return anchor(field, *span_ids, result.spans); };
     std::size_t identity = 0;
     for (const auto * declaration : scope_ids->rows()) {
-        const JsonCursor scope(*declaration, "/scopes");
+        const auto scope = scope_ids->row(*declaration);
         auto & destination = result.scopes[identity++];
         if (auto checked = read_accesses(scope, "kv_accesses", *span_ids, result.spans, destination.kv_accesses); !checked)
             return std::unexpected(std::move(checked.error()));
         if (auto checked = read_accesses(scope, "slot_accesses", *span_ids, result.spans, destination.slot_accesses); !checked)
             return std::unexpected(std::move(checked.error()));
-        const auto ports = scope.as<StructuredValue::Array>("ports");
+        const auto port_rows = scope.field("ports");
+        if (!port_rows) return std::unexpected(port_rows.error());
+        const auto ports = port_rows->as<StructuredValue::Array>();
         if (!ports) return std::unexpected(ports.error());
-        for (const auto & value : **ports) {
-            const JsonCursor port(value, "/scopes/ports");
+        for (std::size_t index = 0; index < (**ports).size(); ++index) {
+            const auto port = *port_rows->element(index);
+            const auto & value = port.value();
+            if (auto known = port.require_fields({"name", "direction", "use", "relation", "at",
+                                                 "tensor", "wait", "rendezvous", "signal"}); !known) return std::unexpected(known.error());
             auto observed = [&]() -> Result<NativePort> {
                 auto decoded_name = port.read<std::string>("name");
                 if (!decoded_name) return std::unexpected(std::move(decoded_name.error()));
@@ -240,18 +251,22 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
             if (!observed) return std::unexpected(std::move(observed.error()));
             if (observed->name.empty()) return invalid_value("scope port name must not be empty");
             if (const auto * tensor = value.find("tensor"); tensor && !tensor->is_null()) {
+                const JsonCursor tensor_row(*tensor, append_json_pointer(port.pointer(), "tensor"));
+                if (auto known = tensor_row.require_fields({"value", "storage", "version", "dtype", "shape",
+                                                           "shape_rule", "writer", "allocation", "buffer", "packing"}); !known) return std::unexpected(known.error());
                 auto parsed = TensorObservation::read(*tensor, destination.info);
                 if (!parsed) return std::unexpected(std::move(parsed.error()));
                 for (const auto & [name, binding] : {std::pair{"writer", &parsed->writer}, std::pair{"allocation", &parsed->allocation}}) {
                     if (!*binding) continue;
-                    const auto owner = scope_ids->resolve(JsonCursor(*tensor, "/scopes/ports/tensor"), name);
+                    const auto owner = scope_ids->resolve(tensor_row, name);
                     if (!owner) return std::unexpected(owner.error());
                     *binding = *owner;
                 }
                 observed->tensor = *std::move(parsed);
             }
             if (const auto * wait_value = value.find("wait")) {
-                const JsonCursor wait(*wait_value, "/scopes/ports/wait");
+                const JsonCursor wait(*wait_value, append_json_pointer(port.pointer(), "wait"));
+                if (auto known = wait.require_fields({"resource", "begin"}); !known) return std::unexpected(known.error());
                 const auto parsed = [&]() -> Result<StreamWait<NativeAnchor>> {
                     auto decoded_resource = resource_ids->resolve(wait, "resource");
                     if (!decoded_resource) return std::unexpected(std::move(decoded_resource.error()));
@@ -278,8 +293,9 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
 
     const auto dependencies = cursor.as<StructuredValue::Array>("dependencies");
     if (!dependencies) return std::unexpected(dependencies.error());
-    for (const auto & value : **dependencies) {
-        const JsonCursor row(value, "/dependencies");
+    for (std::size_t index = 0; index < (**dependencies).size(); ++index) {
+        const JsonCursor row((**dependencies)[index], "/dependencies/" + std::to_string(index));
+        if (auto known = row.require_fields({"source", "target", "kind"}); !known) return std::unexpected(known.error());
         const auto parsed = [&]() -> Result<NativeDependency> {
             auto decoded_source = row.field("source").and_then(endpoint);
             if (!decoded_source) return std::unexpected(std::move(decoded_source.error()));
@@ -294,6 +310,7 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
     }
     if (const auto * measured = source.find("measurements")) {
         const JsonCursor measurement(*measured, "/measurements");
+        if (auto known = measurement.require_fields({"window_ns", "clock", "coordinates"}); !known) return std::unexpected(known.error());
         const auto window = measurement.field("window_ns");
         if (!window) return std::unexpected(window.error());
         if (!window->value().is_array() || window->value().size() != 2)
@@ -314,8 +331,9 @@ Result<NativeObservation> NativeObservation::read(const StructuredValue & source
         clocks->coordinates.resize(result.resources.size());
         const auto points = measurement.as<StructuredValue::Array>("coordinates");
         if (!points) return std::unexpected(points.error());
-        for (const auto & value : **points) {
-            const JsonCursor point(value, "/measurements/coordinates");
+        for (std::size_t index = 0; index < (**points).size(); ++index) {
+            const JsonCursor point((**points)[index], "/measurements/coordinates/" + std::to_string(index));
+            if (auto known = point.require_fields({"resource", "order", "time_ns"}); !known) return std::unexpected(known.error());
             const auto resource = resource_ids->resolve(point, "resource");
             if (!resource) return std::unexpected(resource.error());
             const auto time = point.field("time_ns").and_then([](const JsonCursor & field) -> Result<std::optional<NativeOrder>> {

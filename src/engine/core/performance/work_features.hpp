@@ -59,7 +59,7 @@ private:
 
 class WorkCoordinates {
 public:
-    explicit WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size()) {}
+    explicit WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes().size()) {}
     std::size_t index(const GraphWork & work);
     const WorkFeatures & operator[](std::size_t point) const { return points_[point]; }
 

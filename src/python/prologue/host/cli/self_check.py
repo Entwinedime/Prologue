@@ -6,7 +6,7 @@ from collections import Counter
 from prologue.common.io import decode_json
 
 SUITES = {"stage1_codec_digest", "stage1_graph_trace", "stage1_native_runner",
-          "stage2_template_closure", "stage2_sglang_contract"}
+          "stage2_template_closure", "stage2_sglang_contract", "stage3_resident_jobs", "stage3_timeline_and_gaps"}
 
 
 def self_check(args):

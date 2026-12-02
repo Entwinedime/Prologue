@@ -31,13 +31,17 @@ Result<void> check_projection_evidence(const StructuredValue & evidence, const G
         return std::unexpected(Diagnostic{ErrorCode::invalid_reference, "/evidence", "inconsistent projection evidence"});
     };
     const JsonCursor cursor(evidence, "/evidence");
+    if (auto known = cursor.require_fields({"clock", "window_ns", "events", "work"}); !known)
+        return std::unexpected(known.error());
     const auto event_rows = cursor.as<StructuredValue::Array>("events");
     const auto work_rows = cursor.as<StructuredValue::Array>("work");
     if (!event_rows || !work_rows || (**event_rows).size() != graph.events.size()
         || (**work_rows).size() != graph.work.size()) return bad();
     std::set<std::size_t> events, works;
-    for (const auto & point : **event_rows) {
-        const JsonCursor row(point);
+    for (std::size_t index = 0; index < (**event_rows).size(); ++index) {
+        const JsonCursor row((**event_rows)[index], "/evidence/events/" + std::to_string(index));
+        if (auto known = row.require_fields({"event_id", "order", "span", "time_ns", "anchors"}); !known)
+            return std::unexpected(known.error());
         const auto event = event_ids.resolve(row, "event_id");
         const auto order = row.read<std::size_t>("order");
         const auto primary = row.read<std::size_t>("span");
@@ -47,23 +51,28 @@ Result<void> check_projection_evidence(const StructuredValue & evidence, const G
         const auto anchors = row.as<StructuredValue::Array>("anchors");
         if (!anchors) return bad();
         std::set<std::size_t> native_spans;
-        for (const auto & anchor : **anchors) {
-            const JsonCursor position(anchor);
+        for (std::size_t ordinal = 0; ordinal < (**anchors).size(); ++ordinal) {
+            const JsonCursor position((**anchors)[ordinal], row.pointer() + "/anchors/" + std::to_string(ordinal));
+            if (auto known = position.require_fields({"span", "order"}); !known) return std::unexpected(known.error());
             const auto span = position.read<std::size_t>("span");
             if (!span || position.read<std::size_t>("order") != *order || !native_spans.insert(*span).second) return bad();
         }
         if (!native_spans.contains(*primary)) return bad();
     }
-    for (const auto & proof : **work_rows) {
-        const JsonCursor row(proof);
+    for (std::size_t index = 0; index < (**work_rows).size(); ++index) {
+        const JsonCursor row((**work_rows)[index], "/evidence/work/" + std::to_string(index));
+        if (auto known = row.require_fields({"work_id", "rule", "repeat_count", "ranges", "submission_sources"}); !known)
+            return std::unexpected(known.error());
         const auto id = work_ids.resolve(row, "work_id");
         if (!id || !works.insert(*id).second || row.read<std::int64_t>("repeat_count") != graph.work[*id].repeat_count.value())
             return bad();
         const auto ranges = row.as<StructuredValue::Array>("ranges");
         if (!ranges || (**ranges).empty()) return bad();
         std::optional<std::size_t> previous;
-        for (const auto & range : **ranges) {
-            const JsonCursor position(range);
+        for (std::size_t ordinal = 0; ordinal < (**ranges).size(); ++ordinal) {
+            const JsonCursor position((**ranges)[ordinal], row.pointer() + "/ranges/" + std::to_string(ordinal));
+            if (auto known = position.require_fields({"span", "begin", "end", "span_begin", "span_end"}); !known)
+                return std::unexpected(known.error());
             const auto begin = position.read<std::size_t>("begin");
             const auto end = position.read<std::size_t>("end");
             if (!position.read<std::size_t>("span") || !begin || !end || *begin >= *end || (previous && *previous != *begin))
@@ -72,8 +81,9 @@ Result<void> check_projection_evidence(const StructuredValue & evidence, const G
         }
         const auto submissions = row.as<StructuredValue::Array>("submission_sources");
         if (!submissions) return bad();
-        for (const auto & source : **submissions) {
-            const JsonCursor position(source);
+        for (std::size_t ordinal = 0; ordinal < (**submissions).size(); ++ordinal) {
+            const JsonCursor position((**submissions)[ordinal], row.pointer() + "/submission_sources/" + std::to_string(ordinal));
+            if (auto known = position.require_fields({"span", "order"}); !known) return std::unexpected(known.error());
             if (!position.read<std::size_t>("span") || !position.read<std::size_t>("order")) return bad();
         }
     }
@@ -86,10 +96,12 @@ Result<void> read_accesses(const JsonCursor & scope, std::string_view field, con
     using Access = decltype(std::declval<GraphAccess>().value);
     const auto rows = scope.as<StructuredValue::Array>(field);
     if (!rows) return std::unexpected(rows.error());
-    for (const auto & value : **rows) {
-        const JsonCursor row(value, append_json_pointer(scope.pointer(), field));
+    const auto pointer = append_json_pointer(scope.pointer(), field);
+    for (std::size_t index = 0; index < (**rows).size(); ++index) {
+        const auto & value = (**rows)[index];
+        const JsonCursor row(value, append_json_pointer(pointer, std::to_string(index)));
         auto access = [&]() -> Result<GraphAccess> {
-            auto decoded_value = Access::read(value);
+            auto decoded_value = Access::read(row);
             if (!decoded_value) return std::unexpected(std::move(decoded_value.error()));
             auto decoded_start = events.resolve(row, "start");
             if (!decoded_start) return std::unexpected(std::move(decoded_start.error()));
@@ -124,14 +136,19 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
     GraphBuilder result;
     result.environment = std::make_shared<const StructuredValue>(environment->value());
     for (const auto * resource : resource_ids->rows()) {
+        const auto row = resource_ids->row(*resource);
+        if (auto known = row.require_fields({"id", "kind", "role", "serial", "rank", "identity", "binding"}); !known) return std::unexpected(known.error());
         auto parsed = Resource::read(*resource);
         if (!parsed) return std::unexpected(std::move(parsed.error()));
         result.resources.push_back(*std::move(parsed));
     }
 
     for (const auto * declaration : scope_ids->rows()) {
-        const JsonCursor scope(*declaration, "/scopes");
+        const auto scope = scope_ids->row(*declaration);
         result.external_scope_ids_.push_back(declaration->at("id").get<std::int64_t>());
+        if (auto known = scope.require_fields({"id", "parent", "role", "site", "implementation", "parameters",
+                                             "constants", "arguments", "work", "bindings", "guards", "state_slots",
+                                             "row_call", "ports", "kv_accesses", "slot_accesses", "communication"}); !known) return std::unexpected(known.error());
         auto info = ScopeInfo::read(*declaration);
         if (!info) return std::unexpected(std::move(info.error()));
         GraphScope observed{*std::move(info), {}};
@@ -150,10 +167,15 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
             if (!group) return std::unexpected(std::move(group.error()));
             observed.communication = *std::move(group);
         }
-        const auto ports = scope.as<StructuredValue::Array>("ports");
+        const auto port_rows = scope.field("ports");
+        if (!port_rows) return std::unexpected(port_rows.error());
+        const auto ports = port_rows->as<StructuredValue::Array>();
         if (!ports) return std::unexpected(ports.error());
-        for (const auto & value : **ports) {
-            const JsonCursor port(value, "/scopes/ports");
+        for (std::size_t index = 0; index < (**ports).size(); ++index) {
+            const auto port = *port_rows->element(index);
+            const auto & value = port.value();
+            if (auto known = port.require_fields({"name", "direction", "use", "relation", "event",
+                                                 "tensor", "wait", "rendezvous", "signal"}); !known) return std::unexpected(known.error());
             auto boundary = [&]() -> Result<GraphPort> {
                 auto decoded_name = port.read<std::string>("name");
                 if (!decoded_name) return std::unexpected(std::move(decoded_name.error()));
@@ -170,18 +192,22 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
             }();
             if (!boundary) return std::unexpected(std::move(boundary.error()));
             if (const auto * tensor = value.find("tensor"); tensor && !tensor->is_null()) {
+                const JsonCursor tensor_row(*tensor, append_json_pointer(port.pointer(), "tensor"));
+                if (auto known = tensor_row.require_fields({"value", "storage", "version", "dtype", "shape",
+                                                           "shape_rule", "writer", "allocation", "buffer", "packing"}); !known) return std::unexpected(known.error());
                 auto parsed = TensorObservation::read(*tensor, observed.info);
                 if (!parsed) return std::unexpected(std::move(parsed.error()));
                 for (const auto & [name, binding] : {std::pair{"writer", &parsed->writer}, std::pair{"allocation", &parsed->allocation}}) {
                     if (!*binding) continue;
-                    const auto owner = scope_ids->resolve(JsonCursor(*tensor, "/scopes/ports/tensor"), name);
+                    const auto owner = scope_ids->resolve(tensor_row, name);
                     if (!owner) return std::unexpected(owner.error());
                     *binding = *owner;
                 }
                 boundary->tensor = *std::move(parsed);
             }
             if (const auto * value_wait = value.find("wait")) {
-                const JsonCursor wait(*value_wait, "/scopes/ports/wait");
+                const JsonCursor wait(*value_wait, append_json_pointer(port.pointer(), "wait"));
+                if (auto known = wait.require_fields({"resource", "begin"}); !known) return std::unexpected(known.error());
                 auto parsed = [&]() -> Result<StreamWait<std::size_t>> {
                     auto decoded_resource = resource_ids->resolve(wait, "resource");
                     if (!decoded_resource) return std::unexpected(std::move(decoded_resource.error()));
@@ -213,7 +239,8 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
 
     for (const auto * event : event_ids->rows()) {
         const auto identity = event->at("id").get<std::int64_t>();
-        const JsonCursor row(*event, "/events");
+        const auto row = event_ids->row(*event);
+        if (auto known = row.require_fields({"id", "scope", "resource"}); !known) return std::unexpected(known.error());
         auto parsed = [&]() -> Result<GraphEvent> {
             auto decoded_scope = scope_ids->resolve(row, "scope");
             if (!decoded_scope) return std::unexpected(std::move(decoded_scope.error()));
@@ -227,9 +254,8 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
         result.events.push_back(*parsed);
     }
     for (const auto * declaration : work_ids->rows()) {
-        if (auto checked = require_fields(declaration->members(), {"id", "scope", "resource", "kind", "start", "finish", "copy", "repeat_count"}, "/work"); !checked)
-            return std::unexpected(std::move(checked.error()));
-        const JsonCursor row(*declaration, "/work");
+        const auto row = work_ids->row(*declaration);
+        if (auto known = row.require_fields({"id", "scope", "resource", "kind", "start", "finish", "copy", "repeat_count"}); !known) return std::unexpected(known.error());
         auto parsed = [&]() -> Result<GraphWork> {
             auto decoded_scope = scope_ids->resolve(row, "scope");
             if (!decoded_scope) return std::unexpected(std::move(decoded_scope.error()));
@@ -254,8 +280,9 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
     }
     const auto edges = cursor.as<StructuredValue::Array>("edges");
     if (!edges) return std::unexpected(edges.error());
-    for (const auto & value : **edges) {
-        const JsonCursor edge(value, "/edges");
+    for (std::size_t index = 0; index < (**edges).size(); ++index) {
+        const JsonCursor edge((**edges)[index], "/edges/" + std::to_string(index));
+        if (auto known = edge.require_fields({"source", "target", "kind"}); !known) return std::unexpected(known.error());
         auto parsed = [&]() -> Result<GraphEdge> {
             auto decoded_source = event_ids->resolve(edge, "source");
             if (!decoded_source) return std::unexpected(std::move(decoded_source.error()));
@@ -277,9 +304,7 @@ Result<CoarseGraph> CoarseGraph::read(const StructuredValue & source) {
 }
 
 CoarseGraph::CoarseGraph(GraphBuilder && builder)
-    : topology_(std::make_shared<const GraphBuilder>(std::move(builder))),
-      environment(topology_->environment), resources(topology_->resources), scopes(topology_->scopes),
-      events(topology_->events), work(topology_->work), edges(topology_->edges) {}
+    : topology_(std::make_shared<const GraphBuilder>(std::move(builder))) {}
 
 Result<CoarseGraph> GraphBuilder::freeze() && {
     if (auto valid = validate(); !valid) return std::unexpected(std::move(valid.error()));
@@ -326,20 +351,20 @@ Json scope_document(const GraphScope & scope) {
 template<class Value, class Array>
 void graph_fields(const CoarseGraph & graph, bool include_environment, const Json * evidence, Value value, Array array) {
     // Preserve the canonical object's sorted keys in both JSON output paths.
-    array("edges", graph.edges, [](const GraphEdge & edge) -> Json {
+    array("edges", graph.edges(), [](const GraphEdge & edge) -> Json {
         return {{ "kind", relation_name(edge.kind) }, { "source", wire_ordinal(edge.source) }, { "target", wire_ordinal(edge.target) }};
     });
     if (include_environment) {
         static const Json empty;
-        value("environment", graph.environment ? *graph.environment : empty);
+        value("environment", graph.environment() ? *graph.environment() : empty);
     }
-    array("events", graph.events, [](const GraphEvent & event) -> Json {
+    array("events", graph.events(), [](const GraphEvent & event) -> Json {
         return {{ "resource", wire_ordinal(event.resource) }, { "scope", wire_ordinal(event.scope) }};
     });
     if (evidence) value("evidence", *evidence);
-    array("resources", graph.resources, [](const Resource & resource) { return resource.document(); });
-    array("scopes", graph.scopes, scope_document);
-    array("work", graph.work, [](const GraphWork & piece) {
+    array("resources", graph.resources(), [](const Resource & resource) { return resource.document(); });
+    array("scopes", graph.scopes(), scope_document);
+    array("work", graph.work(), [](const GraphWork & piece) {
         Json row = {{ "finish", wire_ordinal(piece.finish) }, { "kind", work_name(piece.kind) }, { "resource", wire_ordinal(piece.resource) },
                     { "scope", wire_ordinal(piece.scope) }, { "start", wire_ordinal(piece.start) }};
         if (piece.repeat_count.value() != 1) row["repeat_count"] = piece.repeat_count.value();
@@ -410,17 +435,17 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
     const auto digest = [](const Json & value) {
         return canonical_utf8(value).and_then(sha256);
     };
-    std::vector<std::vector<std::size_t>> children(scopes.size()), owned(scopes.size());
-    std::vector<bool> selected(scopes.size());
+    std::vector<std::vector<std::size_t>> children(scopes().size()), owned(scopes().size());
+    std::vector<bool> selected(scopes().size());
     selected[0] = true;
     for (const auto root : action_roots) {
         if (root >= selected.size()) return invalid_value("undefined action root");
         selected[root] = true;
     }
     std::vector<std::string> scope_semantics;
-    scope_semantics.reserve(scopes.size());
-    for (std::size_t scope = 0; scope < scopes.size(); ++scope) {
-        const auto & info = scopes[scope].info;
+    scope_semantics.reserve(scopes().size());
+    for (std::size_t scope = 0; scope < scopes().size(); ++scope) {
+        const auto & info = scopes()[scope].info;
         if (info.parent) children[*info.parent].push_back(scope);
         auto semantics = canonical_utf8(Json::array({info.role, info.site, info.implementation,
                                                      static_cast<bool>(selected[scope])}));
@@ -430,15 +455,15 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
     const auto internal_resource_port = [](std::size_t scope, const auto & port) {
         return scope == 0 && (port.name.starts_with("resource.enter/") || port.name.starts_with("resource.exit/"));
     };
-    std::vector<Json::Array> roles(events.size());
+    std::vector<Json::Array> roles(events().size());
     std::vector<EventAdjacency::Edge> dependencies;
-    std::vector<std::vector<std::pair<std::string_view, std::size_t>>> from(events.size()), to(events.size());
+    std::vector<std::vector<std::pair<std::string_view, std::size_t>>> from(events().size()), to(events().size());
     const auto relate = [&](std::size_t source, std::size_t target, std::string_view kind) {
         dependencies.emplace_back(source, target);
         from[source].emplace_back(kind, target);
         to[target].emplace_back(kind, source);
     };
-    for (const auto & piece : work) {
+    for (const auto & piece : work()) {
         const Json physical = piece.copy ? piece.copy->document() : Json(nullptr);
         roles[piece.start].push_back(Json::array({"work.start", scope_semantics[piece.scope], work_name(piece.kind),
                                                 piece.repeat_count.value(), physical}));
@@ -446,35 +471,35 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
                                                  piece.repeat_count.value(), physical}));
         relate(piece.start, piece.finish, work_name(piece.kind));
     }
-    for (const auto & edge : edges) relate(edge.source, edge.target, relation_name(edge.kind));
-    for (std::size_t scope = 0; scope < scopes.size(); ++scope) {
-        for (const auto & port : scopes[scope].ports) {
+    for (const auto & edge : edges()) relate(edge.source, edge.target, relation_name(edge.kind));
+    for (std::size_t scope = 0; scope < scopes().size(); ++scope) {
+        for (const auto & port : scopes()[scope].ports) {
             if (internal_resource_port(scope, port)) continue;
             roles[port.event].push_back(Json::array({"port", scope_semantics[scope], direction_name(port.direction), port.name}));
             if (port.wait) roles[port.wait->begin].push_back(Json::array({"wait", scope_semantics[scope], port.name}));
             if (port.rendezvous) roles[*port.rendezvous].push_back(Json::array({"rendezvous", scope_semantics[scope], port.name}));
         }
-        for (const auto & access : scopes[scope].kv_accesses) {
+        for (const auto & access : scopes()[scope].kv_accesses) {
             roles[access.start].push_back(Json::array({"kv.start", scope_semantics[scope], access.value.pool, access.value.layer, state_access_name(access.value.access)}));
             roles[access.finish].push_back(Json::array({"kv.finish", scope_semantics[scope], access.value.pool, access.value.layer, state_access_name(access.value.access)}));
         }
-        for (const auto & access : scopes[scope].slot_accesses) {
+        for (const auto & access : scopes()[scope].slot_accesses) {
             roles[access.start].push_back(Json::array({"slot.start", scope_semantics[scope], access.value.pool, access.value.field, state_access_name(access.value.access)}));
             roles[access.finish].push_back(Json::array({"slot.finish", scope_semantics[scope], access.value.pool, access.value.field, state_access_name(access.value.access)}));
         }
     }
-    for (std::size_t event = 0; event < events.size(); ++event) {
+    for (std::size_t event = 0; event < events().size(); ++event) {
         auto & anchors = roles[event];
         std::ranges::sort(anchors, std::less{});
-        const auto & lane = resources[events[event].resource];
-        anchors.insert(anchors.begin(), Json::array({scope_semantics[events[event].scope], resource_name(lane.kind), lane.rank, lane.role, lane.serial}));
+        const auto & lane = resources()[events()[event].resource];
+        anchors.insert(anchors.begin(), Json::array({scope_semantics[events()[event].scope], resource_name(lane.kind), lane.rank, lane.role, lane.serial}));
     }
 
     // Unnamed boundaries inherit semantic anchors along their incoming and outgoing paths.
-    const EventAdjacency adjacency(events.size(), std::move(dependencies));
+    const EventAdjacency adjacency(events().size(), std::move(dependencies));
     const auto topological = dependency_order(adjacency);
-    std::vector<std::string> upstream(events.size()), downstream(events.size()), anchors;
-    anchors.reserve(events.size());
+    std::vector<std::string> upstream(events().size()), downstream(events().size()), anchors;
+    anchors.reserve(events().size());
     for (auto & role : roles) {
         auto encoded = canonical_utf8(Json(std::move(role)));
         if (!encoded) return std::unexpected(std::move(encoded.error()));
@@ -498,20 +523,20 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
     }
     const auto semantic = [&](std::size_t id) { return std::tie(anchors[id], upstream[id], downstream[id]); };
     for (const auto event : dependency_order(adjacency, [&](auto left, auto right) { return semantic(right) < semantic(left); }))
-        owned[events[event].scope].push_back(event);
+        owned[events()[event].scope].push_back(event);
 
-    std::vector<Json::Array> scope_anchors(scopes.size());
-    std::vector<std::string> subtree(scopes.size());
-    for (std::size_t event = 0; event < events.size(); ++event)
-        scope_anchors[events[event].scope].push_back(Json::array({upstream[event], downstream[event]}));
-    for (std::size_t scope = scopes.size(); scope-- > 0;) {
+    std::vector<Json::Array> scope_anchors(scopes().size());
+    std::vector<std::string> subtree(scopes().size());
+    for (std::size_t event = 0; event < events().size(); ++event)
+        scope_anchors[events()[event].scope].push_back(Json::array({upstream[event], downstream[event]}));
+    for (std::size_t scope = scopes().size(); scope-- > 0;) {
         auto & local = scope_anchors[scope];
-        for (const auto & port : scopes[scope].ports) {
+        for (const auto & port : scopes()[scope].ports) {
             if (!internal_resource_port(scope, port))
                 local.push_back(Json::array({port.name, direction_name(port.direction), port_use_name(port.use),
                                              upstream[port.event], downstream[port.event]}));
         }
-        for (const auto & slot : scopes[scope].info.state_slots) {
+        for (const auto & slot : scopes()[scope].info.state_slots) {
             local.push_back(slot.slot_document());
         }
         const auto access_key = [&](const auto & access, const std::string & slot) {
@@ -519,9 +544,9 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
                                         upstream[access.finish], downstream[access.finish], access.value.pool,
                                         slot, state_access_name(access.value.access)}));
         };
-        for (const auto & access : scopes[scope].kv_accesses)
+        for (const auto & access : scopes()[scope].kv_accesses)
             access_key(access, "kv:" + std::to_string(access.value.layer));
-        for (const auto & access : scopes[scope].slot_accesses)
+        for (const auto & access : scopes()[scope].slot_accesses)
             access_key(access, "slot:" + access.value.field);
         std::ranges::sort(local, std::less{});
         auto & siblings = children[scope];
@@ -534,12 +559,12 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
         if (!key) return std::unexpected(std::move(key.error()));
         subtree[scope] = *std::move(key);
     }
-    std::vector<std::size_t> order{0}, scope_ids(scopes.size()), owners(scopes.size());
-    order.reserve(scopes.size());
+    std::vector<std::size_t> order{0}, scope_ids(scopes().size()), owners(scopes().size());
+    order.reserve(scopes().size());
     auto actions = Json::array();
     for (std::size_t position = 0; position < order.size(); ++position) {
         const auto scope = order[position];
-        const auto & info = scopes[scope].info;
+        const auto & info = scopes()[scope].info;
         scope_ids[scope] = position;
         const auto parent_action = info.parent ? owners[*info.parent] : 0;
         owners[scope] = parent_action;
@@ -559,25 +584,25 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
         std::vector<std::pair<std::size_t, WorkKind>> work;
         auto operator<=>(const LaneUse &) const = default;
     };
-    std::vector<LaneUse> uses(resources.size());
+    std::vector<LaneUse> uses(resources().size());
     for (const auto scope : order) {
-        for (const auto event : owned[scope]) uses[events[event].resource].owners.push_back(scope_ids[scope]);
-        for (const auto & port : scopes[scope].ports) {
+        for (const auto event : owned[scope]) uses[events()[event].resource].owners.push_back(scope_ids[scope]);
+        for (const auto & port : scopes()[scope].ports) {
             if (!internal_resource_port(scope, port))
-                uses[events[port.event].resource].ports.emplace_back(scope_ids[scope], port.direction, port.name);
+                uses[events()[port.event].resource].ports.emplace_back(scope_ids[scope], port.direction, port.name);
         }
     }
-    for (const auto & piece : work) uses[piece.resource].work.emplace_back(scope_ids[piece.scope], piece.kind);
+    for (const auto & piece : work()) uses[piece.resource].work.emplace_back(scope_ids[piece.scope], piece.kind);
 
     using Lane = std::tuple<ResourceKind, std::int64_t, std::string_view, bool>;
     std::map<Lane, std::vector<std::size_t>> lanes;
-    for (std::size_t resource = 0; resource < resources.size(); ++resource) {
+    for (std::size_t resource = 0; resource < resources().size(); ++resource) {
         if (uses[resource].owners.empty()) continue;
-        const auto & lane = resources[resource];
+        const auto & lane = resources()[resource];
         lanes[{lane.kind, lane.rank, lane.role, lane.serial}].push_back(resource);
     }
     auto logical_resources = StructuredValue::array();
-    std::vector<std::size_t> resource_ids(resources.size());
+    std::vector<std::size_t> resource_ids(resources().size());
     for (auto & [lane, group] : lanes) {
         const auto & [kind, rank, role, serial] = lane;
         if (group.size() > 1) {
@@ -598,27 +623,27 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
 
     // Keep the template's within-scope boundary order on each logical lane. Raw graph IDs never cross runs.
     ActionLayout result;
-    std::vector<std::size_t> event_ids(events.size()), lane_orders(resources.size());
+    std::vector<std::size_t> event_ids(events().size()), lane_orders(resources().size());
     auto event_declarations = Json::array();
     auto declarations = StructuredValue::array();
     for (const auto scope : order) {
         auto & local = owned[scope];
         std::stable_sort(local.begin(), local.end(), [&](auto left, auto right) {
-            return resource_ids[events[left].resource] < resource_ids[events[right].resource];
+            return resource_ids[events()[left].resource] < resource_ids[events()[right].resource];
         });
         auto positions = StructuredValue::array();
         for (const auto event : local) {
-            const auto lane = events[event].resource;
+            const auto lane = events()[event].resource;
             const auto slot = result.event_bindings.size();
             event_ids[event] = slot;
             result.event_bindings.push_back({slot, event});
             Json declaration{{"event_slot", wire_ordinal(slot)}, {"scope_slot", wire_ordinal(scope_ids[scope])}, {"owner_action_slot", wire_ordinal(owners[scope])},
                              {"resource_slot", wire_ordinal(resource_ids[lane])}};
-            if (resources[lane].serial) declaration["lane_order"] = wire_ordinal(lane_orders[lane]++);
+            if (resources()[lane].serial) declaration["lane_order"] = wire_ordinal(lane_orders[lane]++);
             event_declarations.push_back(std::move(declaration));
             positions.push_back(wire_ordinal(resource_ids[lane]));
         }
-        const auto & info = scopes[scope].info;
+        const auto & info = scopes()[scope].info;
         const StructuredValue parent = info.parent ? StructuredValue(wire_ordinal(scope_ids[*info.parent])) : nullptr;
         declarations.push_back({{"scope_slot", wire_ordinal(scope_ids[scope])}, {"parent_scope_slot", parent},
             {"owner_action_slot", wire_ordinal(owners[scope])}, {"role", info.role}, {"site", info.site},
@@ -627,7 +652,7 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
 
     auto interfaces = StructuredValue::array();
     for (const auto scope : order) {
-        for (const auto & port : scopes[scope].ports) {
+        for (const auto & port : scopes()[scope].ports) {
             if (internal_resource_port(scope, port)) continue;
             const StructuredValue wait = port.wait ? StructuredValue(wire_ordinal(event_ids[port.wait->begin])) : nullptr;
             const StructuredValue rendezvous = port.rendezvous ? StructuredValue(wire_ordinal(event_ids[*port.rendezvous])) : nullptr;
@@ -639,7 +664,7 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
     std::ranges::sort(interfaces.elements(), std::less{});
 
     auto intervals = StructuredValue::array();
-    for (const auto & piece : work) {
+    for (const auto & piece : work()) {
         Json physical{{"repeat_count", piece.repeat_count.value()}};
         if (piece.copy) physical["copy"] = piece.copy->document();
         intervals.push_back({{"scope_slot", wire_ordinal(scope_ids[piece.scope])}, {"owner_action_slot", wire_ordinal(owners[piece.scope])},
@@ -661,16 +686,16 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
             {"permission", state_access_name(access)}, {"start_event_slot", wire_ordinal(event_ids[start])}, {"finish_event_slot", wire_ordinal(event_ids[finish])}});
     };
     for (const auto scope : order) {
-        for (const auto & access : scopes[scope].kv_accesses)
+        for (const auto & access : scopes()[scope].kv_accesses)
             add_access(scope_ids[scope], access.value.pool, "kv:" + std::to_string(access.value.layer),
                        access.value.access, access.start, access.finish);
-        for (const auto & access : scopes[scope].slot_accesses)
+        for (const auto & access : scopes()[scope].slot_accesses)
             add_access(scope_ids[scope], access.value.pool, "slot:" + access.value.field,
                        access.value.access, access.start, access.finish);
     }
     auto declarations_of_state = Json::array();
     for (const auto scope : order) {
-        for (const auto & slot : scopes[scope].info.state_slots) {
+        for (const auto & slot : scopes()[scope].info.state_slots) {
             auto declaration = slot.document();
             declaration["owner_scope"] = wire_ordinal(scope_ids[slot.owner_scope]);
             declaration["value_type"] = slot.slot_name.starts_with("kv:") ? "kv_slice" : "request_slot";
@@ -680,7 +705,7 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
     }
     std::ranges::sort(declarations_of_state.elements(), std::less{});
     auto relations = Json::array();
-    for (const auto & edge : edges)
+    for (const auto & edge : edges())
         relations.push_back({{"from_slot", wire_ordinal(event_ids[edge.source])}, {"to_slot", wire_ordinal(event_ids[edge.target])},
                              {"relation", relation_name(edge.kind)}});
     std::ranges::sort(relations.elements(), std::less{});
@@ -695,9 +720,9 @@ Result<ActionLayout> CoarseGraph::action_layout(std::span<const std::size_t> act
 }
 
 std::vector<HostTail> CoarseGraph::action_host_tails() const {
-    const auto & root = scopes.front();
+    const auto & root = scopes().front();
     std::set<std::size_t> host_finishes;
-    for (const auto & piece : work) {
+    for (const auto & piece : work()) {
         if (piece.scope == 0 && piece.kind == WorkKind::Host) host_finishes.insert(piece.finish);
     }
 
@@ -710,8 +735,8 @@ std::vector<HostTail> CoarseGraph::action_host_tails() const {
     std::vector<HostTail> tails;
     for (const auto & port : root.ports) {
         if (!port.name.starts_with("resource.exit/")) continue;
-        const auto lane = events[port.event].resource;
-        const auto & resource = resources[lane];
+        const auto lane = events()[port.event].resource;
+        const auto & resource = resources()[lane];
         if (resource.kind != ResourceKind::Thread || named.contains(port.event)
             || !host_finishes.contains(port.event))
             continue;

@@ -69,6 +69,8 @@ class LocalAcquisition:
         self.template_resources = template_resources
 
     def matching(self, query, deployment):
+        if query.get("status") == "structural_gap":
+            raise EvidenceGap("independent_scheduler_state_required", gaps=query["gaps"])
         if "work" in query:
             require_work_interval(query)
         self.placement_check(query, deployment)

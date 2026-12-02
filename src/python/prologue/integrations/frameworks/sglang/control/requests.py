@@ -113,14 +113,17 @@ class NativeRequestReceiver:
             idle = self.idle_reported and scheduler.is_fully_idle() and not PipelineABI.pending_model_sends(scheduler)
             self.idle_reported = False
             if idle:
-                if scheduler.ps.pp_rank == 0 and scheduler.ps.tp_rank == 0:
-                    if scheduler.calls.started:
-
-                        # Between arrivals the native loop still polls. The read owns its return and wake conditions.
-                        inbox.waiting = True
-                        inbox.poll_deadline_ns = self.poll_deadline_ns
-                    else:
-                        scheduler.peer.call("idle", waiting=True)
+                if not scheduler.calls.started:
+                    scheduler.metadata_transport.drain()
+                    if scheduler.pd is not None:
+                        scheduler.pd.exchange()
+                    scheduler.peer.call("idle", waiting=True)
+                    if scheduler.pd is not None:
+                        scheduler.pd.exchange()
+                elif scheduler.ps.pp_rank == 0 and scheduler.ps.tp_rank == 0:
+                    # Between arrivals the native loop still polls. The read owns its return and wake conditions.
+                    inbox.waiting = True
+                    inbox.poll_deadline_ns = self.poll_deadline_ns
                 else:
                     scheduler.peer.send({"kind": "idle", "waiting": False})
 

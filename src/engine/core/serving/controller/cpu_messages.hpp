@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
 
 #include "core/serving/observer.hpp"
 #include "core/serving/execution_inputs.hpp"
@@ -29,29 +28,28 @@ struct CpuActor {
 // The broker owns numeric payloads and channel positions; this service owns their execution readiness.
 class CpuMessages {
 public:
-    CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer);
+    CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer, ExecutionInputsWriter * inputs);
     void add_actor(const std::string & group, CpuActor actor);
     void prime();
-    void call(std::size_t call, const std::string & group, const nlohmann::json & message);
-    void notify(std::size_t event);
-    std::vector<std::pair<std::size_t, nlohmann::json>> take_replies();
-    void append_retained_events(std::vector<std::size_t> & events) const;
+    [[nodiscard]] Result<void> preflight(std::span<const std::pair<std::string_view, const StructuredValue *>> calls) const;
+    [[nodiscard]] Result<void> call(std::size_t call, const std::string & group, const StructuredValue & message);
+    [[nodiscard]] Result<void> notify(std::size_t event);
+    [[nodiscard]] Result<std::vector<std::pair<std::size_t, StructuredValue>>> take_replies();
     bool shutdown_ready() const;
-    nlohmann::json summary() const;
+    StructuredValue summary() const;
 
 private:
     struct Endpoint {
         std::string group;
         std::size_t actor;
-        nlohmann::json descriptor;
-        nlohmann::json execution;
-        std::optional<std::size_t> entered;
-        std::optional<std::size_t> posted;
-        std::optional<std::size_t> returned;
+        StructuredValue descriptor;
+        StructuredValue execution;
+        std::optional<LeaseId> posted;
+        std::optional<LeaseId> returned;
         std::optional<std::size_t> wait_call;
-        std::optional<std::size_t> wait_return;
-        std::optional<std::size_t> ready_event;
-        nlohmann::json wait_execution;
+        std::optional<LeaseId> wait_return;
+        std::optional<LeaseId> ready_event;
+        StructuredValue wait_execution;
         std::optional<InputPosition> input;
         EventTiming readiness;
         bool ready = false;
@@ -60,13 +58,13 @@ private:
 
     struct Message {
         std::array<std::optional<Endpoint>, 2> endpoints;
-        std::vector<std::size_t> posts() const;
+        [[nodiscard]] Result<std::vector<std::size_t>> posts(const Timeline & timeline) const;
     };
 
     enum class Phase { Post, Return, Ready, Consume };
     struct Completion {
         Phase phase;
-        nlohmann::json key;
+        StructuredValue key;
         std::size_t endpoint;
         std::optional<std::size_t> call;
     };
@@ -78,24 +76,26 @@ private:
         std::optional<InputPosition> input;
     };
 
-    void observe(const nlohmann::json & key, const Endpoint & endpoint, const nlohmann::json & fields);
-    void declare_ready(const nlohmann::json & key, Endpoint & endpoint, std::size_t side);
-    void publish_ready(const nlohmann::json & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites);
-    void resolve(const nlohmann::json & key, Message & message);
-    ServiceDuration estimate(const Endpoint & owner, const nlohmann::json & execution, std::string_view operation, WorkKind kind);
-    Service service(const nlohmann::json & key, const Endpoint & endpoint,
-                    const nlohmann::json & execution, bool posting, std::optional<std::size_t> prerequisite);
-    void consume(const nlohmann::json & key, Endpoint & endpoint);
-    void post(std::size_t call, const std::string & group, const nlohmann::json & message);
-    void wait(std::size_t call, const std::string & group, const nlohmann::json & message);
+    void observe(const StructuredValue & key, const Endpoint & endpoint, const StructuredValue & fields);
+    [[nodiscard]] Result<void> declare_ready(const StructuredValue & key, Endpoint & endpoint, std::size_t side);
+    [[nodiscard]] Result<void> publish_ready(const StructuredValue & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites);
+    [[nodiscard]] Result<void> resolve(const StructuredValue & key, Message & message);
+    [[nodiscard]] Result<ServiceDuration> estimate(const Endpoint & owner, const StructuredValue & execution, std::string_view operation, WorkKind kind);
+    [[nodiscard]] Result<Service> service(const StructuredValue & key, const Endpoint & endpoint,
+                    const StructuredValue & execution, bool posting, std::optional<std::size_t> prerequisite);
+    [[nodiscard]] Result<void> consume(const StructuredValue & key, Endpoint & endpoint);
+    [[nodiscard]] Result<void> post(std::size_t call, const std::string & group, const StructuredValue & message);
+    [[nodiscard]] Result<void> wait(std::size_t call, const std::string & group, const StructuredValue & message);
 
     Timeline & timeline_;
     ServiceTimes & times_;
     ControlObserver * observer_;
+    ExecutionInputsWriter * execution_inputs_;
     std::map<std::string, CpuActor> actors_;
-    std::map<nlohmann::json, Message> messages_;
+    std::map<StructuredValue, Message> messages_;
+    std::map<std::pair<StructuredValue, bool>, std::int64_t> next_posts_;
     std::map<std::size_t, std::vector<Completion>> completions_;
-    std::vector<std::pair<std::size_t, nlohmann::json>> replies_;
+    std::vector<std::pair<std::size_t, StructuredValue>> replies_;
     bool priming_ = true;
     std::size_t service_count_ = 0;
     std::size_t ready_count_ = 0;

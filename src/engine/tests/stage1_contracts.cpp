@@ -4,6 +4,8 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -15,16 +17,24 @@
 #include "core/contracts/checked_duration.hpp"
 #include "core/contracts/expression.hpp"
 #include "core/contracts/json.hpp"
+#include "core/contracts/serving.hpp"
 #include "core/contracts/sha256.hpp"
+#include "core/graph/graph.hpp"
 #include "core/graph/reachability.hpp"
 #include "core/graph/serial_lane.hpp"
 #include "pbt_seed.hpp"
+#include "tools/publication.hpp"
 
 using namespace prologue;
 
 static_assert(!std::constructible_from<JsonCursor, const StructuredValue &&>);
 static_assert(!std::constructible_from<StructuredValue, std::uint64_t>);
 static_assert(std::constructible_from<StructuredValue, std::uint32_t>);
+static_assert(sizeof(CoarseGraph) == 16);
+
+template<class Graph>
+concept RvalueGraphBorrow = requires(Graph && graph) { std::move(graph).events(); };
+static_assert(!RvalueGraphBorrow<CoarseGraph>);
 
 void require(bool condition, std::string_view detail) {
     if (!condition) throw std::runtime_error(std::string(detail));
@@ -34,6 +44,73 @@ namespace {
 
 using Json = StructuredValue;
 using test::check;
+
+void publication_vectors() {
+    auto name = (std::filesystem::temp_directory_path() / "wave1-publication-XXXXXX").string();
+    require(::mkdtemp(name.data()) != nullptr, "publication test directory");
+    struct Directory {
+        std::filesystem::path path;
+        ~Directory() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } directory{name};
+    const auto destination = directory.path / "nested" / "trace.jsonl";
+    StorageBudget zero(0);
+    const auto disabled = Publication::open(destination, "trace", zero);
+    require(!disabled && disabled.error().code() == ErrorCode::allowance_exhausted &&
+            !std::filesystem::exists(destination.parent_path()), "zero allowance staged output");
+
+    const StructuredValue record{{"kind", "event"}};
+    const auto bytes = wire_json(record).value() + '\n';
+    StorageBudget exact(bytes.size());
+    {
+        auto writer = unwrap_or_throw(Publication::open(destination, "trace", exact));
+        unwrap_or_throw(writer.append(record));
+        require(exact.remaining() == 0 && !std::filesystem::exists(destination), "staged output became visible early");
+    }
+    require(exact.remaining() == bytes.size() && !std::filesystem::exists(destination.parent_path()), "abandoned quota, file, or newly created parent");
+    auto writer = unwrap_or_throw(Publication::open(destination, "trace", exact));
+    unwrap_or_throw(writer.append(record));
+    const auto exhausted = writer.append(record);
+    require(!exhausted && exhausted.error().code() == ErrorCode::allowance_exhausted, "over-quota record was admitted");
+    const auto receipt = unwrap_or_throw(writer.finish(false));
+    require(!receipt.complete && receipt.role == "trace" && receipt.path == destination && receipt.bytes == bytes.size() &&
+            sha256(bytes) == receipt.sha256 && sha256_file(destination) == receipt.sha256, "partial publication receipt");
+    require(!writer.append(record) && exact.remaining() == 0, "finished output accepted another record");
+
+    const auto sidecar = directory.path / "rollback" / "nested" / "inputs.jsonl";
+    StorageBudget batch(4096);
+    {
+        auto first = unwrap_or_throw(Publication::open(sidecar, "execution_inputs", batch));
+        auto second = unwrap_or_throw(Publication::open(destination, "result", batch));
+        unwrap_or_throw(first.append(record));
+        unwrap_or_throw(second.append(StructuredValue{{"kind", "different"}}));
+        unwrap_or_throw(first.prepare());
+        unwrap_or_throw(second.prepare());
+        unwrap_or_throw(first.finish(true, true));
+        const auto conflict = second.finish(true, true);
+        require(!conflict && conflict.error().code() == ErrorCode::conflict, "later destination conflict");
+    }
+    require(!std::filesystem::exists(sidecar.parent_path().parent_path()) &&
+        sha256_file(destination) == receipt.sha256 && batch.remaining() == 4096, "multi-output rollback preserves existing output");
+}
+
+void request_vectors() {
+    const auto request = [](std::string id, std::int64_t arrival) {
+        return StructuredValue{{"id", std::move(id)}, {"arrival_ns", arrival}, {"prompt_tokens", 4}, {"output_tokens", 1}};
+    };
+    auto source = StructuredValue::array({request("later", 7), request("first", 1), request("second", 1)});
+    const auto parsed = unwrap_or_throw(read_requests(source));
+    require(parsed[0].id == "first" && parsed[1].id == "second" && parsed[2].id == "later", "request arrival order");
+    source[0uz]["arrival_ns"] = true;
+    const auto wrong = read_requests(source);
+    require(!wrong && wrong.error().pointer() == "/workload/0/arrival_ns", "request accepted a boolean arrival");
+    source[0uz] = request("first", 7);
+    const auto duplicate = read_requests(source);
+    require(!duplicate && duplicate.error().code() == ErrorCode::conflict && duplicate.error().pointer() == "/workload/1/id",
+            "request accepted a duplicate ID");
+}
 
 Json tree(std::mt19937_64 & random, unsigned depth, unsigned kind) {
     switch (kind) {
@@ -267,6 +344,15 @@ int main(int argc, char ** argv) {
                 "repeat overflow diagnostic");
         require(repeated_duration(0, 1).error().pointer() == "/repeat_count", "nonpositive repeat diagnostic");
         require(repeated_duration(1, -1).error().pointer() == "/work_ns", "negative work diagnostic");
+        require(checked_sub(4, 7) == -3 && checked_sub(INT64_MIN, INT64_MIN) == 0 &&
+                checked_sub(-1, INT64_MIN) == INT64_MAX, "checked subtraction at signed limits");
+        const auto below = checked_sub(INT64_MIN, 1, "/margin_ns");
+        const auto above = checked_sub(INT64_MAX, -1);
+        require(!below && !above && below.error().code() == ErrorCode::integer_overflow &&
+                above.error().code() == ErrorCode::integer_overflow && below.error().pointer() == "/margin_ns",
+                "subtraction overflow diagnostic");
+        publication_vectors();
+        request_vectors();
         require(checked_floor_div(7, -3) == -3 && checked_mod(7, -3) == -2, "negative divisor arithmetic");
         require(checked_mod(INT64_MIN, -1).error().code() == ErrorCode::overflow &&
                 checked_floor_div(1, 0).error().pointer() == "/expression/divisor", "divisor diagnostic");

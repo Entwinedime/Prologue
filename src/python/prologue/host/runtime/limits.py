@@ -6,6 +6,7 @@ import time
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from multiprocessing import get_context
+from pathlib import Path
 from threading import Lock
 
 
@@ -133,3 +134,18 @@ class OperationLimit:
                 worker.kill()
             worker.join()
             worker.close()
+
+
+def ram_scratch_root() -> Path:
+    """Verify the actual mount that owns /dev/shm before staging a zero-quota job."""
+    root = Path("/dev/shm")
+    resolved = root.resolve(strict=True)
+    device = resolved.stat().st_dev
+    identity = f"{os.major(device)}:{os.minor(device)}"
+    with Path("/proc/self/mountinfo").open(encoding="utf-8") as mounts:
+        for line in mounts:
+            mount, filesystem = line.rstrip("\n").split(" - ", 1)
+            fields = mount.split()
+            if fields[2] == identity and fields[4] == str(resolved) and filesystem.split()[0] == "tmpfs":
+                return resolved
+    raise AllowanceExhausted("zero-quota prediction requires /dev/shm on tmpfs")

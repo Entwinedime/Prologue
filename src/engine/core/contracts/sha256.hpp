@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -31,5 +32,7 @@ private:
 };
 
 [[nodiscard]] Result<std::string> sha256(std::string_view bytes);
+[[nodiscard]] Result<std::string> sha256_file(const std::filesystem::path & path);
+std::string sha256_hex(const Sha256::Digest & digest);
 
 } // namespace prologue

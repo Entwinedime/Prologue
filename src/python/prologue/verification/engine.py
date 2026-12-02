@@ -171,10 +171,13 @@ class TraceReader:
                 elif kind == "input_read":
                     row["identity"] = ContextValues.transform(row["identity"], contexts.resolve)
 
-                self.complete = kind == "end"
-                if self.complete and row.keys() != {"kind"}:
-                    raise ValueError("execution trace end record has extra fields")
-                self.terminal_records = int(self.complete)
+                if kind == "end":
+                    if row.keys() not in ({"kind"}, {"kind", "complete"}):
+                        raise ValueError("execution trace end record has extra fields")
+                    if row.get("complete", True) is not True:
+                        raise ValueError("execution trace is incomplete")
+                    self.complete = True
+                    self.terminal_records = 1
                 yield row
 
         if not self.complete:

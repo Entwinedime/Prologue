@@ -2,6 +2,7 @@
 
 import math
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
 from datetime import UTC, datetime
 from itertools import product
@@ -14,7 +15,7 @@ from prologue.host.runtime.limits import OperationLimit, Usage, retained_bytes
 from prologue.host.runtime.native import NativeEngineRunner, configure_binary
 from prologue.host.runtime.workspace import TaskWorkspace, file_lock
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import PredictionSession, ResidentPrediction
 from prologue.host.workflow.report import ExplorationReport
 from prologue.host.workflow.targets import ExplorationTarget
 
@@ -99,31 +100,43 @@ class ExplorationTask:
             raise ValueError("exploration input, release or runtime changed; use a new output directory")
 
     def explore(self, acquisition):
+        for ledger in self.root.glob("targets/*/attempts/*/containers.json"):
+            ResidentPrediction.recover(ledger.parent)
+        for ledger in self.root.glob("sessions/*/containers.json"):
+            ResidentPrediction.recover(ledger.parent)
+            ledger.unlink()
+
         targets = []
         for index, (configuration, workload) in enumerate(product(self.configurations, self.workloads)):
             source = {"model": self.source["model"], "instances": configuration["instances"], "workload": workload}
             target = ExplorationTarget(self.root, index, source, configuration["id"])
             targets.append(target)
 
-        with ThreadPoolExecutor(max_workers=self.prediction_workers) as workers:
+        slot_count = min(self.prediction_workers, len(targets))
+        with ExitStack() as resources:
+            sessions = [resources.enter_context(PredictionSession(
+                self.root / "sessions" / str(slot) / "containers.json",
+            )) for slot in range(slot_count)]
+            workers = resources.enter_context(ThreadPoolExecutor(max_workers=slot_count))
             while True:
-                pending = []
-                for target in targets:
-                    basis = (
-                        PredictionProcess.basis(target.source, self.release, self.adapter)
-                        if acquisition
-                        else self.release.identity
-                    )
-                    pending.append(
-                        workers.submit(
-                            copy_context().run, target.predict, self.adapter, self.run_options, self.release,
-                            self.limit, basis
-                        )
-                    )
+                release = self.release
+                bases = [ResidentPrediction.basis(target.source, release, self.adapter) if acquisition
+                         else release.identity for target in targets]
 
-                # Every target reads the same frozen release. Only the coordinator can schedule acquisition or
-                # publish the next one.
-                rows = [future.result() for future in pending]
+                def predict_slot(slot: int, session: PredictionSession, release: LibraryRelease,
+                                 bases: list[str]) -> list[dict]:
+                    return [
+                        targets[index].predict(
+                            self.adapter, self.run_options, release, self.limit, bases[index], session,
+                        )
+                        for index in range(slot, len(targets), slot_count)
+                    ]
+
+                pending = [workers.submit(copy_context().run, predict_slot, slot, session, release, bases)
+                           for slot, session in enumerate(sessions)]
+                rows = [{} for _ in targets]
+                for slot, future in enumerate(pending):
+                    rows[slot::slot_count] = future.result()
                 updated = acquisition.advance(rows, self.release) if acquisition else None
                 if updated is None:
                     break

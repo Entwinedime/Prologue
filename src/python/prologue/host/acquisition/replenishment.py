@@ -206,8 +206,11 @@ class Replenishment:
     def advance(self, targets, release):
         queries, users = {}, defaultdict(list)
         for target in targets:
-            if target["status"] in {"template_gap", "cost_gap"}:
+            if target["status"] in {"template_gap"}:
                 query = read_json(self.root / target["evidence"])
+                if query.get("status") == "structural_gap":
+                    target["qualification"] = "independent_scheduler_state_required"
+                    continue
                 key = content_id(DigestDomain.WORK, query)
                 queries[key] = query
                 users[key].append(target)

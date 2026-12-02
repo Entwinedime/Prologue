@@ -3,29 +3,30 @@
 import json
 import os
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from importlib import import_module
 from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import active_count
+from time import monotonic
 
 import torch
 import torch.multiprocessing as multiprocessing
 
-from prologue.common.control_peer import ControlPeer
 from prologue.integrations.bindings import route
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
+from prologue.integrations.frameworks.sglang.abi.native_callbacks import current_slot
 from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
-from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration, ParallelGroups
+from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
 from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
 from prologue.integrations.runtimes.pytorch.control import (
     CpuCollectives,
     CpuPointToPoint,
 )
 
-from .broker import NativeCalls, NativeStopped, SessionReset
+from .broker import NativeCalls, NativeStopped
 from .native_declarations import CpuDeclarations
 
 
@@ -45,11 +46,11 @@ class TransferWork:
 
 class PipelineTransfers(CpuPointToPoint):
     def __init__(self, scheduler, world, ranks) -> None:
-        super().__init__(scheduler.peer, world, scheduler.calls.communicating)
+        super().__init__(scheduler.peer, world, scheduler.calls.communicating, scheduler.calls.groups)
         self.scheduler = scheduler
-        self.groups = ParallelGroups()
         self.ranks = dict(zip(world, ranks, strict=True))
         self.consensus = {}
+        self.consensus_rounds = {}
 
     def post(self, tensor, group, tag, endpoint, group_endpoint, receiving):
         if not tensor.is_meta:
@@ -119,14 +120,21 @@ class PipelineTransfers(CpuPointToPoint):
     def send_consensus(self, original, scheduler, batches, *args, **kwargs):
         works, data = original(scheduler, batches, *args, **kwargs)
 
-        # Each native slot buffer owns one consensus channel for the lifetime of this event loop.
         if works and scheduler.pp_group.is_last_rank:
+            slot = current_slot(scheduler)
+            if slot is None:
+                raise ValueError("PP consensus has no current scheduler slot")
+            prefix = (self.scheduler.instance_id, self.scheduler.world_epoch)
+            position = (*prefix, slot.round, slot.slot, slot.pp_loop_size)
+            resident = (*prefix, slot.slot, slot.pp_loop_size)
+            last = self.consensus_rounds.get(resident, position)
+            channels = self.consensus.pop(last, {})
+            self.consensus_rounds[resident] = position
+            self.consensus[position] = channels
             channel = id(batches)
             payload = tuple(tuple(part) if isinstance(part, list) else part for part in data)
-            previous = self.consensus.get(channel)
-            self.consensus[channel] = payload
-
-            # Queue before waking; an unchanged ready set cannot unblock failed resource admission.
+            previous = channels.get(channel)
+            channels[channel] = payload
             if payload != previous and any(payload):
                 scheduler.peer.send({"kind": "wake", "groups": [scheduler.group]})
 
@@ -169,10 +177,14 @@ class NativeWorkers:
     def fork_blocker():
         if active_count() != 1:
             return "parent has multiple Python threads"
-        if "fork" not in multiprocessing.get_all_start_methods() or not Path("/proc/self/task").is_dir():
+        if "fork" not in multiprocessing.get_all_start_methods():
+            return "fork is unavailable"
+        try:
+            status = Path("/proc/self/status").read_text(encoding="ascii")
+        except OSError:
             return "native thread count cannot be verified for fork"
-        if len(os.listdir("/proc/self/task")) != 1:
-            return "parent has multiple native threads"
+        if next((line.split()[1] for line in status.splitlines() if line.startswith("Threads:")), None) != "1":
+            return "parent native thread count is not one"
         if (os.environ.get("SGLANG_USE_CPU_ENGINE") != "1" or torch.cuda.is_initialized()
                 or torch.distributed.is_initialized()):
             return "parent is not an uninitialized CPU control process"
@@ -203,35 +215,14 @@ class NativeWorkers:
         return "fork"
 
     @classmethod
-    def run(cls, peer: ControlPeer, kernel_python: Path, *, batch=False) -> None:
-        # Overlap the read-only imports with the core's library preparation.
-        fork_blocker = cls.preload()
-        if not batch:
-            cls.serve_job(peer, kernel_python, fork_blocker, peer.receive())
-            return
-
-        while (source := peer.receive())["kind"] != "close":
-            if source["kind"] != "reset":
-                try:
-                    cls.serve_job(peer, kernel_python, fork_blocker, source)
-                except SessionReset:
-                    peer.send({"kind": "reset_done"})
-                    continue
-                except Exception as error:
-                    peer.send({"kind": "control_failure", "error": f"{type(error).__name__}: {error}"})
-
-                # Discard turns already sent for a failed workload before accepting another source.
-                while peer.receive()["kind"] != "reset":
-                    pass
-            peer.send({"kind": "reset_done"})
-
-    @classmethod
-    def serve_job(cls, peer, kernel_python, fork_blocker, source):
-        configuration = peer.receive()
-        if configuration["kind"] == "reset":
-            raise SessionReset()
-        if source["kind"] != "source" or configuration["kind"] != "configure":
-            raise ValueError("Native control requires template metadata and core configuration first")
+    @contextmanager
+    def serve_job(cls, kernel_python, fork_blocker, scratch, sockets, plan, roles, epoch):
+        source, configuration = plan["source"], plan["settings"]
+        workload = plan["workload"]
+        binding_roles = {group["rank"]: group["id"] for instance in configuration["instances"]
+                         for group in instance["groups"]}
+        if binding_roles != roles:
+            raise ValueError("rank plan differs from the declared Worker ranks")
 
         runtime = {
             "framework_revision": NativeConfiguration.upstream_revision(route().revision),
@@ -242,14 +233,14 @@ class NativeWorkers:
             if instance["runtime"] != runtime:
                 raise ValueError(f"native control runtime {runtime} differs from source {instance['runtime']}")
 
-        with TemporaryDirectory(prefix="prologue-control-") as directory, ExitStack() as resources:
+        with TemporaryDirectory(prefix="rank-", dir=scratch) as directory, ExitStack() as resources:
             configurations = {item["id"]: item for item in configuration["instances"]}
             timing = {key: configuration[key] for key in ("observe", "clock_epoch_ns")}
             workers, groups = [], []
 
             for instance in source["instances"]:
                 configured = configurations[instance["id"]]
-                settings = configured["settings"] | timing
+                settings = configured["settings"] | timing | {"world_epoch": epoch}
 
                 model = Path(directory, f"instance-{len(workers)}")
                 model.mkdir()
@@ -276,10 +267,10 @@ class NativeWorkers:
             # The CPU inventory is shared; each worker still measures its own affinity and available memory.
             topology = tuple(resolve(symbols().cpu_topology)())
             method = cls.start_method(fork_blocker or cls.fork_blocker())
-            inherited = (connections, (peer.reader, peer.writer)) if method == "fork" else None
+            inherited = (connections, sockets) if method == "fork" else None
             context = multiprocessing.start_processes(
                 cls.worker,
-                args=(workers, configuration["workload"], kernel_python, children, inherited, topology),
+                args=(workers, workload, kernel_python, children, inherited, topology),
                 nprocs=len(workers),
                 start_method=method,
                 join=False,
@@ -287,18 +278,40 @@ class NativeWorkers:
 
             for child in children:
                 child.close()
+            world = NativeCalls(connections, context, groups, observe=configuration["observe"])
+            resources.callback(world.close)
             try:
-                NativeCalls(peer, connections, context, groups, observe=configuration["observe"]).run()
+                yield world
             finally:
+                world.stop_ranks()
+                grace = monotonic() + (0.50 if world.reset_confirmed else 0.15)
                 for process in context.processes:
-                    if process.is_alive():
+                    process.join(timeout=max(0, grace - monotonic()))
+                forced = {process for process in context.processes if process.is_alive()}
+                terminated = set()
+                for process in forced:
+                    if process.exitcode is None:
                         process.terminate()
-
-                for process in context.processes:
-                    process.join(timeout=5)
+                        terminated.add(process)
+                grace = monotonic() + 0.25
+                for process in terminated:
+                    process.join(timeout=max(0, grace - monotonic()))
+                for process in terminated:
                     if process.is_alive():
                         process.kill()
-                        process.join()
+                grace = monotonic() + 0.5
+                failures = []
+                for rank, process in enumerate(context.processes):
+                    process.join(timeout=max(0, grace - monotonic()))
+                    if process.is_alive():
+                        failures.append(f"native rank {rank} did not exit during epoch cleanup")
+                    else:
+                        code = process.exitcode
+                        if code != 0 and (world.reset_confirmed or process not in terminated or code not in {-15, -9}):
+                            failures.append(f"native rank {rank} failed during epoch cleanup (exitcode={code})")
+                        process.close()
+                if failures:
+                    raise RuntimeError("; ".join(failures))
 
     @staticmethod
     def worker(index, workers, workload, kernel_python, connections, inherited, topology) -> None:
@@ -328,14 +341,16 @@ class NativeWorkers:
             with HookTable.scoped(resolve(module), HookSpec(census, partial(list, topology), "replace")):
                 scheduler = NativeScheduler(peer, settings, directory, source, rank, workload, workers, index)
             world = tuple(position for position, worker in enumerate(workers) if worker[0]["id"] == source["id"])
-            CpuCollectives.install(peer, world)
+            CpuCollectives.install(peer, world, scheduler.calls.groups)
 
             # Wrap the installed CPU transport, otherwise its replacement would discard the graph boundary hook.
             MetadataCollectives(scheduler.calls).install()
             if source["pp"] > 1:
-                PipelineTransfers(scheduler, world, [worker["rank"] for worker in source["workers"]]).install()
+                transport = PipelineTransfers(scheduler, world, [worker["rank"] for worker in source["workers"]])
             else:
-                CpuPointToPoint(peer, world, scheduler.calls.communicating).install()
+                transport = CpuPointToPoint(peer, world, scheduler.calls.communicating, scheduler.calls.groups)
+            scheduler.metadata_transport = transport
+            transport.install()
 
             MetadataTransfers(scheduler.calls).install()
 
@@ -344,9 +359,12 @@ class NativeWorkers:
             peer.send({"kind": "ready"})
             try:
                 scheduler.run_event_loop()
-            except NativeStopped:
-                pass
-
+            except NativeStopped as stop:
+                if stop.confirm:
+                    peer.connection.send(("stopped", scheduler.drain_failure()))
+                return
+            if failure := scheduler.drain_failure():
+                raise RuntimeError(failure)
             peer.send({"kind": "stopped"})
         finally:
             parallel_state.destroy_model_parallel()

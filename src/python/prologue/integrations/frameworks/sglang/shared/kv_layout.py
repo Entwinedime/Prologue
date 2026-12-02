@@ -1,7 +1,5 @@
 """Describe paged KV geometry and resolve native addresses to logical regions."""
 
-from __future__ import annotations
-
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from itertools import accumulate

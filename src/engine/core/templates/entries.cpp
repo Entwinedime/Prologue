@@ -23,9 +23,9 @@ public:
     Result<void> initialize(std::size_t root, std::vector<std::size_t> * nested_actions) {
         const auto & extraction = extraction_;
         const auto & source = source_;
-        if (root >= source.scopes.size()) return invalid_value("unknown action scope");
-        graph_.environment = source.environment;
-        graph_.resources = source.resources;
+        if (root >= source.scopes().size()) return invalid_value("unknown action scope");
+        graph_.environment = source.environment();
+        graph_.resources = source.resources();
         std::vector<std::size_t> subtree{ root };
         for (std::size_t position = 0; position < subtree.size(); ++position) {
             const auto & children = extraction.scopes_.at(subtree[position]).children;
@@ -37,7 +37,7 @@ public:
         // Preserve source binding order, visiting only this call's descendants.
         std::ranges::sort(subtree);
         for (const auto scope : subtree) {
-            GraphScope copy{ source.scopes[scope].info, {}, {}, source.scopes[scope].communication };
+            GraphScope copy{ source.scopes()[scope].info, {}, {}, source.scopes()[scope].communication };
             copy.info.parent = scope == root ? std::nullopt : std::optional(scope_ids_.at(*copy.info.parent));
             if (scope == root) {
                 copy.info.arguments.clear();
@@ -67,15 +67,15 @@ public:
             const auto & contents = extraction.scopes_[scope];
             for (const auto event : contents.events) event_ids_.try_emplace(event, 0);
             work_ids_.insert(work_ids_.end(), contents.work.begin(), contents.work.end());
-            for (const auto & access : source.scopes[scope].kv_accesses) retain(access.start, access.finish);
-            for (const auto & access : source.scopes[scope].slot_accesses) {
+            for (const auto & access : source.scopes()[scope].kv_accesses) retain(access.start, access.finish);
+            for (const auto & access : source.scopes()[scope].slot_accesses) {
                 retain(access.start, access.finish);
                 if (access.value.access == StateAccess::Read) {
                     for (const auto & request : access.value.requests)
                         slot_inputs_[access.start].emplace(access.value.pool, access.value.field, request);
                 }
             }
-            for (const auto & port : source.scopes[scope].ports) {
+            for (const auto & port : source.scopes()[scope].ports) {
                 event_ids_.try_emplace(port.event, 0);
                 if (port.direction == Direction::Input) {
 
@@ -91,21 +91,21 @@ public:
             }
         }
         std::ranges::sort(work_ids_);
-        for (const auto identity : work_ids_) retain(source.work[identity].start, source.work[identity].finish);
+        for (const auto identity : work_ids_) retain(source.work()[identity].start, source.work()[identity].finish);
         return {};
     }
 
     Result<CoarseGraph> extract(std::vector<std::size_t> * origins) {
-        std::vector<std::vector<std::size_t>> resources(source_.resources.size());
+        std::vector<std::vector<std::size_t>> resources(source_.resources().size());
         std::vector<std::size_t> ordered_events;
         for (const auto & [event, _] : event_ids_) ordered_events.push_back(event);
-        std::ranges::sort(ordered_events, {}, [&](const auto event) { return std::pair{ source_.events[event].resource, extraction_.event_order_[event] }; });
+        std::ranges::sort(ordered_events, {}, [&](const auto event) { return std::pair{ source_.events()[event].resource, extraction_.event_order_[event] }; });
         for (const auto event : ordered_events) {
-            const auto & observed = source_.events[event];
+            const auto & observed = source_.events()[event];
             const auto owner = scope_ids_.contains(observed.scope) ? scope_ids_.at(observed.scope) : 0;
 
             // Named boundaries, work and typed dependencies define each layer; private empty markers do not.
-            if (!extraction_.retained_[event] && source_.resources[observed.resource].serial) {
+            if (!extraction_.retained_[event] && source_.resources()[observed.resource].serial) {
                 event_ids_.erase(event);
                 continue;
             }
@@ -115,11 +115,11 @@ public:
             if (origins) origins->push_back(event);
         }
         for (const auto & [scope, mapped] : scope_ids_) {
-            for (const auto & access : source_.scopes[scope].kv_accesses)
+            for (const auto & access : source_.scopes()[scope].kv_accesses)
                 graph_.scopes[mapped].kv_accesses.push_back({ access.value, event_ids_.at(access.start), event_ids_.at(access.finish) });
-            for (const auto & access : source_.scopes[scope].slot_accesses)
+            for (const auto & access : source_.scopes()[scope].slot_accesses)
                 graph_.scopes[mapped].slot_accesses.push_back({ access.value, event_ids_.at(access.start), event_ids_.at(access.finish) });
-            for (const auto & port : source_.scopes[scope].ports) {
+            for (const auto & port : source_.scopes()[scope].ports) {
                 auto copy = port;
                 copy.event = event_ids_.at(port.event);
 
@@ -137,19 +137,19 @@ public:
             }
         }
         for (const auto identity : work_ids_) {
-            const auto & piece = source_.work[identity];
+            const auto & piece = source_.work()[identity];
             graph_.work.push_back({ scope_ids_.at(piece.scope), piece.resource, piece.kind, event_ids_.at(piece.start), event_ids_.at(piece.finish), piece.copy, piece.repeat_count });
         }
         for (const auto & [target, _] : event_ids_) {
             for (const auto identity : extraction_.incoming_[target])
-                if (auto connected = connect(source_.edges[identity]); !connected)
+                if (auto connected = connect(source_.edges()[identity]); !connected)
                     return std::unexpected(std::move(connected.error()));
         }
 
         std::size_t slot = 0;
         for (std::size_t resource = 0; resource < resources.size(); ++resource) {
             const auto & events = resources[resource];
-            if (events.empty() || !source_.resources[resource].serial) continue;
+            if (events.empty() || !source_.resources()[resource].serial) continue;
 
             // Serial order is intrinsic; the preceding action is supplied by the target resource owner.
             for (std::size_t position = 1; position < events.size(); ++position)
@@ -174,11 +174,11 @@ private:
     Result<void> connect(const GraphEdge & edge) {
 
         // The cut rebuilds serial order once; retaining source copies only duplicates that same resource chain.
-        const auto resource = source_.events[edge.target].resource;
-        if (edge.kind == Relation::Order && source_.events[edge.source].resource == resource && source_.resources[resource].serial) return {};
+        const auto resource = source_.events()[edge.target].resource;
+        if (edge.kind == Relation::Order && source_.events()[edge.source].resource == resource && source_.resources()[resource].serial) return {};
 
         // A wait resolves the target's submitted stream frontier, never the source run's last task.
-        if (!combined_ && edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events[edge.source].resource })) return {};
+        if (!combined_ && edge.kind == Relation::Signal && waits_.contains({ edge.target, source_.events()[edge.source].resource })) return {};
         if (event_ids_.contains(edge.source)) {
             graph_.edges.push_back({ event_ids_.at(edge.source), event_ids_.at(edge.target), edge.kind });
             return {};
@@ -232,13 +232,13 @@ private:
 EntryExtraction::EntryExtraction(const CoarseGraph & source, std::span<const std::size_t> action_roots)
     : source_(source),
       action_roots_(action_roots.begin(), action_roots.end()),
-      scopes_(source.scopes.size()),
-      retained_(source.events.size()),
-      incoming_(source.events.size()),
-      event_order_(source.events.size()) {
-    std::vector<std::optional<std::size_t>> enclosing(source.scopes.size());
-    for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
-        if (const auto parent = source.scopes[scope].info.parent) enclosing[scope] = enclosing[*parent];
+      scopes_(source.scopes().size()),
+      retained_(source.events().size()),
+      incoming_(source.events().size()),
+      event_order_(source.events().size()) {
+    std::vector<std::optional<std::size_t>> enclosing(source.scopes().size());
+    for (std::size_t scope = 0; scope < source.scopes().size(); ++scope) {
+        if (const auto parent = source.scopes()[scope].info.parent) enclosing[scope] = enclosing[*parent];
         if (!action_roots_.contains(scope)) continue;
         if (const auto parent = enclosing[scope]) {
             nested_parents_.insert(*parent);
@@ -248,7 +248,7 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source, std::span<const std
     }
 
     // Every cut shares one immutable source order and boundary index; only local bindings are rebuilt.
-    for (const auto & scope : source.scopes) {
+    for (const auto & scope : source.scopes()) {
         for (const auto & port : scope.ports) {
             retained_[port.event] = true;
             if (port.wait) retained_[port.wait->begin] = true;
@@ -266,28 +266,28 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source, std::span<const std
         for (const auto & access : scope.kv_accesses) retained_[access.start] = retained_[access.finish] = true;
     }
 
-    for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
-        if (const auto parent = source.scopes[scope].info.parent) scopes_[*parent].children.push_back(scope);
+    for (std::size_t scope = 0; scope < source.scopes().size(); ++scope) {
+        if (const auto parent = source.scopes()[scope].info.parent) scopes_[*parent].children.push_back(scope);
     }
-    for (std::size_t work = 0; work < source.work.size(); ++work) {
-        const auto & piece = source.work[work];
+    for (std::size_t work = 0; work < source.work().size(); ++work) {
+        const auto & piece = source.work()[work];
         scopes_[piece.scope].work.push_back(work);
         retained_[piece.start] = retained_[piece.finish] = true;
     }
-    for (std::size_t identity = 0; identity < source.edges.size(); ++identity) {
-        const auto & edge = source.edges[identity];
+    for (std::size_t identity = 0; identity < source.edges().size(); ++identity) {
+        const auto & edge = source.edges()[identity];
         incoming_[edge.target].push_back(identity);
-        const auto resource = source.events[edge.source].resource;
-        if (edge.kind != Relation::Order || source.events[edge.target].resource != resource || !source.resources[resource].serial)
+        const auto resource = source.events()[edge.source].resource;
+        if (edge.kind != Relation::Order || source.events()[edge.target].resource != resource || !source.resources()[resource].serial)
             retained_[edge.source] = retained_[edge.target] = true;
     }
 
     // Keep ownership intact until a specific action has been detached from its surrounding calls.
-    for (std::size_t event = 0; event < source.events.size(); ++event) scopes_[source.events[event].scope].events.push_back(event);
+    for (std::size_t event = 0; event < source.events().size(); ++event) scopes_[source.events()[event].scope].events.push_back(event);
 
-    std::vector<std::set<std::size_t>> next(source_.events.size());
-    for (const auto & work : source_.work) next[work.start].insert(work.finish);
-    for (const auto & edge : source_.edges) next[edge.source].insert(edge.target);
+    std::vector<std::set<std::size_t>> next(source_.events().size());
+    for (const auto & work : source_.work()) next[work.start].insert(work.finish);
+    for (const auto & edge : source_.edges()) next[edge.source].insert(edge.target);
     std::vector<std::size_t> remaining(next.size());
     for (const auto & targets : next) {
         for (const auto target : targets) ++remaining[target];

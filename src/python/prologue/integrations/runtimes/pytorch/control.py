@@ -1,7 +1,5 @@
 """Execute CPU metadata operations and keep native tensors bound to simulated producers."""
 
-from collections import defaultdict
-from dataclasses import dataclass, field
 from itertools import count
 
 import torch
@@ -11,20 +9,21 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from prologue.integrations.runtimes.pytorch.shared import CpuTransfer
 
 
-@dataclass(eq=False)
 class MetadataWork:
-    peer: object
-    handle: object
-    tensor: torch.Tensor | None
-    wait_operation: str
-    context: object = None
-    finished: bool = field(default=False, init=False)
+    def __init__(self, peer, handle: object, tensor: torch.Tensor | None, wait_operation: str, *, context=None) -> None:
+        self.peer = peer
+        self.handle = handle
+        self.tensor = tensor
+        self.wait_operation = wait_operation
+        self.context = context
+        self.finished = False
 
-    def wait(self):
+    def wait(self) -> bool:
         if self.handle is not None and not self.finished:
-            message = self.handle if self.context is None else {"key": self.handle, "execution": self.context.get()}
-            if self.context is not None and message["execution"] is None:
-                raise ValueError("CPU metadata wait requires its native protocol context")
+            message = self.handle
+            if self.wait_operation == "metadata_wait":
+                execution = self.context.get() if self.context is not None else None
+                message = {"key": self.handle, "execution": execution}
             values = self.peer.exchange(self.wait_operation, message)
             if self.tensor is not None:
                 self.tensor.copy_(torch.tensor(values, dtype=self.tensor.dtype).reshape_as(self.tensor))
@@ -86,13 +85,14 @@ def install_distributed(bridge, names):
 class CpuCollectives:
     """Return the virtual protocol's collective result to native control at its existing collective boundary."""
 
-    def __init__(self, peer, world) -> None:
+    def __init__(self, peer, world, groups) -> None:
         self.peer = peer
         self.world = world
+        self.groups = groups
 
     @classmethod
-    def install(cls, peer, world) -> None:
-        install_distributed(cls(peer, world), ("broadcast", "all_gather_into_tensor", "all_reduce"))
+    def install(cls, peer, world, groups) -> None:
+        install_distributed(cls(peer, world, groups), ("broadcast", "all_gather_into_tensor", "all_reduce"))
 
     def exchange(self, kind, tensor, output, group, async_op, **parameters):
         if tensor.device.type != "cpu" or output.device.type != "cpu":
@@ -106,8 +106,9 @@ class CpuCollectives:
             handle = self.peer.exchange(
                 "collective_post",
                 {
-                    "group": group.group_name, "members": members, "kind": kind,
-                    "dtype": str(tensor.dtype), "values": tensor.flatten().tolist(), **parameters,
+                    "group": self.groups.name(group), "members": members, "kind": kind,
+                    "dtype": str(tensor.dtype), "shape": list(tensor.shape),
+                    "bytes": tensor.numel() * tensor.element_size(), "values": tensor.flatten().tolist(), **parameters,
                 },
             )
 
@@ -130,91 +131,11 @@ class CpuCollectives:
         return self.exchange("minimum", tensor, tensor, group, async_op)
 
 
-@dataclass
-class CollectiveCall:
-    header: dict
-    values: dict = field(default_factory=dict)
-    waiting: dict = field(default_factory=dict)
-    consumed: set = field(default_factory=set)
-    result: list | None = None
-
-
-class CollectiveCalls:
-    def __init__(self) -> None:
-        self.pending = {}
-        self.positions = {}
-
-    def post(self, channel, rank, message) -> None:
-        members = message["members"]
-        if rank not in members:
-            raise ValueError("Native CPU collective has an invalid participant")
-
-        # Participants can enter the next broadcast while another receiver is still in the preceding call.
-        group = members, message["group"]
-        participant = group, rank
-        position = self.positions.get(participant, 0)
-        key = (*group, position)
-        header = {name: value for name, value in message.items() if name != "values"}
-        call = self.pending.setdefault(key, CollectiveCall(header))
-
-        if call.header != header:
-            raise ValueError("Native CPU collective participants disagree on the operation")
-        if call.values and len(next(iter(call.values.values()))) != len(message["values"]):
-            raise ValueError("Native CPU collective participants disagree on tensor extent")
-
-        self.positions[participant] = position + 1
-        call.values[rank] = message["values"]
-        kind = message["kind"]
-        if kind == "broadcast":
-            source = message["source"]
-            if source not in members:
-                raise ValueError("Native CPU broadcast source is not a group member")
-
-            # A root can enter another broadcast while late receivers still need this payload.
-            if source in call.values:
-                call.result = call.values[source]
-        elif len(call.values) == len(members):
-            if kind == "gather":
-                call.result = [value for member in members for value in call.values[member]]
-            elif kind == "minimum":
-                dtype = getattr(torch, message["dtype"].removeprefix("torch."))
-                tensors = torch.tensor([call.values[member] for member in members], dtype=dtype)
-                call.result = tensors.amin(dim=0).tolist()
-            else:
-                raise ValueError(f"Unknown native metadata collective: {kind}")
-
-        # Acknowledge submission independently of result readiness, so every actor can submit its graph.
-        channel.send(key)
-        self.complete(key, call)
-
-    def wait(self, channel, rank, handle) -> None:
-        key = tuple(handle)
-        call = self.pending[key]
-        if rank not in call.values or rank in call.consumed:
-            raise ValueError("Native CPU collective wait has no outstanding local operation")
-        call.waiting[rank] = channel
-        self.complete(key, call)
-
-    def complete(self, key, call) -> None:
-        if call.result is None:
-            return
-        for rank, channel in call.waiting.items():
-            channel.send(call.result)
-            call.consumed.add(rank)
-        call.waiting.clear()
-
-        # Completion of one actor never reclaims data still owned by another actor's native Work.
-        if len(call.consumed) == len(call.header["members"]):
-            del self.pending[key]
-
-    def blocked(self):
-        return {channel for call in self.pending.values() for channel in call.waiting.values()}
-
-
 class CpuPointToPoint(CpuTransfer):
-    def __init__(self, peer, world, context) -> None:
+    def __init__(self, peer, world, context, groups) -> None:
         super().__init__(world)
-        self.peer, self.context = peer, context
+        self.peer, self.context, self.groups = peer, context, groups
+        self.outside_flow_sends: list[MetadataWork] = []
 
     def install(self) -> None:
         install_distributed(self, CpuTransfer.operations)
@@ -228,12 +149,29 @@ class CpuPointToPoint(CpuTransfer):
         execution = self.context.get()
         if execution is None:
             raise ValueError("CPU metadata post requires its native protocol context")
+        group = distributed.group.WORLD if group is None else group
         message = self.describe(tensor, group, tag, endpoint, group_endpoint, receiving)
+        message["group"] = self.groups.name(group)
+        message["members"] = tuple(self.world[rank] for rank in distributed.get_process_group_ranks(group))
 
         if not receiving:
             message["values"] = tensor.flatten().tolist()
         handle = self.peer.exchange("metadata_post", {**message, "execution": execution})
-        return MetadataWork(self.peer, handle, tensor if receiving else None, "metadata_wait", context=self.context)
+        # Blocking send/recv consume the interval already measured at post.
+        wait_context = self.context if execution["operation"] in {"isend", "irecv"} else None
+        work = MetadataWork(self.peer, handle, tensor if receiving else None, "metadata_wait", context=wait_context)
+        if not receiving and execution["operation"] == "isend" and not execution["in_flow"]:
+            self.outside_flow_sends = [pending for pending in self.outside_flow_sends if not pending.finished]
+            self.outside_flow_sends.append(work)
+        return work
+
+    def drain(self) -> None:
+        for work in self.outside_flow_sends:
+            work.wait()
+        self.outside_flow_sends.clear()
+
+    def drained(self) -> bool:
+        return all(work.finished for work in self.outside_flow_sends)
 
     def isend(self, tensor, dst=None, group=None, tag=0, group_dst=None):
         return self.post(tensor, group, tag, dst, group_dst, False)
@@ -247,41 +185,4 @@ class CpuPointToPoint(CpuTransfer):
     def recv(self, tensor, src=None, group=None, tag=0, group_src=None):
         work = self.irecv(tensor, src, group, tag, group_src)
         work.wait()
-        return self.world.index(work.handle[1])
-
-
-@dataclass
-class MetadataTransfer:
-    values: list | None = None
-    consumed: set = field(default_factory=set)
-
-
-class PointToPointCalls:
-    """Keep payloads and native channel positions; the core owns readiness and suspended consumers."""
-
-    def __init__(self) -> None:
-        self.positions = defaultdict(count)
-        self.pending = {}
-
-    def post(self, rank, message):
-        source, target = message["source"], message["target"]
-        receiving = message["receiving"]
-        if source == target or rank != (target if receiving else source):
-            raise ValueError("native metadata transfer has an invalid endpoint")
-        route = CpuTransfer.route(message)
-        key = (*route, next(self.positions[route, rank]))
-        transfer = self.pending.setdefault(key, MetadataTransfer())
-        if not receiving:
-            transfer.values = message["values"]
-        return key
-
-    def consume(self, rank, handle):
-        key = tuple(handle)
-        transfer = self.pending[key]
-        if rank not in key[1:3] or rank in transfer.consumed or transfer.values is None:
-            raise ValueError("core released a metadata consumer without a live matching payload")
-        transfer.consumed.add(rank)
-        values = transfer.values if rank == key[2] else None
-        if len(transfer.consumed) == 2:
-            del self.pending[key]
-        return values
+        return self.world.index(work.handle["key"][1])

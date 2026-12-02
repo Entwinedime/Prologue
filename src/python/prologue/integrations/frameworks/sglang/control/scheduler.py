@@ -58,6 +58,7 @@ class NativeScheduler(Scheduler):
     def __init__(self, peer, settings, model_path: str, source, rank: int, workload, workers, local) -> None:
         self.peer = peer
         self.clock_epoch_ns = settings["clock_epoch_ns"]
+        self.world_epoch = settings["world_epoch"]
         self.instance_id = source["id"]
         self.attention_backend = source["attention_backend"]
         worker = source["workers"][rank]
@@ -369,6 +370,15 @@ class NativeScheduler(Scheduler):
 
     def process_batch_result(self, batch, result):
         self.calls.process(super().process_batch_result, batch, result)
+
+    def drain_failure(self) -> str | None:
+        if not self.is_fully_idle():
+            return "native scheduler queues are still active"
+        if PipelineABI.pending_model_sends(self) or not self.metadata_transport.drained():
+            return "native PP sends are still pending"
+        if self.pd is not None and (self.pd.published or self.pd.senders or self.pd.receivers or self.pd.reservations):
+            return "native PD publications or transfers are still pending"
+        return None
 
     def on_idle(self):
         idle = self.is_fully_idle() and not PipelineABI.pending_model_sends(self)

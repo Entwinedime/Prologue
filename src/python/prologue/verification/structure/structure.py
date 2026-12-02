@@ -5,11 +5,12 @@ from subprocess import CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory
 from time import monotonic_ns
 
-from prologue.common.io import read_json
+from prologue.common.diagnostic import ContractError, ErrorCode
+from prologue.common.io import decode_json, read_json
 from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.native import NativeEngineRunner
 from prologue.host.workflow.options import PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import ResidentPrediction
 from prologue.verification.core.source import ProductionEvidence
 from prologue.verification.runner import VerificationRun
 
@@ -49,7 +50,7 @@ class StructureVerification(VerificationRun):
             execution_inputs=timing / "execution-inputs.json",
             execution_trace=True,
         )
-        process = PredictionProcess(options, LibraryRelease(args.libraries), source, self.adapter)
+        process = ResidentPrediction(options, LibraryRelease(args.libraries), source, self.adapter)
         binding = process.task.binding
 
         if binding is None:
@@ -87,11 +88,25 @@ class StructureVerification(VerificationRun):
         try:
             if not process.run():
                 stages["prediction_error"] = "published library has an uncovered target operation"
-        except (RuntimeError, TimeoutError, TimeoutExpired) as error:
+        except ContractError as error:
+            wall_ns["prediction"] = monotonic_ns() - started
+            if error.code is ErrorCode.INVALID_VALUE and error.pointer == "/layouts":
+                try:
+                    detail = decode_json(str(error), limit=16_384)
+                except ValueError:
+                    detail = None
+                if type(detail) is dict and type(detail.get("rejected_layout")) is dict:
+                    return self.finish("measured_layout_difference", first_rejected_action=detail["rejected_layout"],
+                                       diagnostic=error.document())
+            status = "prediction_timeout" if error.code is ErrorCode.CONTROL_TIMEOUT else "prediction_failed"
+            return self.finish(status, diagnostic=error.document())
+        except (RuntimeError, OSError, EOFError, TimeoutExpired) as error:
             stages["prediction_error"] = str(error)
 
         wall_ns["prediction"] = monotonic_ns() - started
-        trace = prediction / ("execution.partial.jsonl" if "prediction_error" in stages else "execution.jsonl")
+        trace = prediction / "execution.jsonl"
+        if process.outcome is not None and process.outcome["status"] in {"cancelled", "stalled"}:
+            return self.finish(process.outcome["status"], diagnostic=process.outcome["result"]["diagnostic"])
         if not trace.is_file():
             if gap := process.gap():
                 status, path = gap

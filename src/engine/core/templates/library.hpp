@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -17,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "core/templates/evidence_gaps.hpp"
 #include "core/contracts/json.hpp"
 
 #include "core/graph/graph.hpp"
@@ -337,6 +339,7 @@ struct GraphInvocation {
     std::map<std::string, std::string> pools{};
     std::map<std::string, StateBindings> state_inputs{};
     std::map<std::string, std::string> verified_pool_owners{};
+    std::stop_token stop{};
 };
 
 struct QualifiedPacking {
@@ -404,6 +407,7 @@ struct LocalImplementation {
 struct SelectionGap {
     StructuredValue details;
     std::string pointer{"/selection"};
+    std::optional<StructuralGap> structural{};
 };
 
 template<class T>

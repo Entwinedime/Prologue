@@ -20,7 +20,10 @@ class EnvelopeVerification:
         for graph, work in flow.get("demand", ()):
             self.work.graph(name, WorkCatalog(self.directory / graph, self.directory / work))
         for point in flow.get("gaps", ()):
-            self.work.gap(name, read_json(self.directory / point))
+            evidence = read_json(self.directory / point)
+            if evidence.get("status") == "cost_diagnostic":
+                raise ValueError("envelope verification requires independently declared work coordinates")
+            self.work.gap(name, evidence)
         if flow.get("demand") and flow.get("gaps"):
             self.work.targets[name] = "observed_graph_and_prediction_gaps"
 

@@ -107,6 +107,9 @@ struct StructuredValue {
     static StructuredValue object() { return SortedObject{}; }
     static StructuredValue array(std::initializer_list<StructuredValue> items = {}) { return Array(items); }
 
+    template<class T> bool is_type() const noexcept { return std::holds_alternative<T>(value); }
+    std::size_t get_ordinal() const { return static_cast<std::size_t>(get<std::int64_t>()); }
+    std::string diagnostic_text() const;
     bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(value); }
     bool is_object() const noexcept { return std::holds_alternative<SortedObject>(value); }
     bool is_array() const noexcept { return std::holds_alternative<Array>(value); }
@@ -182,12 +185,6 @@ inline StructuredValue wire_ordinals(std::span<const std::size_t> values) {
     return items;
 }
 
-inline StructuredValue without_fields(const StructuredValue & value, std::initializer_list<std::string_view> excluded) {
-    StructuredValue::SortedObject projected;
-    for (const auto & [key, row] : value.members())
-        if (std::ranges::find(excluded, key) == excluded.end()) projected.emplace(key, row);
-    return projected;
-}
 
 class JsonCursor {
 public:
@@ -198,6 +195,12 @@ public:
     [[nodiscard]] Result<JsonCursor> field(std::string_view key) const;
     [[nodiscard]] Result<std::optional<JsonCursor>> optional_field(std::string_view key) const;
     [[nodiscard]] Result<JsonCursor> element(std::size_t index) const;
+
+    [[nodiscard]] Result<void> require_fields(std::initializer_list<std::string_view> allowed) const {
+        return as<StructuredValue::SortedObject>().and_then([&](const auto * fields) {
+            return prologue::require_fields(*fields, allowed, pointer_);
+        });
+    }
 
     template<class T>
     [[nodiscard]] Result<const T *> as() const {
@@ -298,9 +301,11 @@ extern template Result<std::set<std::string>> JsonCursor::read<std::set<std::str
 extern template Result<std::set<std::size_t>> JsonCursor::read<std::set<std::size_t>>(std::string_view) const;
 extern template Result<std::map<std::string, std::int64_t>> JsonCursor::read<std::map<std::string, std::int64_t>>(std::string_view) const;
 
+[[nodiscard]] Result<std::string> read_json_bytes(const std::filesystem::path & path);
+
 class JsonDocument {
 public:
-    [[nodiscard]] static Result<JsonDocument> parse(std::string_view input);
+    [[nodiscard]] static Result<JsonDocument> parse(std::string_view input, std::int64_t * root_request_id = nullptr);
     [[nodiscard]] static Result<JsonDocument> read(const std::filesystem::path & path);
     JsonDocument(JsonDocument &&) = default;
     JsonDocument & operator=(JsonDocument &&) = default;
@@ -338,6 +343,7 @@ enum class DigestDomain { template_definition, template_frame, interface, layout
                           manifest, release, build_step, shared };
 
 [[nodiscard]] Result<std::string> wire_json(const StructuredValue & value);
+StructuredValue diagnostic_document(const Diagnostic & diagnostic);
 [[nodiscard]] Result<std::string> canonical_utf8(const StructuredValue & value);
 [[nodiscard]] Result<std::string> content_id(DigestDomain domain, const StructuredValue & value);
 [[nodiscard]] Result<void> validate_release(const StructuredValue & release, std::span<const std::string> capture_ids);

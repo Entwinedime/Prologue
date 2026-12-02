@@ -236,24 +236,24 @@ CostGap WorkCosts::gap(const Estimate & estimate, const WorkFeatures & features,
 
 GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, nlohmann::json * first_gap,
                              bool record_bindings) const {
-    if (origins.size() != graph.work.size()) throw std::logic_error("cost queries require one origin per instantiated work interval");
+    if (origins.size() != graph.work().size()) throw std::logic_error("cost queries require one origin per instantiated work interval");
     WorkCoordinates coordinates(graph);
     GraphTiming result;
-    result.work_ns.reserve(graph.work.size());
-    if (record_bindings) result.model_bindings.reserve(graph.work.size());
-    for (std::size_t index = 0; index < graph.work.size(); ++index) {
-        const auto & work = graph.work[index];
+    result.work_ns.reserve(graph.work().size());
+    if (record_bindings) result.model_bindings.reserve(graph.work().size());
+    for (std::size_t index = 0; index < graph.work().size(); ++index) {
+        const auto & work = graph.work()[index];
         const auto & origin = origins[index];
-        const auto & scope = graph.scopes[work.scope];
+        const auto & scope = graph.scopes()[work.scope];
         const auto & geometry = coordinates[coordinates.index(work)];
         const auto cost = origin.legacy
             ? work_estimate(model_indices_.at(origin.definition), origin.interval, work.kind, geometry) : Estimate{};
 
         if (!cost.service_ns && (!first_gap || first_gap->is_null())) {
             auto missing = gap(cost, geometry, {
-                { "action_site", graph.scopes.front().info.site },
+                { "action_site", graph.scopes().front().info.site },
                 { "site", scope.info.site }, { "implementation", scope.info.implementation },
-                { "scope", scope.info.role }, { "work", work_name(work.kind) }, { "resource", graph.resources[work.resource].role },
+                { "scope", scope.info.role }, { "work", work_name(work.kind) }, { "resource", graph.resources()[work.resource].role },
                 { "definition", definitions_[origin.definition]->document() }, { "interval", origin.interval },
                 { "legacy_origin", origin.legacy },
             });

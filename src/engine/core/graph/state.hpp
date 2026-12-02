@@ -104,6 +104,7 @@ struct KvAccess {
     std::optional<TokenRangeRule> rule;
 
     [[nodiscard]] static Result<KvAccess> read(const StructuredValue & source);
+    [[nodiscard]] static Result<KvAccess> read(const JsonCursor & cursor);
     StructuredValue document() const;
 };
 
@@ -119,6 +120,7 @@ struct SlotAccess {
     std::string publication;
 
     [[nodiscard]] static Result<SlotAccess> read(const StructuredValue & source);
+    [[nodiscard]] static Result<SlotAccess> read(const JsonCursor & cursor);
     StructuredValue document() const;
 };
 

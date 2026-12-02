@@ -284,19 +284,34 @@ class NativeEngineRunner:
         return version
 
     @contextmanager
-    def start(self, *arguments, **options):
+    def start(self, *arguments, cached=False, **options):
         _subreaper()
-        with self._slot() as path:
-            identity = (*self.inode, self.sha256)
-            if self.verified_version != identity:
-                self._version(path)
-                self.verified_version = identity
-            self.remaining()
-            process = _GroupProcess([path, *map(str, arguments)], start_new_session=True, close_fds=True, **options)
-            try:
+        if cached:
+            with _open_binary(self.binary) as pinned:
+                descriptor = pinned.fileno()
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if _identity(pinned) != (self.inode, self.sha256):
+                    raise ValueError("native engine changed during pinning")
+                path = Path(f"/proc/{os.getpid()}/fd/{descriptor}")
+                with self._start(path, arguments, options) as process:
+                    yield process
+        else:
+            with self._slot() as path, self._start(path, arguments, options) as process:
                 yield process
-            finally:
-                reap_process_group(process, self.grace)
+
+    @contextmanager
+    def _start(self, path, arguments, options):
+        identity = (*self.inode, self.sha256)
+        if self.verified_version != identity:
+            self._version(path)
+            self.verified_version = identity
+        self.remaining()
+        process = _GroupProcess([path, *map(str, arguments)], start_new_session=True,
+                                close_fds=True, **options)
+        try:
+            yield process
+        finally:
+            reap_process_group(process, self.grace)
 
     def run(self, *arguments, **options):
         with self.start(*arguments, **options) as process:

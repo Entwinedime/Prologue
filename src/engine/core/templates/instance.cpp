@@ -80,6 +80,8 @@ public:
 
         // Allocate all local boundaries before resolving cross-scope references; no event is copied or guessed.
         for (std::size_t scope = 0; scope < scopes_.size(); ++scope) {
+            if (invocation_.stop.stop_requested())
+                return std::unexpected(Diagnostic{ErrorCode::cancelled, "", "job cancelled"});
             const auto definition_id = scopes_[scope].frame->definition;
             const auto * bindings = scopes_[scope].frame;
             const auto & definition = *library_.definitions[definition_id];
@@ -162,6 +164,8 @@ public:
 
 private:
     Result<void> validate_inputs(const TemplateFrame & frame, GraphSize & size) {
+        if (invocation_.stop.stop_requested())
+            return std::unexpected(Diagnostic{ErrorCode::cancelled, "", "job cancelled"});
         const auto & definition = *library_.definitions[frame.definition];
         ++size.scopes;
         size.events += definition.events.size();
@@ -484,6 +488,8 @@ private:
 
 Result<CoarseGraph> TemplateLibrary::instantiate(const TemplateEntry & entry, const GraphInvocation & invocation,
                                          std::vector<TemplateInterval> * origins) const {
+    if (invocation.stop.stop_requested())
+        return std::unexpected(Diagnostic{ErrorCode::cancelled, "", "job cancelled"});
     if (&invocation.domain != &domain && invocation.domain != domain)
         return invalid_value("target implementation domain differs from the template source");
     if (!invocation.environment || !invocation.environment->is_object())

@@ -18,6 +18,19 @@ class ErrorCode(str, Enum):  # noqa: UP042 - preserve the public qualified strin
     UNAUTHORIZED_REBINDING = "unauthorized_rebinding"
     CYCLE = "cycle"
     UNPROVEN_TEMPLATE = "unproven_template"
+    INTEGER_OVERFLOW = "integer_overflow"
+    FRAME_TOO_LARGE = "frame_too_large"
+    ALLOWANCE_EXHAUSTED = "allowance_exhausted"
+    UNAUTHORIZED_PEER = "unauthorized_peer"
+    STALE_GENERATION = "stale_generation"
+    TIMELINE_STALLED = "timeline_stalled"
+    CONTROL_RESET_FAILED = "control_reset_failed"
+    CONTROL_TEARDOWN_FAILED = "control_teardown_failed"
+    CONTROL_TIMEOUT = "control_timeout"
+    UNMODELED = "unmodeled"
+    OUTSIDE_SAMPLE_RANGES = "outside_sample_ranges"
+    CANCELLED = "cancelled"
+    TEMPLATE_GAP = "template_gap"
 
 
 class ContractError(ValueError):
@@ -25,3 +38,6 @@ class ContractError(ValueError):
         super().__init__(detail)
         self.code = code
         self.pointer = pointer
+
+    def document(self) -> dict[str, str]:
+        return {"code": self.code.value, "pointer": self.pointer, "detail": str(self)}

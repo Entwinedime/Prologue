@@ -1,7 +1,5 @@
 """Connect real metadata collectives and point-to-point calls to their scheduler boundaries."""
 
-from __future__ import annotations
-
 import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar

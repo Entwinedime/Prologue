@@ -55,7 +55,7 @@ Result<Linear> linear(const StructuredValue & value) {
     if (const auto * variable = std::get_if<std::string>(&value.value); variable && !variable->empty())
         return Linear{{{*variable, 1}}, 0};
     const auto op = operation(value);
-    if (op != "add" && op != "mul") return invalid();
+    if ((op != "add" && op != "mul") || value.size() < 2) return invalid();
     Linear result{{}, op == "add" ? 0 : 1};
     bool variable_factor = false;
     for (std::size_t i = 1; i < value.size(); ++i) {

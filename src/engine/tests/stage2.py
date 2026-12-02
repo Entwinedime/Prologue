@@ -5,7 +5,6 @@ import io
 import operator
 import os
 import random
-import socket
 import subprocess
 import sys
 from array import array
@@ -36,6 +35,7 @@ from prologue.host.libraries.templates import TemplatePublication
 from prologue.host.performance.requirements import CostRequirements
 from prologue.host.runtime.native import NativeEngineRunner
 from prologue.integrations.frameworks.sglang.shared.resources import SourceLayout
+from stage_fixtures import broker, fixture_timeout, rank_program, resident, simulate_input, simulate_resident
 from stage_fixtures import observation as fixture_observation
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -935,40 +935,38 @@ def pipeline_configure(build):
                     {"id": "request", "arrival_ns": 0, "prompt_tokens": 1, "output_tokens": 1},
                 ]},
             })
-            endpoint = path / f"pp-{depth}.sock"
-            with socket.socket(socket.AF_UNIX) as listener:
-                listener.bind(str(endpoint))
-                listener.listen()
-                listener.settimeout(3)
-                with runner.start("serve", path, task, output, "--costs", costs, "--control-socket", endpoint,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-                    with listener.accept()[0] as peer, peer.makefile("rb") as stream:
-                        peer.settimeout(3)
-                        first = stream.readline()
-                        if not first:
-                            _, failure = process.communicate(timeout=3)
-                            raise AssertionError(failure.decode())
-                        source = decode_json(first)
-                        assert source["kind"] == "source"
-                        configured = decode_json(stream.readline())
-                        assert configured["kind"] == "configure"
-                        [instance] = configured["instances"]
-                        assert instance["settings"]["pp_async_batch_depth"] == depth and len(instance["groups"]) == 2
-                    process.communicate(timeout=3)
-                    assert process.returncode and not output.exists()
+            class ConfigureProbe:
+                def advance(self, register, *, wait):
+                    return "quiescent", []
+
+            def configuration(plan, roles, epoch, *, depth=depth):
+                [instance] = plan["settings"]["instances"]
+                assert instance["settings"]["pp_async_batch_depth"] == depth and len(instance["groups"]) == 2
+                return nullcontext(ConfigureProbe())
+
+            with TemporaryDirectory(prefix="plg-") as scratch:
+                endpoint = Path(scratch) / "worker.sock"
+                with broker(endpoint, configuration), resident(runner.binary) as (client, *_):
+                    try:
+                        simulate_resident(client, simulate_input(task, path, endpoint,
+                            {"mode": "modeled", "performance_path": str(costs)}, outputs={"result_path": str(output)}))
+                    except ContractError as failure:
+                        assert "priming" in str(failure), failure
+                    else:
+                        raise AssertionError("expected early fixture rank exit")
+            assert not output.exists()
         legacy = template_projection(read_json(path / "0.json"))
         TemplateCatalog.write_shard(path, "0.json", legacy)
         split = read_json(path / "0.json")
         split["entries"][0]["action"] = "not_registered"
         write_json(path / "0.json", split)
-        with socket.socket(socket.AF_UNIX) as listener:
-            endpoint = path / "legacy.sock"
-            listener.bind(str(endpoint))
-            listener.listen()
-            result = subprocess.run([runner.binary, "serve", path, task, output, "--costs", costs,
-                                     "--control-socket", endpoint], capture_output=True, timeout=4, check=False)
-        required = decode_json(result.stderr)
-        assert result.returncode == 1 and (required["code"], required["pointer"]) == ("invalid_reference", "/action")
+        with resident(runner.binary) as (client, *_):
+            try:
+                simulate_resident(client, simulate_input(task, path, None, {"mode": "nominal"}))
+            except ContractError as failure:
+                assert (failure.code.value, failure.pointer) == ("invalid_reference", "/action")
+            else:
+                raise AssertionError("unregistered action was accepted")
 
 
 def pp_wait_publication(build, path):
@@ -1379,7 +1377,9 @@ def abi_reloads(build):
 
 def template_suite(build: Path) -> None:
     with TemporaryDirectory(dir=build) as cwd, ThreadPoolExecutor(max_workers=5) as pool:
-        native_suite = pool.submit(subprocess.run, [build / "stage2_templates_consumer"], check=True, timeout=4)
+        native_suite = pool.submit(
+            subprocess.run, [build / "stage2_templates_consumer"], check=True, timeout=fixture_timeout(4),
+        )
         cli = pool.submit(importlib.import_module, "prologue.host.cli.cli")
         delegated = Path(cwd) / "delegation"
         delegated.mkdir()
@@ -1839,43 +1839,19 @@ def serving_cost_gap(build, path, environment, projection, action, costs):
     }], "workload": {"prefixes": {}, "requests": [
         {"id": "request", "arrival_ns": 0, "prompt_tokens": 1, "output_tokens": 1},
     ]}})
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(endpoint))
-        listener.listen()
-        listener.settimeout(4)
-        with runner.start("serve", path, task, output, "--costs", costs, "--control-socket", endpoint,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            with listener.accept()[0] as peer, peer.makefile("rwb") as stream:
-                peer.settimeout(4)
-
-                def expect(kind):
-                    line = stream.readline()
-                    if not line:
-                        raise AssertionError(process.communicate(timeout=4)[1].decode())
-                    row = decode_json(line)
-                    assert row["kind"] == kind, row
-                    return row
-
-                def send(row):
-                    stream.write((encode_json(row) + "\n").encode())
-                    stream.flush()
-
-                expect("source")
-                expect("configure")
-                expect("turn")
-                send({"kind": "call", "message": {"kind": "ready"}})
-                expect("turn")
-                send({"kind": "call", "id": 0, "message": {"kind": "idle", "group": "instance/0", "waiting": True}})
-                assert expect("turn")["reply"] == 0
-                send({"kind": "call", "id": 1, "message": {"kind": "input", "group": "instance/0", "waiting": False,
-                                                           "in_flow": False, "context": {}, "poll_deadline_ns": None}})
-                assert expect("turn")["reply"] == 1
-                send({"kind": "call", "id": 2, "waiting": True,
-                      "message": {"kind": "action", "group": "instance/0", "outputs": [], **action}})
-                assert not stream.readline()
-            _, failure = process.communicate(timeout=4)
-            assert process.returncode == 1 and (path / "cost-gap.json").exists(), failure.decode()
-    gap = read_json(path / "cost-gap.json")
+    with TemporaryDirectory(prefix="plg-") as scratch:
+        endpoint = Path(scratch) / "worker.sock"
+        with rank_program([action | {"outputs": []}]) as program, broker(endpoint, program):
+            with resident(runner.binary) as (client, *_):
+                try:
+                    simulate_resident(client, simulate_input(task, path, endpoint,
+                        {"mode": "modeled", "performance_path": str(costs)}, outputs={"result_path": str(output)}))
+                except ContractError as failure:
+                    assert failure.code.value == "unmodeled" and failure.pointer == "/basis/performance_path"
+                    gap = decode_json(str(failure))
+                else:
+                    raise AssertionError("unmodeled runtime work was accepted")
+    assert not output.exists()
     assert gap["status"] == "unseen_work" and gap["legacy_origin"] is False
     requirements = CostRequirements()
     point = requirements.gap("runtime", gap)
@@ -1949,6 +1925,28 @@ def verify_delegated_cli(runner, path, facts):
     write_json(sources, [str(library)])
     runner.run_model("link-templates", linked, sources)
     assert (linked / "0.json").exists()
+    empty = path / "empty-template.json"
+    definition = {key: [] for key in (
+        "parameters", "fixed", "resources", "events", "imports", "exports", "work", "edges", "ports",
+        "children", "kv_accesses", "slot_accesses",
+    )} | {"role": "output_skip", "implementation": "fixture"}
+    frame = {"definition": 0, "site": "fixture", "guard": {"branches": [], "extents": 1},
+             "bindings": {}, "constants": {}, "resources": [], "state": {"kv": [], "slots": []},
+             "tensors": [], "children": []}
+    write_json(empty, {"domain": projection["domain"], "local_domain": projection["local_domain"],
+                       "resources": [], "definitions": [definition], "implementations": [],
+                       "entries": [{"action": "output_skip", "condition": {}, "frame": frame, "observations": []}]})
+    for filenames, code, pointer in (
+        ([empty], "invalid_value", "/resources"),
+        ([library, library], "conflict", "/resources/0/rank"),
+    ):
+        write_json(sources, list(map(str, filenames)))
+        output = path / "rejected-linked"
+        process = subprocess.run([runner.binary, "link-templates", sources, output], capture_output=True,
+                                 timeout=4, check=False)
+        diagnostic = decode_json(process.stderr)
+        assert process.returncode == 1 and (diagnostic["code"], diagnostic["pointer"]) == (code, pointer), diagnostic
+        assert not output.exists()
 
     def deny(operation, destination, *inputs):
         process = subprocess.run([runner.binary, operation, *inputs, destination], text=True,

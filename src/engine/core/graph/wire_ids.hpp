@@ -1,5 +1,6 @@
 #pragma once
 
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -22,7 +23,7 @@ public:
             if (*id < 0 || !sorted.emplace(*id, &row->value()).second)
                 return invalid_value("negative or repeated graph declaration ID", append_json_pointer(row->pointer(), "id"));
         }
-        WireIds result;
+        WireIds result(**values, cursor.pointer());
         for (const auto & [id, row] : sorted) {
             result.indices_.emplace(id, result.rows_.size());
             result.rows_.push_back(row);
@@ -51,7 +52,7 @@ public:
         std::vector<std::vector<std::size_t>> successors(rows_.size());
         std::set<std::size_t> ready;
         for (std::size_t i = 0; i < rows_.size(); ++i) {
-            const JsonCursor cursor(*rows_[i], "/scopes");
+            const auto cursor = row(*rows_[i]);
             const auto parent = cursor.field("parent");
             if (!parent) return std::unexpected(parent.error());
             if (parent->value().is_null()) ready.insert(i);
@@ -83,8 +84,17 @@ public:
         return {};
     }
 
+    [[nodiscard]] JsonCursor row(const StructuredValue & value) const {
+        const auto ordinal = std::distance(source_.data(), &value);
+        return JsonCursor(value, append_json_pointer(pointer_, std::to_string(ordinal)));
+    }
+
 private:
-    WireIds() = default;
+    WireIds(const StructuredValue::Array & source, std::string pointer)
+        : source_(source), pointer_(std::move(pointer)) {}
+
+    const StructuredValue::Array & source_;
+    std::string pointer_;
     std::map<std::int64_t, std::size_t> indices_;
     std::vector<const StructuredValue *> rows_;
     std::vector<std::int64_t> ids_;

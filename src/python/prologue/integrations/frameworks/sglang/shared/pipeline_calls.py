@@ -1,6 +1,6 @@
 """Describe pipeline messages and the native tensor, stream and signature contract."""
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -100,7 +100,7 @@ class PipelineMessages:
         return translated
 
     @staticmethod
-    def fields(message: _Message, entries: Iterable[Any], *, paired: bool) -> list[dict]:
+    def fields(message: _Message, entries: Iterable[Any], *, paired: bool) -> Iterator[dict[str, Any]]:
 
         # Attribute the native loop's current field, including equal-shaped tensors and sliced views.
         for name, value in entries:

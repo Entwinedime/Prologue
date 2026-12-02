@@ -134,9 +134,9 @@ nlohmann::json WorkFeatures::document() const {
 }
 
 std::size_t WorkCoordinates::index(const GraphWork & work) {
-    const auto & scope = graph_.scopes[work.scope];
+    const auto & scope = graph_.scopes()[work.scope];
     if (work.copy) {
-        points_.emplace_back(*work.copy, scope, graph_.resources[work.resource]);
+        points_.emplace_back(*work.copy, scope, graph_.resources()[work.resource]);
         return points_.size() - 1;
     }
 

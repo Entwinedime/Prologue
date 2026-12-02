@@ -1,5 +1,4 @@
 #include "core/legacy/result_bridge.hpp"
-#include "adapters/sglang/templates.hpp"
 #include "pbt_seed.hpp"
 #include "core/templates/library.hpp"
 #include "core/templates/guard.hpp"
@@ -128,6 +127,11 @@ void guards_and_permissions() {
             == GuardOverlap::unproven_template);
     const auto nonlinear = require_linear_guard(Json::array({"eq", Json::array({"mul", "x", "y"}), 1}));
     require(!nonlinear && nonlinear.error().code() == ErrorCode::invalid_value);
+
+    for (const auto op : {"add", "mul"}) {
+        const auto empty = require_linear_guard(Json::array({"eq", Json::array({op}), 0}));
+        require(!empty && empty.error().code() == ErrorCode::invalid_value);
+    }
 
     const std::set read{StateAccess::Read};
     const std::set write{StateAccess::Write};
@@ -493,7 +497,8 @@ void positional_member_causality() {
         const auto selected = unwrap_or_throw(TemplateSelection::build(accepted).value().select("query", Json::object(), parameters, {}, work));
         const GraphInvocation invoke{parameters, accepted.resources, std::make_shared<const Json>(work), "position",
                                      environment, accepted.domain, {}};
-        require(unwrap_or_throw(accepted.instantiate(selected, invoke)).scopes.size() == static_cast<std::size_t>(size + 1));
+        const auto expanded = unwrap_or_throw(accepted.instantiate(selected, invoke));
+        require(expanded.scopes().size() == static_cast<std::size_t>(size + 1));
     }
     const auto baseline = unwrap_or_throw(accepted.call_interface(root));
     for (const auto & guard : {Json(0), Json::array({"eq", 0, 1}),
@@ -507,8 +512,9 @@ void positional_member_causality() {
             const auto emitted = unwrap_or_throw(accepted.expand_members(selected.frame, input));
             require(emitted.children.size() == size && emitted.children[0].child_slot == 0);
             if (size > 1) require(emitted.children[1].child_slot == 1);
-            require(unwrap_or_throw(accepted.instantiate(selected, {parameters, accepted.resources, std::make_shared<const Json>(input),
-                       "position", environment, accepted.domain, {}})).scopes.size() == size + 1);
+            const auto expanded = unwrap_or_throw(accepted.instantiate(selected, {parameters, accepted.resources, std::make_shared<const Json>(input),
+                       "position", environment, accepted.domain, {}}));
+            require(expanded.scopes().size() == size + 1);
         }
     }
     install(Json::array({branch(0, initial), branch(1, Json::array({"le", 2, "i"}))}));
@@ -846,9 +852,10 @@ void candidate_binding_order() {
     const auto checked = probe(small, rows(1), 1);
     const auto selection = TemplateSelection::build(checked).value();
     const auto work = std::make_shared<const Json>(rows(1));
-    require(unwrap_or_throw(checked.instantiate(unwrap_or_throw(selection.select("query", Json::object(), small, {}, *work)),
+    const auto candidate = unwrap_or_throw(checked.instantiate(unwrap_or_throw(selection.select("query", Json::object(), small, {}, *work)),
                                {small, checked.resources, work, "candidate", std::make_shared<const Json>(Json::object()),
-                                checked.domain, {}})).scopes.size() == 3);
+                                checked.domain, {}}));
+    require(candidate.scopes().size() == 3);
     probe(large, rows(2), 0);
     root.children[0].arguments["width"] = width;
     root.children[1].arguments["width"] = unwrap_or_throw(Expression::parse(Json::array({"add", "new_tokens", 1})));
@@ -916,6 +923,14 @@ void mapped_members() {
     const auto map = MapMembers::read({{"input", "members"}, {"member_slot", "row"}, {"index_slot", "index"},
                                       {"body", branches}, {"results", Json{{"value", "int64"}, {"grammar", "bool"}}},
                                       {"reductions", reductions}}).value();
+    for (const auto & [member_slot, index_slot] : {std::pair{"row", "row"}, {"row", "row.value"}, {"row.value", "row"}}) {
+        auto overlapping = map.document();
+        overlapping["member_slot"] = member_slot;
+        overlapping["index_slot"] = index_slot;
+        const auto rejected = MapMembers::read(overlapping);
+        require(!rejected && rejected.error().code() == ErrorCode::invalid_value &&
+                rejected.error().pointer() == "/map_members/index_slot");
+    }
     auto changed_preimage = map.document();
     changed_preimage.at("body").at(0).at("results")["value"] = Json::array({"add", "row.value", 0});
     const auto changed_map = MapMembers::read(changed_preimage).value();
@@ -975,8 +990,8 @@ void mapped_members() {
                                    "member-fixture", environment, library.domain, {}};
         std::vector<TemplateInterval> origins;
         const auto graph = unwrap_or_throw(library.instantiate(entry, call, &origins));
-        require(graph.edges.empty() && graph.work.size() == result.children.size());
-        require(graph.scopes.size() == result.children.size() + 1 && origins.size() == result.children.size());
+        require(graph.edges().empty() && graph.work().size() == result.children.size());
+        require(graph.scopes().size() == result.children.size() + 1 && origins.size() == result.children.size());
         for (std::size_t index = 0; index < origins.size(); ++index)
             require(!origins[index].legacy && origins[index].definition == result.children[index].child_slot);
     }
@@ -1018,7 +1033,7 @@ void mapped_members() {
                                                              {"prebuilt_members", Json::array()}});
     const GraphInvocation call{overflow, library.resources, call_work, "empty", environment, library.domain, {}};
     const auto graph = unwrap_or_throw(library.instantiate(entry, call));
-    require(graph.work.empty() && graph.edges.empty() && graph.events.size() == 1);
+    require(graph.work().empty() && graph.edges().empty() && graph.events().size() == 1);
 
     TemplateDefinition invalid_parent;
     invalid_parent.role = "output_skip";
@@ -1087,11 +1102,13 @@ void recursive_certificates() {
     const auto environment = std::make_shared<const Json>(Json{{"pool_generations", proof.pool_generations}});
     const GraphInvocation invocation{parameters, library.resources, work, "rebind", environment, library.domain, {}, {},
                                      {{local.state_domain, local.state_domain}}};
-    require(unwrap_or_throw(library.instantiate(library.entries[0], invocation)).scopes.back().slot_accesses.front().value.access == StateAccess::Read);
+    const auto initial_graph = unwrap_or_throw(library.instantiate(library.entries[0], invocation));
+    require(initial_graph.scopes().back().slot_accesses.front().value.access == StateAccess::Read);
     auto placed = invocation;
     placed.pools[local.state_domain] = "participant/rank0";
     placed.verified_pool_owners = placed.pools;
-    require(unwrap_or_throw(library.instantiate(library.entries[0], placed)).scopes.back().slot_accesses.front().value.pool == "participant/rank0");
+    const auto rebound_graph = unwrap_or_throw(library.instantiate(library.entries[0], placed));
+    require(rebound_graph.scopes().back().slot_accesses.front().value.pool == "participant/rank0");
     const auto deny = [](const auto & function) {
         try {
             function();
@@ -1110,7 +1127,8 @@ void recursive_certificates() {
     auto local_input = invocation;
     local_input.state_inputs.emplace("late", late.state);
     unwrap_or_throw(inherited.validate_observations());
-    require(unwrap_or_throw(inherited.instantiate(inherited.entries[0], local_input)).scopes.back().slot_accesses.front().value.pool == local.state_domain);
+    const auto local_graph = unwrap_or_throw(inherited.instantiate(inherited.entries[0], local_input));
+    require(local_graph.scopes().back().slot_accesses.front().value.pool == local.state_domain);
     local_input.pools["other"] = "other";
     local_input.state_inputs.at("late").slots = {"other"};
     deny([&] { unwrap_or_throw(inherited.instantiate(inherited.entries[0], local_input)); });
@@ -1153,7 +1171,8 @@ void recursive_certificates() {
     actual.work = std::make_shared<const Json>(Json{{"members", Json::array({
         Json{{"id", "a"}, {"new_tokens", 1}, {"context_tokens", 0}}})}});
     unwrap_or_throw(kv.validate_observations());
-    require(unwrap_or_throw(kv.instantiate(kv.entries[0], actual)).scopes.back().kv_accesses.front().value.slice.begin == 16);
+    const auto bound_graph = unwrap_or_throw(kv.instantiate(kv.entries[0], actual));
+    require(bound_graph.scopes().back().kv_accesses.front().value.slice.begin == 16);
     dependent.state.kv[0].slice = {64, 32, 48};
     actual.state_inputs.at("late") = dependent.state;
     deny([&] { unwrap_or_throw(TemplateLibrary::read(kv.document())); });
@@ -1180,7 +1199,8 @@ void recursive_certificates() {
     relayed.state.kv[0].slice = {64, 16, 32};
     actual.state_inputs.at("late") = relayed.state;
     unwrap_or_throw(kv.validate_observations());
-    require(unwrap_or_throw(kv.instantiate(kv.entries[0], actual)).scopes.back().kv_accesses.front().value.slice.begin == 16);
+    const auto relay_graph = unwrap_or_throw(kv.instantiate(kv.entries[0], actual));
+    require(relay_graph.scopes().back().kv_accesses.front().value.slice.begin == 16);
     auto & rebound = bad.entries[0].frame.children[0].children[0];
     rebound.rebinding->states[0].grant.permissions = {StateAccess::Write};
     read.slot_accesses.front().access = StateAccess::Write;
@@ -1505,7 +1525,8 @@ void fixed_row_ownership() {
     require(selected.frame.definition == good_id);
     GraphInvocation call{parameters, library.resources, std::make_shared<const Json>(work), "row",
                          std::make_shared<const Json>(Json::object()), library.domain, {}};
-    require(unwrap_or_throw(library.instantiate(selected, call)).scopes.size() == 3);
+    const auto selected_graph = unwrap_or_throw(library.instantiate(selected, call));
+    require(selected_graph.scopes().size() == 3);
 
     const auto query = [&](const TemplateSelection & index, const Json & input) {
         return index.query({{"domain", library.domain}, {"action", "query"}, {"condition", Json::object()},
@@ -1607,7 +1628,8 @@ void fixed_row_ownership() {
         require(unwrap_or_throw(query(index, input)).at("status") == Json("covered"));
         auto invocation = call;
         invocation.work = std::make_shared<const Json>(input);
-        require(unwrap_or_throw(library.instantiate(match, invocation)).scopes.size() == 1);
+        const auto expanded = unwrap_or_throw(library.instantiate(match, invocation));
+        require(expanded.scopes().size() == 1);
     };
     auto zero_slices = mapped;
     zero_slices.ports[0].tensor = TensorRule{"fp16", {zero}, std::make_shared<const RowPacking>(RowPacking{"table", zero, one, {zero, one}})};
@@ -1909,49 +1931,6 @@ void position_properties(std::size_t index, std::mt19937_64 & random) {
                 "row observations and possible overflow cannot certify an index phase");
 }
 
-void malformed_native(std::size_t index, const Json & bad) {
-    GraphBuilder graph;
-    auto environment = Json{{"framework", "sglang"}};
-    graph.scopes.resize(2);
-    graph.scopes[0].info.role = "window";
-    graph.scopes[1].info.parent = 0;
-    auto & call = graph.scopes[1].info;
-    call.role = "signal_wait";
-    call.site = "mutated";
-    call.bindings = Json::object();
-    Json work = Json::object();
-    std::string pointer = "/scopes/1/bindings/device_wait";
-    switch (index % 12) {
-    case 0: environment["framework"] = bad; pointer = "/environment/framework"; break;
-    case 1: break;
-    case 2: call.bindings["device_wait"] = bad; break;
-    case 3: call.bindings["device_wait"] = true; pointer = "/scopes/1/work/context"; break;
-    case 4: call.bindings["device_wait"] = true; work["context"] = bad; pointer = "/scopes/1/work/context"; break;
-    case 5: call.role = "signal_record"; work["context"] = Json::object(); pointer = "/scopes/1/work/context/record_stream"; break;
-    case 6: call.role = "stream_wait"; call.bindings["streams"] = bad; pointer = "/scopes/1/bindings/streams"; break;
-    case 7: call.role = "gather"; call.bindings["collective"] = bad; pointer = "/scopes/1/bindings/collective"; break;
-    case 8: call.role = "transfer_send"; pointer = "/scopes/1/bindings/dtype"; break;
-    case 9: call.role = "segment"; pointer = "/scopes/1/bindings/segment"; break;
-    case 10:
-        call.role = "segment";
-        call.bindings["segment"] = Json{{"owner", "result"}};
-        pointer = "/scopes/1/work/continuation";
-        break;
-    case 11:
-        graph.scopes.resize(1);
-        graph.scopes[0].info.role = "expert_compute";
-        pointer = "/scopes/0/parent";
-        break;
-    }
-    graph.environment = std::make_shared<const Json>(std::move(environment));
-    for (auto & scope : graph.scopes) {
-        scope.info.work = std::make_shared<const Json>(scope.info.parent ? work : Json::object());
-        if (!scope.info.bindings.is_object()) scope.info.bindings = Json::object();
-    }
-    const auto described = sglang::NativeTemplates::describe(unwrap_or_throw(std::move(graph).freeze()));
-    test::check(!described && described.error().pointer() == pointer, "malformed native scope returns its field diagnostic");
-}
-
 void specialization_properties() {
     test::seeded_cases(0x25C030, 48, "template specialization and malformed boundaries",
         [](std::size_t index, std::mt19937_64 & random) {
@@ -1986,8 +1965,8 @@ void specialization_properties() {
         const auto selected = unwrap_selection_or_throw(selector.select_result("query", Json{{"tag", 0}}, parameters, {}, *work));
         const auto graph = unwrap_or_throw(library.instantiate(selected,
             {parameters, library.resources, work, "specialization", environment, library.domain, {}}));
-        const auto & port = graph.scopes.front().ports.front();
-        const auto & piece = graph.work.front();
+        const auto & port = graph.scopes().front().ports.front();
+        const auto & piece = graph.work().front();
         const auto expected_extent = x * stride + extra;
         test::check(port.tensor && port.tensor->shape == std::vector<std::int64_t>{expected_extent, 2} &&
                     piece.repeat_count.value() == x && piece.copy->bytes(parameters) == 4 * expected_extent,
@@ -2044,7 +2023,6 @@ void specialization_properties() {
         invocation.environment = std::make_shared<const Json>(std::move(invalid_environment));
         const auto denied = library.verify_rebindings(certified, &invocation);
         test::check(!denied && denied.error().pointer() == pointer, "malformed invocation route returns its field diagnostic");
-        malformed_native(index, bad);
     });
 }
 

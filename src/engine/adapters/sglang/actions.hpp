@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/serving/action.hpp"
+#include "core/templates/evidence_gaps.hpp"
 
 #include <cstddef>
 #include <map>
@@ -22,8 +23,12 @@ public:
     [[nodiscard]] static Result<NativeActionGraphs> make(const TemplateSelection & selection, StructuredValue environment, std::vector<Resource> resources,
                                           std::string group, std::string instance);
     [[nodiscard]] Result<SelectionOutcome<CoarseGraph>> build(const ServingAction & action, const StructuredValue & bindings,
-                      std::vector<TemplateInterval> * origins);
+                      std::vector<TemplateInterval> * origins, std::stop_token stop = {});
     [[nodiscard]] Result<SelectionOutcome<std::map<std::string, TensorLayout>>> outputs(std::string_view action, const StructuredValue & condition, const Parameters & parameters) const;
+    [[nodiscard]] Result<std::optional<SelectionGap>> probe(const ServingAction & action, const StructuredValue & bindings) const;
+    [[nodiscard]] Result<void> qualify_bindings(const StructuredValue & bindings, const StructuredValue & work) const {
+        return worker_.state_inputs(bindings, work).transform([](const auto &) {});
+    }
     void append_retained_bindings(std::vector<std::string_view> & bindings) const;
 
 private:

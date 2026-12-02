@@ -263,41 +263,18 @@ class SchedulerBatch:
         for _ in range(cohort["decode_steps"]):
             self.prime_batch(tokens, receiver)
 
-    def replay(self, plan, inputs, receiver):
-        requests, tokens = self.operands([*plan["prior_requests"], *inputs["requests"]])
-        arrivals = {}
-        for identity, step in plan["admissions"]:
-            arrivals.setdefault(step, []).append(requests[identity])
-
-        # Empty selections also update native scheduler state. Only the demanded cut contributes evidence.
-        for step in range(plan["steps"]):
-            if incoming := arrivals.get(step):
-                self.scheduler.process_input_requests(incoming)
-            self.step(tokens, receiver)
-        return arrivals.get(plan["steps"], []), tokens
-
     def prepare(self, inputs, receiver):
-        scheduler = self.scheduler
+        if "replay" in inputs:
+            raise ValueError("scheduler_history_required: use an independently initializable recipe")
         self.expected = [row["id"] for row in inputs["requests"]]
-
-        if plan := inputs.get("replay"):
-            ingress, tokens = self.replay(plan, inputs, receiver)
-            if ingress:
-                scheduler.process_input_requests(ingress)
-            ingress = []
-        else:
-            requests, tokens = self.operands(inputs["requests"])
-            admitted = set()
-
-            for cohort in inputs["priming"]:
-                self.prepare_cohort(cohort, requests, tokens, receiver)
-                admitted.update(cohort["admit"])
-
-            if inputs["phase"] == "scheduler" and inputs["waiting"]:
-                scheduler.process_input_requests([requests[rid] for rid in inputs["waiting"]])
-            ingress = [request for identity, request in requests.items() if identity not in admitted]
-
-        return ingress, tokens
+        requests, tokens = self.operands(inputs["requests"])
+        admitted = set()
+        for cohort in inputs["priming"]:
+            self.prepare_cohort(cohort, requests, tokens, receiver)
+            admitted.update(cohort["admit"])
+        if inputs["phase"] == "scheduler" and inputs["waiting"]:
+            self.scheduler.process_input_requests([requests[rid] for rid in inputs["waiting"]])
+        return [request for identity, request in requests.items() if identity not in admitted], tokens
 
     def select(self, phase, ingress):
         scheduler = self.scheduler
@@ -371,7 +348,7 @@ class SchedulerBatch:
                 phase = batch_input["phase"]
                 warm = warm_cost and batch_input["requests"] and phase != "admission"
                 needs_output = phase in {"prefill", "mixed"} and not self.model_cut
-                prepares_requests = bool(batch_input.get("priming") or batch_input.get("replay"))
+                prepares_requests = bool(batch_input.get("priming"))
                 if self.publishes and (warm or prepares_requests or needs_output):
                     ctx = stack.enter_context(zmq.Context())
                     receiver = stack.enter_context(ctx.socket(zmq.PULL))

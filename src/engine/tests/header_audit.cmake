@@ -1,48 +1,54 @@
 function(audit_includes trace context)
     string(REPLACE "\n" ";" lines "${trace}")
     foreach(line IN LISTS lines)
-        if(line MATCHES "nlohmann/|core/legacy/|warning:" OR line MATCHES "^\\.+ .*/(format|print)$")
+        if(line MATCHES "nlohmann/|core/legacy(/|[.]|$)|warning:" OR (NOT context MATCHES "tools/serving.cpp$" AND line MATCHES "^\\.+ .*/(format|print)$"))
             message(FATAL_ERROR "${context}:\n${line}")
         endif()
     endforeach()
 endfunction()
 
-execute_process(
-    COMMAND "${compiler}" -std=c++23 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
-        -H -I "${source}" -x c++-header "${header}" -o "${header}.gch"
-    RESULT_VARIABLE status ERROR_VARIABLE includes
-)
-file(WRITE "${header}.includes" "${includes}")
+function(audit_source path)
+    file(READ "${path}" contents)
+    if(contents MATCHES "without_fields|[.]members[(][)][.]erase[(]" OR contents MATCHES "#[ 	]*include[ 	]*[<\"](format|print)[>\"]" OR contents MATCHES "nlohmann|core/legacy(/|[.]|[^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(throw|try|catch)([^A-Za-z0-9_]|$)")
+        message(FATAL_ERROR "Clean-room dependency, exception, or post-hoc field removal in ${path}")
+    endif()
+    if(path MATCHES "/core/templates/" AND contents MATCHES "#[ 	]*include[ 	]*[<\"]core/serving/")
+        message(FATAL_ERROR "Serving dependency in the template layer in ${path}")
+    endif()
+endfunction()
+
+set(audit_flags -DPROLOGUE_BUILD_ID="audit" -DPROLOGUE_COST_FAMILIES_DIGEST="audit"
+    -std=c++23 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+    -fstack-protector-strong -ftrivial-auto-var-init=zero)
+if(DEFINED input)
+    audit_source("${input}")
+    file(RELATIVE_PATH name "${source}" "${input}")
+    set(unit "${input}")
+    if(name MATCHES "\\.hpp$")
+        set(unit "${output}.cpp")
+        file(WRITE "${unit}" "#include \"${name}\"\n")
+    endif()
+    execute_process(COMMAND "${compiler}" ${audit_flags} -fsyntax-only -H
+        -I "${source}" -I "${generated}" -I "${codec_include}" "${unit}"
+        RESULT_VARIABLE status ERROR_VARIABLE includes)
+    if(NOT status EQUAL 0)
+        message(FATAL_ERROR "Standalone audit failed for ${name}:\n${includes}")
+    endif()
+    audit_includes("${includes}" "Standalone audit failed for ${name}")
+    file(WRITE "${output}" "\n${name} (-fsyntax-only -H)\n${includes}")
+    return()
+endif()
+
+execute_process(COMMAND "${compiler}" ${audit_flags}
+    -H -I "${source}" -x c++-header "${header}" -o "${header}.gch"
+    RESULT_VARIABLE status ERROR_VARIABLE includes)
 if(NOT status EQUAL 0)
     message(FATAL_ERROR "Standalone header audit failed:\n${includes}")
 endif()
 audit_includes("${includes}" "Standalone header audit failed")
-
-foreach(public_header IN LISTS headers)
-    file(RELATIVE_PATH include_name "${source}" "${public_header}")
-    file(WRITE "${header}.cpp" "#include \"${include_name}\"\n")
-    execute_process(
-        COMMAND "${compiler}" -std=c++23 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
-            -fsyntax-only -H -I "${source}" "${header}.cpp"
-        RESULT_VARIABLE status ERROR_VARIABLE standalone
-    )
-    file(APPEND "${header}.includes" "\n${include_name} (-fsyntax-only -H)\n${standalone}")
-    if(NOT status EQUAL 0)
-        message(FATAL_ERROR "Standalone header audit failed for ${include_name}:\n${standalone}")
-    endif()
-    audit_includes("${standalone}" "Standalone header audit failed for ${include_name}")
+file(WRITE "${header}.includes" "${includes}")
+foreach(trace IN LISTS traces)
+    file(READ "${trace}" checked)
+    file(APPEND "${header}.includes" "${checked}")
 endforeach()
-
-foreach(clean_source IN LISTS sources)
-    file(RELATIVE_PATH source_name "${source}" "${clean_source}")
-    execute_process(
-        COMMAND "${compiler}" -std=c++23 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
-            -fsyntax-only -H -I "${source}" -I "${generated}" -I "${codec_include}" "${clean_source}"
-        RESULT_VARIABLE status ERROR_VARIABLE standalone
-    )
-    file(APPEND "${header}.includes" "\n${source_name} (clean-room source -fsyntax-only -H)\n${standalone}")
-    if(NOT status EQUAL 0)
-        message(FATAL_ERROR "Clean-room source audit failed for ${source_name}:\n${standalone}")
-    endif()
-    audit_includes("${standalone}" "Clean-room source audit failed for ${source_name}")
-endforeach()
+message(STATUS "Audited ${header_count} standalone headers and ${source_count} clean-room sources")

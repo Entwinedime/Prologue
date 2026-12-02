@@ -2,9 +2,10 @@
 
 from subprocess import TimeoutExpired
 
+from prologue.common.diagnostic import ContractError, ErrorCode
 from prologue.common.observation import CapturedWorkers
 from prologue.host.workflow.options import PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import ResidentPrediction
 from prologue.verification.runner import VerificationRun
 
 from .latency_metrics import LatencyComparison, NativeLatencyMetrics
@@ -66,10 +67,19 @@ class AutonomousVerification(VerificationRun):
         output = process.arguments.output
         try:
             if not process.run():
-                status, path = process.gap()
-                self.report["evidence"] = str(path)
-                return status
-        except (RuntimeError, TimeoutError, TimeoutExpired) as error:
+                if gap := process.gap():
+                    status, path = gap
+                    self.report["evidence"] = str(path)
+                    return status
+                if process.outcome["status"] == "cost_diagnostic":
+                    self.report["diagnostic"] = process.outcome["error"]
+                else:
+                    self.report["diagnostic"] = process.outcome["result"].get("diagnostic")
+                return process.outcome["status"]
+        except ContractError as error:
+            self.report["diagnostic"] = error.document()
+            return "prediction_timeout" if error.code is ErrorCode.CONTROL_TIMEOUT else "prediction_failed"
+        except (RuntimeError, OSError, EOFError, TimeoutExpired) as error:
             self.report["prediction_error"] = str(error)
             return "prediction_failed"
 
@@ -83,7 +93,7 @@ class AutonomousVerification(VerificationRun):
             options = PredictionOptions(output=self.output / "prediction", timeout=args.timeout, binary=args.binary,
                                       control_image=args.control_image,
                                       execution_inputs=None, execution_trace=args.details)
-            process = PredictionProcess(options, release, source, self.adapter)
+            process = ResidentPrediction(options, release, source, self.adapter)
             task = process.task
         else:
             process = None

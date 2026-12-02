@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <string>
 #include <string_view>
@@ -127,7 +128,7 @@ private:
 class CoarseGraph {
     friend struct GraphBuilder;
     explicit CoarseGraph(GraphBuilder && builder);
-    const std::shared_ptr<const GraphBuilder> topology_;
+    std::shared_ptr<const GraphBuilder> topology_;
 
 public:
     [[nodiscard]] static Result<CoarseGraph> read(const StructuredValue & source);
@@ -145,12 +146,21 @@ public:
     bool contains(std::size_t scope, std::size_t descendant) const { return topology_->contains(scope, descendant); }
     [[nodiscard]] Result<std::size_t> packed_row_owner(std::size_t scope, const RowCall & row) const { return topology_->packed_row_owner(scope, row); }
 
-    const std::shared_ptr<const StructuredValue> & environment;
-    const std::vector<Resource> & resources;
-    const std::vector<GraphScope> & scopes;
-    const std::vector<GraphEvent> & events;
-    const std::vector<GraphWork> & work;
-    const std::vector<GraphEdge> & edges;
+    const std::vector<Resource> & resources() const & noexcept { return topology_->resources; }
+    const std::vector<Resource> & resources() const && = delete;
+    const std::vector<GraphScope> & scopes() const & noexcept { return topology_->scopes; }
+    const std::vector<GraphScope> & scopes() const && = delete;
+    const std::vector<GraphEvent> & events() const & noexcept { return topology_->events; }
+    const std::vector<GraphEvent> & events() const && = delete;
+    const std::vector<GraphWork> & work() const & noexcept { return topology_->work; }
+    const std::vector<GraphWork> & work() const && = delete;
+    const std::vector<GraphEdge> & edges() const & noexcept { return topology_->edges; }
+    const std::vector<GraphEdge> & edges() const && = delete;
+    const std::shared_ptr<const StructuredValue> & environment() const & noexcept { return topology_->environment; }
+    const std::shared_ptr<const StructuredValue> & environment() const && = delete;
 };
+
+static_assert(sizeof(CoarseGraph) == sizeof(std::shared_ptr<const void>));
+static_assert(std::is_copy_assignable_v<CoarseGraph> && std::is_move_assignable_v<CoarseGraph>);
 
 } // namespace prologue

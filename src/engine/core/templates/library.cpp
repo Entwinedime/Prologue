@@ -104,10 +104,15 @@ Result<ObservedArguments> ObservedArguments::read(StructuredValue source) {
             point.member_extents.emplace_back(*context, *added);
         }
     }
-    const auto fields = without_fields(source, {"member_inputs", "member_extents"});
-    auto parameters = JsonCursor(fields).read<Parameters>();
-    if (!parameters) return std::unexpected(std::move(parameters.error()));
-    point.parameters = *std::move(parameters);
+    const JsonCursor arguments(source);
+    const auto fields = arguments.as<StructuredValue::SortedObject>();
+    if (!fields) return std::unexpected(fields.error());
+    for (const auto & [name, value] : **fields) {
+        if (name == "member_inputs" || name == "member_extents") continue;
+        auto parameter = JsonCursor(value, append_json_pointer("", name)).read<std::int64_t>();
+        if (!parameter) return std::unexpected(parameter.error());
+        point.parameters.emplace(name, *parameter);
+    }
     return point;
 }
 
@@ -893,9 +898,17 @@ Result<SelectionOutcome<TemplateLibrary>> TemplateLibrary::decode(const Structur
             id = *parsed;
         }
         if (!definitions.emplace(id, position).second) return invalid_value("duplicate published template definition id", "/definitions");
-        const auto value = published_header ? without_fields(definition, {"id"}) : definition;
         const auto at = prefix + "/definitions/" + std::to_string(position);
-        auto loaded = load_definition ? load_definition(value, at) : TemplateDefinition::read(value, at).and_then(TemplateDefinition::freeze);
+        const auto parse = [&](const StructuredValue & value) {
+            return load_definition ? load_definition(value, at) : TemplateDefinition::read(value, at).and_then(TemplateDefinition::freeze);
+        };
+        auto loaded = [&] {
+            if (!published_header) return parse(definition);
+            StructuredValue::SortedObject body;
+            for (const auto & [name, value] : definition.members())
+                if (name != "id") body.emplace(name, value);
+            return parse(StructuredValue(std::move(body)));
+        }();
         if (!loaded) return std::unexpected(std::move(loaded.error()));
         result.definitions.push_back(*std::move(loaded));
     }

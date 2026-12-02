@@ -246,20 +246,30 @@ Result<void> KvSlice::validate() const {
 Result<std::vector<std::pair<std::int64_t, std::int64_t>>> KvSlice::ranges(std::int64_t token_begin, std::int64_t token_end) const {
     if (token_begin < 0 || token_begin > token_end)
         return invalid_value("KV token range must be nonnegative and ordered");
-    const auto last = checked_mul(token_end, token_bytes, "/kv_accesses/token_bytes");
-    if (!last) return std::unexpected(last.error());
     if (token_begin == token_end) return std::vector<std::pair<std::int64_t, std::int64_t>>{};
 
-    // Full-token accesses remain one interval; only partial payloads need per-token slices.
-    if (begin == 0 && end == token_bytes)
+    // Full-token accesses remain one interval; partial slices only need their actual final byte to fit.
+    if (begin == 0 && end == token_bytes) {
+        const auto last = checked_mul(token_end, token_bytes, "/kv_accesses/token_bytes");
+        if (!last) return std::unexpected(last.error());
         return std::vector<std::pair<std::int64_t, std::int64_t>>{{token_begin * token_bytes, *last}};
+    }
+    const auto offset = checked_mul(token_end - 1, token_bytes, "/kv_accesses/slice/offset");
+    if (!offset) return std::unexpected(offset.error());
+    const auto last = checked_add(*offset, end, "/kv_accesses/slice/end");
+    if (!last) return std::unexpected(last.error());
     std::vector<std::pair<std::int64_t, std::int64_t>> result;
     for (auto token = token_begin; token < token_end; ++token) result.emplace_back(token * token_bytes + begin, token * token_bytes + end);
     return result;
 }
 
 Result<KvAccess> KvAccess::read(const StructuredValue & source) {
-    const JsonCursor cursor(source);
+    return read(JsonCursor(source));
+}
+
+Result<KvAccess> KvAccess::read(const JsonCursor & cursor) {
+    if (auto known = cursor.require_fields({"space", "pool", "layer", "access", "slice", "regions", "rule", "start", "finish"}); !known)
+        return std::unexpected(known.error());
     auto space = cursor.read<std::string>("space");
     if (!space) return std::unexpected(std::move(space.error()));
     auto pool = cursor.read<std::string>("pool");
@@ -307,7 +317,12 @@ StructuredValue KvAccess::document() const {
 }
 
 Result<SlotAccess> SlotAccess::read(const StructuredValue & source) {
-    const JsonCursor cursor(source);
+    return read(JsonCursor(source));
+}
+
+Result<SlotAccess> SlotAccess::read(const JsonCursor & cursor) {
+    if (auto known = cursor.require_fields({"space", "pool", "field", "access", "members", "requests", "publication", "start", "finish"}); !known)
+        return std::unexpected(known.error());
     auto space = cursor.read<std::string>("space");
     if (!space) return std::unexpected(std::move(space.error()));
     auto pool = cursor.read<std::string>("pool");

@@ -1,6 +1,7 @@
 #include "adapters/registry.hpp"
 #include "adapters/sglang/actions.hpp"
 #include "adapters/sglang/contract.hpp"
+#include "adapters/sglang/templates.hpp"
 #include "core/templates/selection.hpp"
 #include "core/graph/projection.hpp"
 #include "core/templates/entries.hpp"
@@ -8,6 +9,7 @@
 #include "pbt_seed.hpp"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <map>
 #include <set>
@@ -46,6 +48,49 @@ Json scope_row(std::int64_t id, Json parent, std::string role, Json ports) {
             {"implementation", "fixture"}, {"parameters", Json::object()}, {"constants", Json::object()},
             {"work", Json::object()}, {"bindings", Json::object()}, {"ports", std::move(ports)},
             {"kv_accesses", Json::array()}, {"slot_accesses", Json::array()}};
+}
+
+void malformed_native(std::size_t index, const Json & bad) {
+    GraphBuilder graph;
+    auto environment = Json{{"framework", "sglang"}};
+    graph.scopes.resize(2);
+    graph.scopes[0].info.role = "window";
+    graph.scopes[1].info.parent = 0;
+    auto & call = graph.scopes[1].info;
+    call.role = "signal_wait";
+    call.site = "mutated";
+    call.bindings = Json::object();
+    Json work = Json::object();
+    std::string pointer = "/scopes/1/bindings/device_wait";
+    switch (index % 12) {
+    case 0: environment["framework"] = bad; pointer = "/environment/framework"; break;
+    case 1: break;
+    case 2: call.bindings["device_wait"] = bad; break;
+    case 3: call.bindings["device_wait"] = true; pointer = "/scopes/1/work/context"; break;
+    case 4: call.bindings["device_wait"] = true; work["context"] = bad; pointer = "/scopes/1/work/context"; break;
+    case 5: call.role = "signal_record"; work["context"] = Json::object(); pointer = "/scopes/1/work/context/record_stream"; break;
+    case 6: call.role = "stream_wait"; call.bindings["streams"] = bad; pointer = "/scopes/1/bindings/streams"; break;
+    case 7: call.role = "gather"; call.bindings["collective"] = bad; pointer = "/scopes/1/bindings/collective"; break;
+    case 8: call.role = "transfer_send"; pointer = "/scopes/1/bindings/dtype"; break;
+    case 9: call.role = "segment"; pointer = "/scopes/1/bindings/segment"; break;
+    case 10:
+        call.role = "segment";
+        call.bindings["segment"] = Json{{"owner", "result"}};
+        pointer = "/scopes/1/work/continuation";
+        break;
+    case 11:
+        graph.scopes.resize(1);
+        graph.scopes[0].info.role = "expert_compute";
+        pointer = "/scopes/0/parent";
+        break;
+    }
+    graph.environment = std::make_shared<const Json>(std::move(environment));
+    for (auto & scope : graph.scopes) {
+        scope.info.work = std::make_shared<const Json>(scope.info.parent ? work : Json::object());
+        if (!scope.info.bindings.is_object()) scope.info.bindings = Json::object();
+    }
+    const auto described = sglang::NativeTemplates::describe(unwrap_or_throw(std::move(graph).freeze()));
+    test::check(!described && described.error().pointer() == pointer, "malformed native scope returns its field diagnostic");
 }
 
 void projection_properties() {
@@ -132,18 +177,18 @@ void projection_properties() {
             std::vector<std::size_t> events(2 * count);
             for (std::size_t ordinal = 0; ordinal < 2 * count; ++ordinal)
                 if (retained(ordinal) && ordinal != 3 && ordinal != 4)
-                    events[ordinal] = unwrap_or_throw(graph->scopes[scope].port(
+                    events[ordinal] = unwrap_or_throw(graph->scopes()[scope].port(
                         label(ordinal), ordinal % 2 ? Direction::Output : Direction::Input))->event;
-            const auto state = std::ranges::find(graph->edges, Relation::State, &GraphEdge::kind);
-            check(state != graph->edges.end() && state->source == events[0], "state dependency retains its endpoints");
+            const auto state = std::ranges::find(graph->edges(), Relation::State, &GraphEdge::kind);
+            check(state != graph->edges().end() && state->source == events[0], "state dependency retains its endpoints");
             events[3] = events[4] = state->target;
-            Adjacency actual(graph->events.size());
-            for (const auto & edge : graph->edges) actual[edge.source].push_back(edge.target);
+            Adjacency actual(graph->events().size());
+            for (const auto & edge : graph->edges()) actual[edge.source].push_back(edge.target);
             using Interval = std::tuple<std::size_t, std::size_t, std::size_t, WorkKind, std::int64_t>;
             std::multiset<Interval> intervals, expected;
             std::vector<std::int64_t> repeats(lanes), charges(lanes);
             bool any_coarsened = false, any_cut_preserved = false;
-            for (const auto & piece : graph->work) {
+            for (const auto & piece : graph->work()) {
                 actual[piece.start].push_back(piece.finish);
                 intervals.emplace(piece.resource, piece.start, piece.finish, piece.kind, piece.repeat_count.value());
                 repeats[piece.resource] += piece.repeat_count.value();
@@ -169,13 +214,13 @@ void projection_properties() {
                         check(want[target] == got[events[target]], "anchor reachability is preserved in both directions over edges and work");
             }
         }
-        check(origins.size() == extracted.events.size(), "entry extraction retains an origin for every boundary");
-        for (const auto & work : extracted.work) {
-            const auto source = std::ranges::find_if(projected.work, [&](const GraphWork & original) {
+        check(origins.size() == extracted.events().size(), "entry extraction retains an origin for every boundary");
+        for (const auto & work : extracted.work()) {
+            const auto source = std::ranges::find_if(projected.work(), [&](const GraphWork & original) {
                 return original.start == origins[work.start] && original.finish == origins[work.finish]
                     && original.resource == work.resource && original.kind == work.kind && original.repeat_count == work.repeat_count;
             });
-            check(source != projected.work.end(), "extracted work points back to its original interval");
+            check(source != projected.work().end(), "extracted work points back to its original interval");
         }
     });
 }
@@ -210,6 +255,10 @@ int main(int argc, char ** argv) {
         }
         return status;
     }
+    test::seeded_cases(0x25C030, 48, "malformed native boundaries", [](std::size_t index, std::mt19937_64 & random) {
+        const auto bad = std::array<Json, 3>{Json::array(), nullptr, Json(17)}[random() % 3];
+        malformed_native(index, bad);
+    });
     const StructuredValue environment{{"framework", "sglang"}};
     const auto & adapter = *framework(environment).value();
     const TemplateLibrary library;
