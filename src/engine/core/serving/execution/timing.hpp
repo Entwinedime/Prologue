@@ -1,8 +1,10 @@
 #pragma once
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace prologue {
@@ -25,12 +27,18 @@ struct BoundaryCondition {
 
 class CoarseGraph;
 
+struct ModelRef {
+    std::size_t index;
+    auto operator<=>(const ModelRef &) const = default;
+};
+using ModelBindings = std::variant<std::monostate, ModelRef, std::vector<ModelRef>>;
+
 struct GraphTiming {
     std::vector<ServiceDuration> work_ns;
     std::vector<BoundaryCondition> boundaries;
 
-    // Trace-only indices into this participant's fitted asset, in graph work order.
-    std::vector<std::optional<std::size_t>> model_bindings{};
+    // Snapshot model references in graph work order, allocated only for tracing.
+    std::vector<ModelBindings> model_bindings{};
 
     // Unknown work needs its own condition or a bound from an actual causal successor; neither supplies its service cost.
     static GraphTiming conditioned(const CoarseGraph & graph, std::vector<ServiceDuration> work_ns, std::vector<BoundaryCondition> boundaries);

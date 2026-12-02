@@ -28,6 +28,7 @@ def register(group):
                       configure=publication)
     source = publish.add_mutually_exclusive_group()
     source.add_argument("--from-session", type=Path, help="publish a qualified increment to a store")
+    source.add_argument("--from-release", type=Path, help="publish new costs with frozen templates")
     source.add_argument("--from-collection", type=Path, help="import compiled sources into a new fixed release")
 
 
@@ -43,6 +44,10 @@ def publication(parser, args):
         timeout(parser)
         modeling(parser)
         return publish_session
+    elif args.from_release:
+        paths(parser, "costs")
+        args.portable_library = True
+        return publish_from_release
     elif args.from_collection:
         parser.add_argument("--costs", type=Path, help="optional fitted costs for the release")
         args.portable_library = True
@@ -52,7 +57,7 @@ def publication(parser, args):
 
 
 def missing_source(args):
-    args.parser.error("choose --from-session or --from-collection")
+    args.parser.error("choose --from-session, --from-collection, or --from-release")
 
 
 def inspect_library(args):
@@ -84,4 +89,9 @@ def publish_session(args):
 
 def publish_archived(args):
     published = SourceProductions(args.from_collection).publish(args.libraries, args.costs)
+    print(json.dumps({"release": published.identity, "directory": str(published.directory)}))
+
+
+def publish_from_release(args):
+    published = LibraryRelease.publish_from_release(args.libraries, LibraryRelease(args.from_release), args.costs)
     print(json.dumps({"release": published.identity, "directory": str(published.directory)}))

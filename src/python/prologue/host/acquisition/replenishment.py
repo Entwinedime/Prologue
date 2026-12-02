@@ -198,8 +198,8 @@ class Replenishment:
             return {}
         with self.budget.processing() as seconds:
             model = self.model(seconds)
-            domains = read_json(release.costs)["domains"]
-            _, missing, _ = demand.check(model, domains, self.sessions)
+            costs = read_json(release.costs)
+            _, missing, _ = demand.check(model, costs, self.sessions)
 
         queries = [demand.work_query(point) for point in missing]
         return {content_id(query): query for query in queries}

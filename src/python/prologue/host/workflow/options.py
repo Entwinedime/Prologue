@@ -13,6 +13,9 @@ class PredictionOptions:
     timeout: float
     execution_trace: bool = False
     execution_inputs: Path | None = None
+    extrapolation: str | None = None
+    max_extrapolation_ratio: float | None = None
+    topology_context: Path | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

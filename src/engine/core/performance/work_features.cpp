@@ -5,12 +5,14 @@
 #include <stdexcept>
 #include <utility>
 
+#include "core/graph/graph.hpp"
+
 namespace prologue {
 
-nlohmann::json WorkFeatures::transport_operand(const GraphScope & scope) {
-    if (!scope.communication || std::ranges::any_of(scope.ports, [](const auto & port) {
-        return port.tensor && !port.tensor->shape_rule;
-    })) return nullptr;
+namespace {
+
+std::string transport_operand(const GraphScope & scope, NamedFeatures & axes) {
+    if (!scope.communication || std::ranges::any_of(scope.ports, [](const auto & port) { return port.tensor && !port.tensor->shape_rule; })) return {};
     auto ports = nlohmann::json::object();
     for (const auto & port : scope.ports) {
         if (!port.tensor) continue;
@@ -19,56 +21,66 @@ nlohmann::json WorkFeatures::transport_operand(const GraphScope & scope) {
         const auto axis = "collective." + direction + "." + port.name + ".elements";
         std::int64_t elements = 1;
         for (const auto extent : port.tensor->shape) {
-            if (__builtin_mul_overflow(elements, extent, &elements))
-                throw std::overflow_error("collective operand element count exceeds the supported range");
+            if (__builtin_mul_overflow(elements, extent, &elements)) throw std::overflow_error("collective operand element count exceeds the supported range");
         }
-        axes_.emplace(axis, elements);
+        axes.emplace(axis, elements);
         ports[direction][port.name] = {
-            { "dtype", port.tensor->dtype }, { "dimensions", port.tensor->shape.size() }, { "elements_axis", axis },
+            {         "dtype",        port.tensor->dtype },
+            {    "dimensions", port.tensor->shape.size() },
+            { "elements_axis",                      axis },
         };
     }
-    if (ports.empty()) return nullptr;
+    if (ports.empty()) return {};
 
     // Layout and placement identify the service. Concrete payload sizes are model coordinates.
     const auto & group = *scope.communication;
     nlohmann::json identity{
-        { "operation", group.operation }, { "members", group.members }, { "required", group.required },
-        { "rank", group.rank }, { "implementation", scope.info.implementation }, { "ports", std::move(ports) },
+        {      "operation",           group.operation },
+        {        "members",             group.members },
+        {       "required",            group.required },
+        {           "rank",                group.rank },
+        { "implementation", scope.info.implementation },
+        {          "ports",          std::move(ports) },
     };
     const auto local = scope.info.bindings.find("local_implementation");
     if (local != scope.info.bindings.end()) identity["local_implementation"] = *local;
     if (group.peer_rows) {
         auto names = nlohmann::json::array();
         for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
+            if (group.members[peer] == group.rank) continue;
             const auto prefix = "collective.peer." + std::to_string(group.members[peer]);
             const auto send = prefix + ".send_rows", receive = prefix + ".receive_rows";
-            axes_.emplace(send, group.peer_rows->send[peer]);
-            axes_.emplace(receive, group.peer_rows->receive[peer]);
+            axes.emplace(send, group.peer_rows->send[peer]);
+            axes.emplace(receive, group.peer_rows->receive[peer]);
             names.push_back(send);
             names.push_back(receive);
         }
         identity["row_axes"] = std::move(names);
     }
-    return identity;
+    return identity.dump();
 }
 
+} // namespace
+
 WorkFeatures::WorkFeatures(Parameters parameters) {
-    for (const auto & [name, value] : parameters) axes_.emplace(std::string(parameter_prefix_) + name, value);
+    for (const auto & [name, value] : parameters) axes.emplace("parameter." + name, value);
 }
 
 WorkFeatures::WorkFeatures(const TensorCopy & copy, const GraphScope & scope, const Resource & resource)
-    : transport_({{ "operation", "local_copy" }, { "caller", copy.caller }, { "implementation", copy.implementation },
-                  { "direction", copy.direction }, { "resource", { resource_name(resource.kind), resource.role }} }),
-      copy_bytes_(copy.bytes(scope.info.parameters)) {}
+    : copy_bytes(copy.bytes(scope.info.parameters)),
+      transport(nlohmann::json{{"operation", "local_copy"}, {"caller", copy.caller}, {"implementation", copy.implementation},
+                              {"direction", copy.direction}, {"resource", {resource_name(resource.kind), resource.role}}}.dump()) {
+    axes.emplace("transfer.bytes", static_cast<double>(*copy_bytes));
+}
 
 WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
-    if (kind == WorkKind::Collective) transport_ = transport_operand(scope);
+    if (kind == WorkKind::Collective) transport = transport_operand(scope, axes);
     const auto & info = scope.info;
     if (!info.parameters.contains("members")) {
 
         // Local calls declare their own inputs. The enclosing batch can identify the call without driving its cost.
         for (const auto & [name, value] : info.parameters) {
-            if (!info.constants.contains(name)) axes_.emplace(std::string(parameter_prefix_) + name, value);
+            if (!info.constants.contains(name)) axes.emplace("parameter." + name, value);
         }
         return;
     }
@@ -83,50 +95,31 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     for (const auto & guard : info.guards) geometry.merge(guard.variables());
 
     // Inherited values enter the cost coordinate only when the work's own ports or guards use them.
-    for (const auto & name : geometry) axes_.emplace(std::string(parameter_prefix_) + name, info.parameters.at(name));
+    for (const auto & name : geometry) axes.emplace("parameter." + name, info.parameters.at(name));
     const auto batch = info.work->find("members");
     if (batch == info.work->end()) return;
-    if (const auto phase = info.work->find("phase"); phase != info.work->end()) phase_ = phase->get_ref<const std::string &>();
+    phase = info.work->value("phase", "");
 
     // A local KV read gives the work an independent context-length and attention coordinate.
-    const bool reads_kv = std::ranges::any_of(scope.kv_accesses, [](const auto & access) {
-        return access.value.access == StateAccess::Read;
-    });
-    batch_axis_count_ = reads_kv ? BatchAxisCount : ContextTokens;
-    for (const auto & member : batch->get_ref<const nlohmann::json::array_t &>()) {
+    const bool reads_kv = std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
+    auto & members = axes["batch.members"];
+    auto & tokens = axes["batch.query_tokens"];
+    for (const auto & member : *batch) {
         const auto query = member.at("new_tokens").get<double>();
         const auto context = member.at("context_tokens").get<double>();
-        if (query < 0 || context < 0) throw std::invalid_argument("cost geometry has negative token lengths");
-
-        ++batch_[Members];
-        batch_[QueryTokens] += query;
+        ++members;
+        tokens += query;
         if (!reads_kv) continue;
-        batch_[ContextTokens] += context;
-        batch_[MaxContextTokens] = std::max(batch_[MaxContextTokens], context);
-        batch_[MaxQueryTokens] = std::max(batch_[MaxQueryTokens], query);
-        batch_[AttentionPairs] += query * (context + (query + 1) / 2);
+        axes["batch.context_tokens"] += context;
+        auto & max_context = axes["batch.max_context_tokens"];
+        auto & max_query = axes["batch.max_query_tokens"];
+        max_context = std::max(max_context, context);
+        max_query = std::max(max_query, query);
+        axes["batch.attention_pairs"] += query * (context + (query + 1) / 2);
     }
 }
 
-std::optional<double> WorkFeatures::value(std::string_view axis) const {
-    if (axis == "transfer.bytes") return copy_bytes_;
-    if (const auto point = axes_.find(axis); point != axes_.end()) return static_cast<double>(point->second);
-    const auto axes = batch_axes();
-    const auto batch = std::ranges::find(axes, axis);
-    if (batch == axes.end()) return {};
-    return batch_[static_cast<std::size_t>(batch - axes.begin())];
-}
-
-nlohmann::json WorkFeatures::document() const {
-    auto axes = nlohmann::json::object();
-    const auto names = batch_axes();
-    for (std::size_t index = 0; index < names.size(); ++index) axes[names[index]] = batch_[index];
-    for (const auto & [name, value] : axes_) axes[name] = value;
-    if (copy_bytes_) axes["transfer.bytes"] = *copy_bytes_;
-    nlohmann::json result{{ "phase", phase_ }, { "axes", std::move(axes) }};
-    if (transport()) result["transport"] = transport_;
-    return result;
-}
+WorkCoordinates::WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size()) {}
 
 std::size_t WorkCoordinates::index(const GraphWork & work) {
     const auto & scope = graph_.scopes[work.scope];
@@ -142,6 +135,107 @@ std::size_t WorkCoordinates::index(const GraphWork & work) {
         points_.emplace_back(scope, work.kind);
     }
     return *index;
+}
+
+namespace {
+
+std::optional<WorkDescriptor> primitive_work(PrimitiveId primitive, const DomainContext & context, NamedFeatures axes, const DomainContext & local) {
+    ScopePartition partition;
+    for (const auto key : kPrimitives[static_cast<std::size_t>(primitive)].partition_keys) {
+        if (const auto bound = local.attributes.find(key); bound != local.attributes.end()) partition.push_back(bound->second);
+        else if (const auto candidate = context.attributes.find(key); candidate != context.attributes.end()) partition.push_back(candidate->second);
+        else return {};
+    }
+    return WorkDescriptor{ { PrimitiveStep{ primitive, std::move(partition), std::move(axes) } } };
+}
+
+} // namespace
+
+std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size_t work_index, const DomainContext & context) {
+
+    const auto & work = graph.work[work_index];
+    const auto & scope = graph.scopes[work.scope];
+    if (work.kind == WorkKind::Transfer && work.copy && context.attributes.contains("hardware")) {
+        DomainContext local;
+        local.attributes.emplace("direction", work.copy->direction);
+        const auto primitive = work.copy->direction == "device_to_device" ? PrimitiveId::LocalD2d : PrimitiveId::HostTransfer;
+        return primitive_work(primitive,
+                              context,
+                              {
+                                  { "payload_bytes", static_cast<double>(work.copy->bytes(scope.info.parameters)) }
+        },
+                              local);
+    }
+    if (work.kind != WorkKind::Collective || !scope.communication || !context.attributes.contains("hardware")) return {};
+    const auto & group = *scope.communication;
+    if (group.members.size() < 2) return {};
+    DomainContext local;
+    auto members = group.members;
+    std::ranges::sort(members);
+    if (const auto link = context.topology_links.find(members); link != context.topology_links.end()) local.attributes.emplace("topology_link", link->second);
+    else if (!context.attributes.contains("topology_link")) return {};
+    local.attributes.emplace("group_size", static_cast<std::int64_t>(group.members.size()));
+
+    const auto implementation = scope.info.bindings.find("local_implementation");
+    if (implementation == scope.info.bindings.end()) return {};
+    const auto backend = implementation->value("backend", "");
+    const TensorObservation * operand = nullptr;
+    for (const auto & port : scope.ports) {
+        if (port.direction != Direction::Input || !port.tensor || (port.use != PortUse::Data && port.name != "input.layout")) continue;
+        if (operand && (operand->shape != port.tensor->shape || operand->dtype != port.tensor->dtype)) return {};
+        operand = &*port.tensor;
+    }
+    if (!operand) return {};
+    const auto dtype = std::string_view(operand->dtype);
+    const auto normalized = dtype.starts_with("torch.") ? dtype.substr(6) : dtype;
+    local.attributes.emplace("dtype", std::string(normalized));
+
+    if (group.operation == "all_to_all" && backend == "hccl_a2a" && group.peer_rows) {
+        local.attributes.emplace("backend", backend);
+        local.attributes.emplace("observation_scope", std::string("rank_local"));
+        double total = 0, send = 0, receive = 0, own = 0;
+        for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
+            const auto sent = static_cast<double>(group.peer_rows->send[peer]);
+            const auto received = static_cast<double>(group.peer_rows->receive[peer]);
+            if (group.members[peer] == group.rank) {
+                own = sent;
+                continue;
+            }
+            total += sent + received;
+            send = std::max(send, sent);
+            receive = std::max(receive, received);
+        }
+        return primitive_work(PrimitiveId::EpAlltoall,
+                              context,
+                              {
+                                  {     "remote_total_rows",   total },
+                                  { "peak_remote_send_rows",    send },
+                                  { "peak_remote_recv_rows", receive },
+                                  {            "local_rows",     own }
+        },
+                              local);
+    }
+
+    if (backend != "sglang.srt.distributed.device_communicators.npu_communicator.NpuCommunicator") return {};
+    const auto width = std::ranges::find(kDtypeBytes, normalized, &std::pair<std::string_view, int>::first);
+    if (width == std::ranges::end(kDtypeBytes)) return {};
+    for (std::size_t i = 0; i < std::size(kPrimitives); ++i) {
+        const auto & spec = kPrimitives[i];
+        if (spec.byte_source != "input" || spec.operation != group.operation) continue;
+        const auto primitive = static_cast<PrimitiveId>(i);
+        std::int64_t bytes = width->second;
+        for (const auto extent : operand->shape) {
+            if (__builtin_mul_overflow(bytes, extent, &bytes)) throw std::overflow_error("collective operand byte count exceeds the supported range");
+        }
+        if (spec.divide_by_group) bytes /= static_cast<std::int64_t>(group.members.size());
+        return primitive_work(primitive,
+                              context,
+                              {
+                                  { std::string(spec.regime_axis), static_cast<double>(bytes) }
+        },
+                              local);
+    }
+    return {};
 }
 
 } // namespace prologue

@@ -198,9 +198,15 @@ class LocalLibraryIncrement:
         fitted = previous
         if len(sources) != len(previous["sources"]):
             fitted = FittedCosts({path: read_json(directory / path) for path in sources}, previous["reused"]).document()
-        covered = demand.query(self.model, fitted["domains"], scratch, nullcontext, None)
+            fitted["shared_models"] = previous["shared_models"]
+            fitted["primitive_sources"] = previous["primitive_sources"]
+            for domain in previous["domains"]:
+                if "config_id" in domain["domain"]:
+                    fitted["domains"].append(domain)
+        covered = demand.query(self.model, fitted, scratch, nullcontext, None)
 
-        for status, _ in covered.values():
+        for estimate in covered.values():
+            status = estimate.status
             if status != "covered":
                 raise ValueError(f"fitted publication cannot answer original cost query: {status}")
         if fitted is not previous:

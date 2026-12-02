@@ -143,9 +143,9 @@ void check_task_fields(const Json & task) {
 
 class ServingProgram {
 public:
-    ServingProgram(const std::filesystem::path & templates, const Json & setup, const std::filesystem::path & costs)
+    ServingProgram(const std::filesystem::path & templates, const Json & setup, const ServingOptions & options)
         : libraries_(load(templates, setup.at("template_sources"))), adapter_(framework(libraries_)),
-          imports_(adapter_.link(libraries_)), selections_(libraries_), costs_(costs) {}
+          imports_(adapter_.link(libraries_)), selections_(libraries_), costs_(options.costs, options.policy, read_domain_context(options.topology_context)) {}
 
     Json run(const Json & task, const Json & timing, ControlPeer & peer, const std::filesystem::path & trace_path = {}) {
         std::unique_ptr<ExecutionTrace> trace;
@@ -210,7 +210,7 @@ Json serve_one(const std::filesystem::path & templates, const std::filesystem::p
     try {
         const auto task = read_json(task_path);
         check_task_fields(task);
-        ServingProgram program(templates, task, options.costs);
+        ServingProgram program(templates, task, options);
         return program.run(task, input_object(options.timing, "execution inputs"), peer, options.trace);
     } catch (const CostGap & gap) {
         Publication(output.parent_path() / "cost-gap.json").write(gap.details());
@@ -222,12 +222,12 @@ Json serve_one(const std::filesystem::path & templates, const std::filesystem::p
 }
 
 void serve_batch(const std::filesystem::path & templates, const std::filesystem::path & setup,
-                 const std::filesystem::path & jobs, const std::filesystem::path & costs, const std::filesystem::path & socket) {
-    if (socket.empty()) throw std::invalid_argument("serve-batch requires a separate native control socket");
-    StreamPeer peer(socket);
+                 const std::filesystem::path & jobs, const ServingOptions & options) {
+    if (options.socket.empty()) throw std::invalid_argument("serve-batch requires a separate native control socket");
+    StreamPeer peer(options.socket);
     const auto task = read_json(setup);
     check_task_fields(task);
-    ServingProgram program(templates, task, costs);
+    ServingProgram program(templates, task, options);
     std::size_t next = 0;
 
     std::string line;

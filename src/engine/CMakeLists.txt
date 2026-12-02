@@ -4,10 +4,17 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 add_library(yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
 target_include_directories(yyjson PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
 
-set(service_catalog "${CMAKE_CURRENT_SOURCE_DIR}/../shared/cost_families.json")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${service_catalog}")
-file(READ "${service_catalog}" PROLOGUE_SERVICE_FAMILIES)
-configure_file(core/performance/families.hpp.in generated/core/performance/families.hpp @ONLY)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(shared_dir "${PROJECT_SOURCE_DIR}/src/shared")
+set(catalog_header "${CMAKE_CURRENT_BINARY_DIR}/generated/core/performance/catalog.hpp")
+add_custom_command(
+    OUTPUT "${catalog_header}"
+    COMMAND Python3::Interpreter "${shared_dir}/generate_catalog_header.py"
+            "${shared_dir}/performance_catalog.json" "${catalog_header}"
+    DEPENDS "${shared_dir}/generate_catalog_header.py" "${shared_dir}/performance_catalog.json"
+    VERBATIM
+)
+add_custom_target(prologue_performance_catalog DEPENDS "${catalog_header}")
 
 add_library(prologue_core
     core/serving/controller/native.cpp
@@ -31,6 +38,7 @@ add_library(prologue_core
     core/serving/session.cpp
     core/serving/service_times.cpp
     core/serving/execution_inputs.cpp
+    core/performance/performance_io.cpp
     core/performance/service_model.cpp
     core/performance/work_costs.cpp
     core/performance/work_features.cpp
@@ -47,7 +55,8 @@ add_library(prologue_core
     core/templates/validation.cpp
     core/templates/instance.cpp
 )
-target_include_directories(prologue_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_dependencies(prologue_core prologue_performance_catalog)
+target_include_directories(prologue_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated")
 # Both evaluators use separate binary64 multiplication and addition before rounding nanoseconds.
 set_source_files_properties(core/performance/service_model.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_link_libraries(prologue_core PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto yyjson)
@@ -70,3 +79,8 @@ target_link_libraries(prologue_local_graphs PRIVATE prologue_sglang)
 foreach(target prologue_core prologue_sglang prologue prologue_local_graphs)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endforeach()
+
+add_executable(prologue_performance_tests core/performance/tests.cpp)
+target_link_libraries(prologue_performance_tests PRIVATE prologue_core)
+target_compile_options(prologue_performance_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+add_test(NAME prologue_performance_tests COMMAND prologue_performance_tests)

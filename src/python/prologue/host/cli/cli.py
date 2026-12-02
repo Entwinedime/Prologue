@@ -34,6 +34,10 @@ def main(argv=None):
     ):
         return handler(args)
 
+    if not AdapterRegistry.needs_route(args):
+        args.samples = {}
+        return handler(args)
+
     with AdapterRegistry.command(args) as (selection, args.adapters):
         for field, image in args.adapters.images(selection).items():
             if hasattr(args, field) and getattr(args, field) is None:

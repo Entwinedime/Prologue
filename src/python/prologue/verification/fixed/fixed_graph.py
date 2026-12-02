@@ -32,7 +32,8 @@ class FixedPerformance(VerificationRun):
         estimates, domains, first_gaps = {}, {}, {}
         for rank, (contents, _, _) in reference.case.sources.items():
             output = scratch / f"{rank}-costs.json"
-            model.run_model("work-costs", output, reference.case.graphs / f"{rank}-graph.json", self.arguments.costs)
+            model.run_model("work-costs", output, reference.case.graphs / f"{rank}-graph.json", self.arguments.costs,
+                            options=("--extrapolation", "strict"))
             result = read_json(output)
             estimates[rank] = result["work_ns"]
             domains[rank] = result["domain"]
@@ -55,14 +56,14 @@ class FixedPerformance(VerificationRun):
 
         costs = {}
         if points:
-            asset = read_json(self.arguments.costs)["domains"]
+            asset = read_json(self.arguments.costs)
             costs = requirements.query(model, asset, scratch, nullcontext, None)
 
         result, first_protocol_gap = [], None
         for index, interval in enumerate(reference.intervals):
             if index in points:
                 point = points[index]
-                status, value = costs[point]
+                status, value = costs[point].status, costs[point].service_ns
                 if value is None and first_protocol_gap is None:
                     first_protocol_gap = {
                         **reference.services.detail(interval),

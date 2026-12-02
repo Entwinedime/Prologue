@@ -54,6 +54,8 @@ class FitCostsOptions:
     gap: Sequence[Path]
     demand: Sequence[tuple[Path, Path]]
     check: Sequence[Path]
+    primitive_samples: Sequence[Path] = ()
+    shared: Sequence[Path] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

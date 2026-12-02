@@ -5,61 +5,51 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
-#include "core/contracts/expression.hpp"
-#include "core/graph/graph.hpp"
+#include "core/performance/service_model.hpp"
 
 namespace prologue {
 
-class FeatureValues {
-public:
-    virtual std::string_view phase() const = 0;
-    virtual const nlohmann::json * transport() const = 0;
-    virtual std::optional<double> value(std::string_view axis) const = 0;
+class CoarseGraph;
+struct GraphScope;
+struct GraphWork;
+struct Resource;
+struct TensorCopy;
+enum class WorkKind;
 
-protected:
-    ~FeatureValues() = default;
+using PartitionValue = std::variant<std::string, std::int64_t, double, bool>;
+using ScopePartition = std::vector<PartitionValue>;
+
+struct PrimitiveStep {
+    PrimitiveId primitive;
+    ScopePartition partition;
+    NamedFeatures features;
+};
+struct WorkDescriptor {
+    // Steps describe same-stream serial service in execution order.
+    std::vector<PrimitiveStep> steps;
+};
+struct DomainContext {
+    std::map<std::string, PartitionValue, std::less<>> attributes;
+    std::map<std::vector<std::int64_t>, std::string> topology_links;
 };
 
-class WorkFeatures final : public FeatureValues {
-public:
+struct WorkFeatures {
+    explicit WorkFeatures(std::map<std::string, std::int64_t> parameters = {});
     WorkFeatures(const GraphScope & scope, WorkKind kind);
     WorkFeatures(const TensorCopy & copy, const GraphScope & scope, const Resource & resource);
-    explicit WorkFeatures(Parameters parameters);
 
-    std::string_view phase() const override { return phase_; }
-    std::optional<double> value(std::string_view axis) const override;
-    const nlohmann::json * transport() const override { return transport_.is_null() ? nullptr : &transport_; }
-    nlohmann::json document() const;
-
-private:
-    enum BatchAxis { Members, QueryTokens, ContextTokens, MaxContextTokens, MaxQueryTokens, AttentionPairs, BatchAxisCount };
-    static constexpr std::array<std::string_view, BatchAxisCount> batch_names_{
-        "batch.members", "batch.query_tokens", "batch.context_tokens", "batch.max_context_tokens",
-        "batch.max_query_tokens", "batch.attention_pairs",
-    };
-    static constexpr std::string_view parameter_prefix_ = "parameter.";
-
-    std::span<const std::string_view> batch_axes() const { return std::span(batch_names_).first(batch_axis_count_); }
-    nlohmann::json transport_operand(const GraphScope & scope);
-
-    std::map<std::string, std::int64_t, std::less<>> axes_;
-    std::string_view phase_;
-    nlohmann::json transport_;
-    std::optional<std::int64_t> copy_bytes_;
-    std::array<double, BatchAxisCount> batch_{};
-    std::size_t batch_axis_count_{};
+    std::string phase;
+    NamedFeatures axes;
+    std::optional<std::int64_t> copy_bytes;
+    std::string transport;
 };
 
 class WorkCoordinates {
 public:
-    explicit WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size()) {}
+    explicit WorkCoordinates(const CoarseGraph & graph);
     std::size_t index(const GraphWork & work);
     const WorkFeatures & operator[](std::size_t point) const { return points_[point]; }
 
@@ -68,5 +58,7 @@ private:
     std::vector<std::array<std::optional<std::size_t>, 2>> by_scope_;
     std::vector<WorkFeatures> points_;
 };
+
+[[nodiscard]] std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size_t work_index, const DomainContext & context);
 
 } // namespace prologue

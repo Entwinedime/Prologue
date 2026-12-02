@@ -8,18 +8,19 @@
 
 namespace prologue {
 
-ServiceCosts::ServiceCosts(const std::filesystem::path & path) {
-    if (path.empty()) return;
-    asset_.emplace(path);
-    if (!asset_->root().is_object()) throw std::invalid_argument("cost asset requires an object");
+ServiceCosts::ServiceCosts(const std::filesystem::path & path, ExtrapolationPolicy policy, DomainContext context)
+    : policy_(policy), context_(std::move(context)) {
+    if (!path.empty()) asset_.emplace(read_cost_library(path));
 }
 
 const WorkCosts & ServiceCosts::bind(std::size_t source, const nlohmann::json & domain, std::span<const SharedTemplateDefinition> definitions) {
-    return models_.try_emplace({source, domain}, domain, definitions, asset_->root()).first->second;
+    const auto key = std::pair{source, domain};
+    if (const auto found = models_.find(key); found != models_.end()) return found->second;
+    return models_.emplace(key, bind_costs(*asset_, domain, definitions)).first->second;
 }
 
-ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, bool modeled, ExecutionObserver * observer)
-    : given_(given), conditions_(conditions), modeled_(modeled), observer_(observer) {}
+ServiceTimes::ServiceTimes(ServiceDuration given, ExecutionInputs * conditions, const ServiceCosts & costs, ExecutionObserver * observer)
+    : given_(given), conditions_(conditions), costs_(costs), observer_(observer) {}
 
 void ServiceTimes::bind(const std::string & group, const WorkCosts & costs) {
     participants_.try_emplace(group, &costs);
@@ -36,11 +37,12 @@ GraphTiming ServiceTimes::action(const ServingAction & action, const CoarseGraph
     if (given_) return { std::vector<ServiceDuration>(graph.work.size(), given_), {} };
 
     const auto began = std::chrono::steady_clock::now();
-    GraphTiming result;
-    try {
-        result = participants_.at(action.task.group)->timing(graph, origins, nullptr, observer_ != nullptr);
-    } catch (const CostGap & gap) {
-        auto details = gap.details();
+    const auto & service = *participants_.at(action.task.group);
+    std::optional<CostGapInfo> gap;
+    auto result = service.timing(graph, origins, costs_.context(), costs_.policy(), ledger_, gap, observer_ != nullptr, true);
+    if (gap) {
+        auto details = gap_document(costs_.library(), service, *gap);
+        details["extrapolation"] = ledger_document(costs_.library(), ledger_);
 
         // Keep the measured work identity separate from the live invocation an adapter can use to reproduce it.
         auto & call = details["invocation"] = {{ "action", action.name }, { "condition", action.condition }, { "parameters", action.parameters }};
@@ -58,16 +60,19 @@ ServiceDuration ServiceTimes::external(const std::string & group, const nlohmann
     if (given_) return given_;
 
     const auto began = std::chrono::steady_clock::now();
-    const auto duration = participants_.at(group)->external(identity, kind, features);
+    const auto & service = *participants_.at(group);
+    const auto duration = service.external(identity.dump(), kind, features, costs_.policy(), ledger_);
+    if (!duration) throw external_gap(costs_.library(), service, identity, kind, features, duration.error());
     query_time_ += std::chrono::steady_clock::now() - began;
     ++queries_;
-    return duration;
+    return duration->ns;
 }
 
 nlohmann::json ServiceTimes::finish() const {
     if (conditions_) return conditions_->finish();
     if (given_) return {{ "duration_basis", "uniform_given_work_ns" }, { "given_work_ns", *given_ }};
-    return {{ "duration_basis", "independent_service_costs" }, { "cost_queries", queries_ }, { "cost_query_ns", query_time_.count() }};
+    return {{ "duration_basis", "independent_service_costs" }, { "cost_queries", queries_ }, { "cost_query_ns", query_time_.count() },
+            { "extrapolation", ledger_document(costs_.library(), ledger_) }};
 }
 
 } // namespace prologue

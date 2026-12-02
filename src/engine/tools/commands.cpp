@@ -30,7 +30,7 @@
 #include "core/serving/execution/timing.hpp"
 #include "core/graph/observation.hpp"
 #include "core/graph/types.hpp"
-#include "core/performance/work_costs.hpp"
+#include "core/performance/performance_io.hpp"
 #include "core/performance/work_features.hpp"
 #include "core/templates/entries.hpp"
 #include "core/graph/projection.hpp"
@@ -61,17 +61,22 @@ struct ObservedSource {
     Json window;
 };
 
-nlohmann::json work_identities(const ObservedSource & source, const nlohmann::json & observation_window) {
+nlohmann::json work_identities(const ObservedSource & source, const nlohmann::json & observation_window, const DomainContext & context) {
     const auto observed = source.adapter.observed_work(source.declarations);
     prologue::WorkCoordinates coordinates(source.declarations.graph);
     auto features = nlohmann::json::array();
     auto intervals = nlohmann::json::array();
+    std::map<std::size_t, std::size_t> serialized;
     for (std::size_t i = 0; i < observed.origins.size(); ++i) {
         const auto & work = source.declarations.graph.work[i];
         const auto & origin = observed.origins[i];
         const auto point = coordinates.index(work);
-        if (point == features.size()) features.push_back(coordinates[point].document());
-        intervals.push_back({work.start, work.finish, origin.definition, origin.interval, point});
+        const auto descriptor = describe_work(source.declarations.graph, i, context);
+        auto slot = features.size();
+        if (descriptor || serialized.try_emplace(point, slot).second)
+            features.push_back(feature_document(coordinates[point], descriptor));
+        else slot = serialized.at(point);
+        intervals.push_back({work.start, work.finish, origin.definition, origin.interval, slot});
     }
 
     auto definitions = nlohmann::json::array();
@@ -80,13 +85,16 @@ nlohmann::json work_identities(const ObservedSource & source, const nlohmann::js
             {"definitions", std::move(definitions)}, {"features", std::move(features)}, {"intervals", std::move(intervals)}};
 }
 
-nlohmann::json work_costs(const ObservedSource & source, JsonValue costs, bool bindings) {
+nlohmann::json work_costs(const ObservedSource & source, const CostLibrary & costs, const DomainContext & context,
+                          ExtrapolationPolicy policy, bool bindings) {
     const auto observed = source.adapter.observed_work(source.declarations);
-    nlohmann::json missing;
-    const prologue::WorkCosts service(observed.domain, observed.definitions, costs);
-    auto result = prologue::service_estimates(service.timing(source.declarations.graph, observed.origins, &missing, bindings));
+    const auto service = bind_costs(costs, observed.domain, observed.definitions);
+    std::optional<CostGapInfo> missing;
+    ExtrapolationLedger ledger;
+    auto result = service_estimates(service.timing(source.declarations.graph, observed.origins, context, policy, ledger, missing, bindings));
     result["domain"] = observed.domain;
-    result["first_cost_gap"] = std::move(missing);
+    result["first_cost_gap"] = missing ? gap_document(costs, service, *missing) : Json();
+    result["extrapolation"] = ledger_document(costs, ledger);
     return result;
 }
 
@@ -184,18 +192,31 @@ Result templates_command(const Arguments & args) {
     return source.adapter.compile(source.declarations).document();
 }
 
+std::filesystem::path option_path(const Arguments & arguments, std::string_view name);
+
+ExtrapolationPolicy policy_option(const Arguments & args, ExtrapolationMode mode) {
+    const auto read = [&](std::string_view name) -> std::string_view {
+        const auto found = args.options.find(name);
+        return found == args.options.end() ? std::string_view{} : found->second;
+    };
+    return extrapolation_policy(read("--extrapolation"), read("--max-extrapolation-ratio"), mode);
+}
+
 Result identities_command(const Arguments & args) {
     const ObservedSource source(args.files[0]);
     if (source.window.is_null()) throw std::invalid_argument("work identities require an observation window");
-    return work_identities(source, source.window);
+    return work_identities(source, source.window, read_domain_context(option_path(args, "--topology-context")));
 }
 
 Result costs_command(const Arguments & args) {
-    return work_costs(ObservedSource(args.files[0]), JsonFile(args.files[1]).root(), args.options.contains("--bindings"));
+    return work_costs(ObservedSource(args.files[0]), read_cost_library(args.files[1]),
+                      read_domain_context(option_path(args, "--topology-context")),
+                      policy_option(args, ExtrapolationMode::Controlled), args.options.contains("--bindings"));
 }
 
 Result points_command(const Arguments & args) {
-    return WorkCosts::evaluate(JsonFile(args.files[0]).root(), JsonFile(args.files[1]).root(), args.options.contains("--bindings"));
+    return evaluate_points(read_json(args.files[0]), read_cost_library(args.files[1]),
+                           policy_option(args, ExtrapolationMode::Strict), args.options.contains("--bindings"));
 }
 
 Result action_layouts(const Arguments & args) {
@@ -308,12 +329,16 @@ std::filesystem::path option_path(const Arguments & arguments, std::string_view 
 Result serve_command(const Arguments & args) {
     return serve_one(args.files[0], args.files[1], args.files[2], {
         option_path(args, "--execution-inputs"), option_path(args, "--costs"),
-        option_path(args, "--trace"), option_path(args, "--control-socket")
+        option_path(args, "--trace"), option_path(args, "--control-socket"),
+        policy_option(args, ExtrapolationMode::Controlled), option_path(args, "--topology-context")
     });
 }
 
 Result serve_batch_command(const Arguments & args) {
-    serve_batch(args.files[0], args.files[1], args.files[2], option_path(args, "--costs"), option_path(args, "--control-socket"));
+    serve_batch(args.files[0], args.files[1], args.files[2], {
+        .costs = option_path(args, "--costs"), .socket = option_path(args, "--control-socket"),
+        .policy = policy_option(args, ExtrapolationMode::Controlled), .topology_context = option_path(args, "--topology-context")
+    });
     return std::nullopt;
 }
 
@@ -322,9 +347,14 @@ struct Option {
     bool takes_value;
 };
 
-constexpr Option evidence[]{{"--evidence", false}}, root_site[]{{"--root-site", true}}, bindings[]{{"--bindings", false}};
-constexpr Option trace[]{{"--trace", true}}, serving[]{{"--trace", true}, {"--execution-inputs", true}, {"--costs", true}, {"--control-socket", true}};
-constexpr Option batch[]{{"--costs", true}, {"--control-socket", true}};
+constexpr Option evidence[]{{"--evidence", false}}, root_site[]{{"--root-site", true}}, trace[]{{"--trace", true}};
+constexpr Option extrapolation{"--extrapolation", true}, max_ratio{"--max-extrapolation-ratio", true},
+    topology{"--topology-context", true}, bindings{"--bindings", false};
+constexpr Option identities[]{topology}, points[]{bindings, extrapolation, max_ratio},
+    work_options[]{bindings, extrapolation, max_ratio, topology};
+constexpr Option serving[]{trace[0], {"--execution-inputs", true}, {"--costs", true}, {"--control-socket", true},
+                            extrapolation, max_ratio, topology};
+constexpr Option batch[]{{"--costs", true}, {"--control-socket", true}, extrapolation, max_ratio, topology};
 
 struct Command {
     std::string_view name;
@@ -338,9 +368,9 @@ constexpr Command commands[]{
     {"project", "<native-facts.json> <coarse.json> [--evidence]", 2, project, evidence},
     {"action-layouts", "<observed-coarse.json> <layouts.json>", 2, action_layouts},
     {"templates", "<coarse.json> <templates.json> [--root-site <site>]", 2, templates_command, root_site},
-    {"work-identities", "<observed-coarse.json> <work.json>", 2, identities_command},
-    {"work-costs", "<observed-coarse.json> <costs.json> <services.json> [--bindings]", 3, costs_command, bindings},
-    {"cost-points", "<points.json> <costs.json> <estimates.json> [--bindings]", 3, points_command, bindings},
+    {"work-identities", "<observed-coarse.json> <work.json> [--topology-context <path>]", 2, identities_command, identities},
+    {"work-costs", "<observed-coarse.json> <costs.json> <services.json> [--bindings] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, costs_command, work_options},
+    {"cost-points", "<points.json> <costs.json> <estimates.json> [--bindings] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, points_command, points},
     {"link-templates", "<source-libraries.json> <output-directory>", 2, link_templates},
     {"query-template", "<templates.json> <query.json> <answer.json>", 3, query_template},
     {"join-observation", "<worker.json> <observed.json> <candidate.json>", 3, join_observation},
@@ -349,8 +379,8 @@ constexpr Command commands[]{
     {"instantiate", "<templates.json> <invocation.json> <coarse.json>", 3, instantiate},
     {"execute", "<coarse.json> <given-timing.json> <execution.json> [--trace <execution.jsonl>]", 3, execute_command, trace},
     {"replay", "<fixed-execution.json> <services.json> <event-times.json>", 3, replay_command},
-    {"serve", "<templates-directory> <task.json> <result.json> [--trace <execution.jsonl>] [--execution-inputs <conditions.json> | --costs <costs.json>] [--control-socket <path>]", 3, serve_command, serving},
-    {"serve-batch", "<templates-directory> <program.json> <jobs-directory> --control-socket <path> [--costs <costs.json>]",
+    {"serve", "<templates-directory> <task.json> <result.json> [--trace <execution.jsonl>] [--execution-inputs <conditions.json> | --costs <costs.json>] [--control-socket <path>] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, serve_command, serving},
+    {"serve-batch", "<templates-directory> <program.json> <jobs-directory> --control-socket <path> [--costs <costs.json>] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]",
         3, serve_batch_command, batch},
 };
 

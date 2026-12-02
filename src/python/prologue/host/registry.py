@@ -107,6 +107,10 @@ class AdapterRegistry:
         with use_route(selection):
             yield selection, adapter
 
+    @staticmethod
+    def needs_route(args) -> bool:
+        return not getattr(args, "route_cost_fit", False) or bool(args.samples or args.demand or args.gap)
+
     @classmethod
     def command(cls, args):
         args.source = read_json(args.input) if getattr(args, "input", None) else None

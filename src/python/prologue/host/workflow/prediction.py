@@ -51,7 +51,7 @@ class PredictionProcess:
 
         workers = {content_id(domain) for domain in task.execution_domains()}
         costs = {worker: release.cost_identities.get(worker) for worker in workers}
-        return content_id([release.templates.program_identity(task.binding), costs])
+        return content_id([release.templates.program_identity(task.binding), costs, release.shared_cost_identity])
 
     def gap(self):
         output = self.arguments.output
@@ -180,6 +180,17 @@ class PredictionProcess:
             if not local_core:
                 mounts.extend(mount(timing, timing_path))
             arguments.extend((option, timing_path))
+            if not args.execution_inputs:
+                if args.extrapolation is not None:
+                    arguments.extend(("--extrapolation", args.extrapolation))
+                if args.max_extrapolation_ratio is not None:
+                    arguments.extend(("--max-extrapolation-ratio", str(args.max_extrapolation_ratio)))
+                if args.topology_context is not None:
+                    topology = args.topology_context.resolve(strict=True)
+                    topology_path = topology if local_core else "/inputs/topology.json"
+                    if not local_core:
+                        mounts.extend(mount(topology, topology_path))
+                    arguments.extend(("--topology-context", topology_path))
         return executable, arguments, mounts
 
     def template_inputs(self, templates, local_core):

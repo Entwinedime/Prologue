@@ -2,6 +2,7 @@
 
 from prologue.common.cost import WorkCatalog
 from prologue.common.io import read_json, write_json
+from prologue.host.performance.fitting import cost_asset
 from prologue.host.performance.requirements import CostRequirements
 from prologue.host.runtime.docker import ModelingProcess
 
@@ -38,7 +39,7 @@ class EnvelopeVerification:
             raise ValueError("an envelope requires uniquely named flows")
 
         selected = {row["id"]: self.inspect_flow(row) for row in flows}
-        costs = read_json(self.release.costs)["domains"] if self.release.costs is not None else []
+        costs = read_json(self.release.costs) if self.release.costs is not None else cost_asset()
         output = args.output.resolve()
         if output.is_relative_to(self.release.root):
             raise ValueError("the envelope report must be outside the candidate library")

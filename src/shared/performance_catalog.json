@@ -1,0 +1,387 @@
+{
+  "schema_version": 2,
+  "tiers": [
+    "hardware_global",
+    "topology_link",
+    "config_private"
+  ],
+  "forms": [
+    "constant",
+    "affine",
+    "piecewise_affine",
+    "bounded_curve"
+  ],
+  "axes": [
+    "weight_bytes",
+    "act_bytes",
+    "flops",
+    "m",
+    "logical_bytes",
+    "write_bytes",
+    "payload_bytes",
+    "rank_input_bytes",
+    "input_shard_bytes",
+    "output_shard_bytes",
+    "remote_total_rows",
+    "peak_remote_send_rows",
+    "peak_remote_recv_rows",
+    "local_rows",
+    "kv_bytes",
+    "members",
+    "max_context_kv_heads",
+    "causal_head_pairs",
+    "query_heads",
+    "active_experts",
+    "local_routes",
+    "max_expert_load",
+    "output_bytes",
+    "row_bytes",
+    "batch.members",
+    "batch.query_tokens",
+    "batch.context_tokens",
+    "batch.max_context_tokens",
+    "batch.max_query_tokens",
+    "batch.attention_pairs",
+    "parameter.dependencies",
+    "parameter.members",
+    "parameter.tokens",
+    "transfer.bytes"
+  ],
+  "dtype_bytes": {
+    "bool": 1,
+    "uint8": 1,
+    "int8": 1,
+    "fp8": 1,
+    "float8_e4m3fn": 1,
+    "int16": 2,
+    "float16": 2,
+    "bfloat16": 2,
+    "half": 2,
+    "int32": 4,
+    "float32": 4,
+    "float": 4,
+    "int64": 8,
+    "float64": 8,
+    "double": 8
+  },
+  "primitives": {
+    "dense_gemm": {
+      "tier": "hardware_global",
+      "form": "piecewise_affine",
+      "axes": [
+        "weight_bytes",
+        "act_bytes",
+        "flops"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "layout"
+      ],
+      "regime_axis": "m"
+    },
+    "rmsnorm": {
+      "tier": "hardware_global",
+      "form": "affine",
+      "axes": [
+        "logical_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "eps_bucket",
+        "layout"
+      ]
+    },
+    "add_rmsnorm": {
+      "tier": "hardware_global",
+      "form": "affine",
+      "axes": [
+        "logical_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "eps_bucket",
+        "layout"
+      ]
+    },
+    "swiglu": {
+      "tier": "hardware_global",
+      "form": "affine",
+      "axes": [
+        "logical_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "layout"
+      ]
+    },
+    "rope": {
+      "tier": "hardware_global",
+      "form": "affine",
+      "axes": [
+        "logical_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "fused_mode",
+        "layout"
+      ]
+    },
+    "kv_cache_write": {
+      "tier": "hardware_global",
+      "form": "affine",
+      "axes": [
+        "write_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "dtype",
+        "page_size",
+        "phase"
+      ]
+    },
+    "local_d2d": {
+      "tier": "hardware_global",
+      "form": "piecewise_affine",
+      "axes": [
+        "payload_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "cache_regime"
+      ],
+      "regime_axis": "payload_bytes",
+      "bytes": {
+        "source": "copy",
+        "divisor": "one",
+        "traffic_factor": 2
+      }
+    },
+    "hccl_allreduce": {
+      "tier": "topology_link",
+      "form": "piecewise_affine",
+      "axes": [
+        "rank_input_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "topology_link",
+        "group_size",
+        "dtype"
+      ],
+      "regime_axis": "rank_input_bytes",
+      "bytes": {
+        "source": "input",
+        "divisor": "one",
+        "operation": "all_reduce"
+      }
+    },
+    "hccl_allgather": {
+      "tier": "topology_link",
+      "form": "piecewise_affine",
+      "axes": [
+        "input_shard_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "topology_link",
+        "group_size",
+        "dtype"
+      ],
+      "regime_axis": "input_shard_bytes",
+      "bytes": {
+        "source": "input",
+        "divisor": "one",
+        "operation": "all_gather"
+      }
+    },
+    "hccl_reducescatter": {
+      "tier": "topology_link",
+      "form": "piecewise_affine",
+      "axes": [
+        "output_shard_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "topology_link",
+        "group_size",
+        "dtype"
+      ],
+      "regime_axis": "output_shard_bytes",
+      "bytes": {
+        "source": "input",
+        "divisor": "group_size",
+        "operation": "reduce_scatter"
+      }
+    },
+    "p2p_transfer": {
+      "tier": "topology_link",
+      "form": "affine",
+      "axes": [
+        "payload_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "link_class",
+        "dtype"
+      ]
+    },
+    "ep_alltoall": {
+      "tier": "topology_link",
+      "form": "affine",
+      "axes": [
+        "remote_total_rows",
+        "peak_remote_send_rows",
+        "peak_remote_recv_rows"
+      ],
+      "partition_keys": [
+        "hardware",
+        "topology_link",
+        "group_size",
+        "dtype",
+        "backend",
+        "observation_scope"
+      ],
+      "diagnostic_axes": [
+        "local_rows"
+      ]
+    },
+    "host_transfer": {
+      "tier": "topology_link",
+      "form": "affine",
+      "axes": [
+        "payload_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "direction",
+        "memory_kind",
+        "numa_locality",
+        "sync_mode",
+        "timing_basis"
+      ],
+      "bytes": {
+        "source": "copy",
+        "divisor": "one"
+      }
+    },
+    "paged_attention": {
+      "tier": "config_private",
+      "form": "affine",
+      "axes": [
+        "kv_bytes",
+        "members",
+        "max_context_kv_heads",
+        "causal_head_pairs",
+        "query_heads"
+      ],
+      "partition_keys": [
+        "hardware",
+        "config_id",
+        "backend",
+        "phase",
+        "page_size",
+        "head_geometry",
+        "timing_basis",
+        "distribution_regime"
+      ],
+      "phase_axes": {
+        "decode": [
+          "kv_bytes",
+          "members",
+          "max_context_kv_heads"
+        ],
+        "extend": [
+          "causal_head_pairs",
+          "query_heads",
+          "kv_bytes",
+          "members"
+        ]
+      }
+    },
+    "moe_grouped_gemm": {
+      "tier": "config_private",
+      "form": "affine",
+      "axes": [
+        "active_experts",
+        "local_routes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "config_id",
+        "weight_layout",
+        "expert_shape",
+        "distribution_regime"
+      ],
+      "diagnostic_axes": [
+        "max_expert_load"
+      ]
+    },
+    "embedding": {
+      "tier": "config_private",
+      "form": "affine",
+      "axes": [
+        "output_bytes",
+        "row_bytes"
+      ],
+      "partition_keys": [
+        "hardware",
+        "config_id",
+        "tp_path",
+        "shard_position"
+      ]
+    },
+    "host_interval": {
+      "tier": "config_private",
+      "form": "affine",
+      "axes": [
+        "batch.members",
+        "batch.query_tokens",
+        "batch.context_tokens",
+        "batch.max_context_tokens",
+        "batch.max_query_tokens",
+        "batch.attention_pairs",
+        "parameter.dependencies",
+        "parameter.members",
+        "parameter.tokens",
+        "transfer.bytes"
+      ],
+      "partition_keys": [
+        "config_id",
+        "role",
+        "implementation",
+        "interval_key",
+        "phase"
+      ],
+      "dynamic_axes": true
+    },
+    "config_residual": {
+      "tier": "config_private",
+      "form": "affine",
+      "axes": [
+        "batch.members",
+        "batch.query_tokens",
+        "batch.context_tokens",
+        "batch.max_context_tokens",
+        "batch.max_query_tokens",
+        "batch.attention_pairs",
+        "parameter.dependencies",
+        "parameter.members",
+        "parameter.tokens",
+        "transfer.bytes"
+      ],
+      "partition_keys": [
+        "config_id",
+        "definition_key",
+        "interval",
+        "phase",
+        "transport"
+      ],
+      "dynamic_axes": true
+    }
+  }
+}

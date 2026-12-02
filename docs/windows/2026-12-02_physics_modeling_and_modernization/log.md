@@ -43,3 +43,19 @@
 - Round 2 经定向 NPU 补采与全链路离线重算后，由 `p1-review-gemini-r2` → `p1-review-suggest-gpt-r2` → `p1-rev-merge-gemini-r2`（合入 4 项全量 + 1 项部分建议并删除临时建议稿）在隔离 `prologue-modeling:ubuntu24.04`（`runc --network none`）内重放 10/10 派生 JSON 与 `report.py` 逐字节一致，8/8 阻塞项全部 CLOSED，定稿 [review-r2.md](phase1/reviews/review-r2.md) 裁决 **PASS**（0 Must Fix，5 非阻塞建议供 Phase 2/3 参考）。
 
 **结论与交接：** Phase 1 正式收官，显式提交并推送 `physics-modeling-and-modernization`，立即转入第一重心 **Phase 2（解耦式物理性能层闭包）**。
+
+## 2026-12-03 — Phase 2 收官（PASS）：Closure A 解耦式物理性能层与全仓现代工程样板落地
+
+**范围：** 完成第一重心 **Phase 2（Closure A：`src/shared/` + `src/engine/core/performance/` + `src/python/prologue/host/performance/`）** 及最小外部构建/调用方接缝适配（详见 [phase2/plan.md](phase2/plan.md)）。
+
+**核心改动与工程质量：**
+- **单一事实源与三档共享域**：以 [src/shared/performance_catalog.json](../../../src/shared/performance_catalog.json)（18 类基于 Phase 1 实证的抽象原语，含 `kv_cache_write` 按 `phase` 分区、Tier 1 `hardware_global` / Tier 2 `topology_link` / Tier 3 `config_private`、4 种闭式模型 `constant`/`affine`/`piecewise_affine`/`bounded_curve`）与 [src/shared/generate_catalog_header.py](../../../src/shared/generate_catalog_header.py) 编译期生成 `constexpr` C++23 `catalog.hpp`，彻底删除 `cost_families.json` 与 `families.hpp.in`。
+- **C++23 纯核零 JSON 与极简防线**：重塑 `src/engine/core/performance/{service_model,work_features,work_costs}.{hpp,cpp}` 为值语义 `std::variant`+`std::visit`+`std::expected` 纯核（`-ffp-contract=off`，4 核心头直接与传递零 `nlohmann/json`，`ExternalSite = (identity, WorkKind)` 强类型查表，支持 `WorkDescriptor` 单步/同流串行组合、严格/受控透明外推与 `ExtrapolationLedger`），JSON 解码收敛至薄外壳 `performance_io.{hpp,cpp}`，补齐根 `CMakeLists.txt` `enable_testing()` 与 `tests.cpp` 单元测试。
+- **Python 3.11 纯标准库内核与结构瘦身**：删除 `backends.py`/`models.py`/`registry.py` 及 `validate_binding` 等百余行冗余防御，收敛为 `catalog.py`（导入期零磁盘 I/O，安装态 `load_catalog()` 可用）+ `solver.py`（相对加权精确 NNLS、全跨度分层坐标交叉验证、噪声地板约束 `bounded_curve`）+ `fitting.py`（外部入库边界防空轴 `axis_free`）+ `requirements.py`，同步对接 `prologue cost fit --shared / --primitive-samples`、`library publish --from-release` 与 `serve`/`serve-batch` 外推策略。
+
+**验证与审查闭环：**
+- 经过 3 轮跨模型严格审查（[review-r1.md](phase2/reviews/review-r1.md) 9 项 Must Fix 闭环 → [review-r2.md](phase2/reviews/review-r2.md) 2 项定点闭环 → [review-r3.md](phase2/reviews/review-r3.md) 裁决 **PASS**，0 Must Fix，所有临时 `*.gpt-suggestions.md` 已核验后清除）；
+- 隔离容器（`prologue-modeling:ubuntu24.04`，`--runtime runc --network none`）全量实测通过：GCC 13.3 Release 与 Debug+ASan/UBSan 0 错误 0 警告、`ctest` 通过、4 核心头 0 `nlohmann` 包含、`ruff check` 零告警、Python 3.11.15 / 3.12.3 导入期 0 非 `.py/.pyc` 打开、独立 `pip install --target` 正常；
+- 跨语言逐纳秒一致性：`5,695` 条查询中 `2,566` 条成功求值（`2,351 covered` + `215 extrapolated`，覆盖 `57/73` 模型）`0 ns` 偏差，`3,129` 条缺口一致；`kv_cache_write` 按 `phase` 拆分后 Decode 留出中位 `13.14%`（Controlled `11.79%`）、Extend `12.16%`（彻底消除 `-73.6%..-84.2%` 低估），`64 KiB` 空带诚实拒覆盖；真实 `qwen8-tp2` 观察图实证两 rank 共享命中 Tier 2 `model_ref=15,19`（各 `888` 次）；13/13 `PredictionSeal` 密码学校验通过，`long-decode-c1` 完整自主回放相对无插桩 910B3 参考 `median_tpot_ms -0.15%`、`tps +0.38%`、`p95_ttft_ms +4.20%`（并透明披露 `9.0857×` 最大外推倍率），5 场多并发回放诚实停于设备 `VocabParallelEmbedding` `interval=67` 交接给 Phase 5。
+
+**结论与交接：** Phase 2（Closure A）正式收官，显式提交并推送 `physics-modeling-and-modernization`，立即转入第一重心下半程 **Phase 3（Closure B：图粗化、探针与硬件平台底层闭包）**。

@@ -33,4 +33,4 @@ select = ["E", "F", "I", "UP", "B"]
 quote-style = "double"
 
 [tool.setuptools.data-files]
-"share/prologue" = ["src/shared/cost_families.json"]
+"share/prologue" = ["src/shared/performance_catalog.json"]

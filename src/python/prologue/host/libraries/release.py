@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -145,6 +146,18 @@ class LibraryRelease:
 
     @classmethod
     def publish(cls, directory, observations, bindings, costs):
+        return cls._publish(directory, lambda target: TemplateCatalog.publish(target, observations, bindings), costs)
+
+    @classmethod
+    def publish_from_release(cls, directory: Path, source: "LibraryRelease", costs: Path) -> "LibraryRelease":
+        if source.catalog is None:
+            raise ValueError("source release has no frozen templates")
+        if directory.resolve().is_relative_to(source.directory):
+            raise ValueError("new release must be outside its frozen source")
+        return cls._publish(directory, lambda target: copytree(source.catalog.parent, target), costs)
+
+    @classmethod
+    def _publish(cls, directory, templates, costs):
         from prologue.host.performance.fitting import FittedCosts
 
         directory = directory.resolve()
@@ -155,7 +168,7 @@ class LibraryRelease:
         # Make both libraries visible together. A failed import leaves no partially readable release.
         with TemporaryDirectory(dir=directory.parent, prefix=".publish-") as temporary:
             staged = Path(temporary) / "release"
-            TemplateCatalog.publish(staged / "templates", observations, bindings)
+            templates(staged / "templates")
             FittedCosts.publish(staged / "performance", costs)
             write_json(staged / "release.json", {
                 "id": uuid4().hex, "templates": "templates/index.json", "costs": "performance/costs.json",
@@ -200,6 +213,10 @@ class LibraryRelease:
         return {content_id(group["domain"]): content_id([group["definitions"], group["models"]])
                 for group in read_json(self.costs)["domains"]}
 
+    @cached_property
+    def shared_cost_identity(self) -> str | None:
+        return content_id(read_json(self.costs)["shared_models"]) if self.costs is not None else None
+
     def summarize(self) -> dict:
         """Describe the templates a reader can select and the ranges of the published cost models."""
         templates = self.templates
@@ -226,21 +243,40 @@ class LibraryRelease:
             bindings.append({"domain": binding["domain"], "workers": workers, "templates": len(active),
                              "recordings": list(selected.recordings)})
 
-        costs = read_json(self.costs) if self.costs is not None else {"domains": [], "sample_recordings": []}
-        coverage = []
-        for domain in costs["domains"]:
-            families = Counter()
-            extents = {}
-            for model in domain["models"]:
-                families[model["family"]] += 1
-                for axis, (low, high) in model["bounds"].items():
-                    left, right = extents.get(axis, (low, high))
-                    extents[axis] = [min(left, low), max(right, high)]
-
-            # Extents describe the collection. Individual models retain their own possibly disjoint coverage.
-            coverage.append({"domain": domain["domain"], "models": len(domain["models"]),
-                             "families": dict(families), "feature_extents": extents})
-
+        costs = read_json(self.costs) if self.costs is not None else {
+            "domains": [], "sample_recordings": [], "shared_models": {}
+        }
+        coverage = [{"domain": domain["domain"], **_cost_summary(domain["models"])} for domain in costs["domains"]]
+        shared = {tier: _cost_summary(models) for tier, models in costs["shared_models"].items()}
         return {"release": self.identity, "template_count": len(definitions), "bindings": bindings,
-                "cost_domains": coverage, "sample_tables": len(costs["sample_recordings"]),
+                "cost_domains": coverage, "shared_models": shared, "sample_tables": len(costs["sample_recordings"]),
                 "cost_recordings": sorted({origin for origins in costs["sample_recordings"] for origin in origins})}
+
+
+def _cost_summary(models: list[dict]) -> dict:
+    forms, primitives, support_axes = Counter(), Counter(), Counter()
+    extents = {}
+
+    def support(model: dict):
+        match model["form"]:
+            case "constant":
+                yield from model.get("observed_support", {}).items()
+            case "affine":
+                yield from ((term["axis"], term["support"]) for term in model["terms"])
+            case "piecewise_affine":
+                for segment in model["segments"]:
+                    yield model["regime_axis"], segment["regime_support"]
+                    yield from support(segment["body"])
+            case "bounded_curve":
+                yield model["axis"], (model["knots"][0][0], model["knots"][-1][0])
+
+    for model in models:
+        forms[model["form"]] += 1
+        primitives[model["primitive"]] += 1
+        rows = list(support(model))
+        support_axes[len({axis for axis, _ in rows})] += 1
+        for axis, (low, high) in rows:
+            left, right = extents.get(axis, (low, high))
+            extents[axis] = [min(left, low), max(right, high)]
+    return {"models": len(models), "forms": forms, "primitives": primitives,
+            "support_axis_counts": support_axes, "feature_extents": extents}

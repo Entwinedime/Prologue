@@ -29,7 +29,10 @@ def register(group):
         parser.add_argument("--demand", type=Path, nargs=2, action="append", default=[], metavar=("GRAPH", "WORK"))
 
     modeling(fit, required=False)
-    fit.add_argument("--samples", type=Path, nargs="+", required=True)
+    fit.add_argument("--samples", type=Path, nargs="+", action="extend", default=[])
+    fit.add_argument("--primitive-samples", type=Path, nargs="+", action="extend", default=[])
+    fit.add_argument("--shared", type=Path, nargs="+", action="extend", default=[])
+    fit.set_defaults(route_cost_fit=True)
     fit.add_argument("--check", type=Path, action="append", default=[])
     fit.add_argument("--timeout", type=float, default=300, help="cumulative modeling allowance")
     modeling(acquire)
@@ -86,7 +89,8 @@ def extract_host(args):
 
 
 def fit_costs(args):
-    FitCosts(options(FitCostsOptions, args), args.adapters.reuse.match).run()
+    reuse = args.adapters.reuse.match if args.demand or args.gap else None
+    FitCosts(options(FitCostsOptions, args), reuse).run()
 
 
 def acquire_costs(args):

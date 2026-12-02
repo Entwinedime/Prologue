@@ -1,5 +1,7 @@
 #include "tools/execution_trace.hpp"
 
+#include "core/performance/performance_io.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -54,7 +56,7 @@ nlohmann::json service_estimates(const GraphTiming & timing) {
     nlohmann::json result{{ "work_ns", std::move(durations) }};
     if (!timing.model_bindings.empty()) {
         auto & bindings = result["model_bindings"] = nlohmann::json::array();
-        for (const auto binding : timing.model_bindings) bindings.push_back(binding ? nlohmann::json(*binding) : nullptr);
+        for (const auto & binding : timing.model_bindings) bindings.push_back(bindings_document(binding));
     }
     return result;
 }

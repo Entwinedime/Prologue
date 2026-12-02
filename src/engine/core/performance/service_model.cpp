@@ -2,151 +2,147 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
-#include <stdexcept>
-#include <string_view>
-#include <vector>
-
-#include "core/performance/work_features.hpp"
-
-#include "core/contracts/serving.hpp"
-#include "core/performance/families.hpp"
+#include <type_traits>
 
 namespace prologue {
 
+std::optional<AxisIndex> AxisTable::find(std::string_view name) const {
+    const auto builtin = std::ranges::find(kAxisIdNames, name);
+    if (builtin != kAxisIdNames.end()) return static_cast<AxisIndex>(builtin - kAxisIdNames.begin());
+    if (const auto found = dynamic_.find(name); found != dynamic_.end()) return found->second;
+    return {};
+}
+
+AxisIndex AxisTable::intern(std::string_view name) {
+    if (const auto found = find(name)) return *found;
+    const auto index = kBuiltinAxisCount + names_.size();
+    names_.emplace_back(name);
+    dynamic_.emplace(names_.back(), index);
+    return index;
+}
+
+std::string_view AxisTable::name(AxisIndex axis) const {
+    return axis < kBuiltinAxisCount ? kAxisIdNames[axis] : std::string_view(names_[axis - kBuiltinAxisCount]);
+}
+
+FeatureVector::FeatureVector(const AxisTable & axes, const NamedFeatures & named) {
+    for (const auto & [name, value] : named) {
+        if (const auto axis = axes.find(name)) set(*axis, value);
+    }
+}
+
+void FeatureVector::set(AxisIndex axis, double value) {
+    if (axis < kBuiltinAxisCount) builtin_[axis] = value;
+    else dynamic_.insert_or_assign(axis, value);
+}
+
+std::optional<double> FeatureVector::get(AxisIndex axis) const {
+    if (axis < kBuiltinAxisCount) return builtin_[axis];
+    if (const auto found = dynamic_.find(axis); found != dynamic_.end()) return found->second;
+    return {};
+}
+
+std::expected<std::int64_t, ModelGap> service_ns(double value) {
+    constexpr double limit = 0x1p63;
+    if (!std::isfinite(value) || value < 0 || value >= limit) return std::unexpected(ModelGap{ ModelGapReason::DurationOverflow });
+    const auto lower = static_cast<std::int64_t>(value);
+    const auto fraction = value - static_cast<double>(lower);
+    return lower + (fraction > 0.5 || (fraction == 0.5 && lower % 2 != 0));
+}
+
 namespace {
 
-using Json = nlohmann::json;
-
-std::int64_t service_ns(double value) {
-    if (!std::isfinite(value) || value < 0 || value >= 0x1p63) throw std::out_of_range("service exceeds signed nanoseconds");
-
-    // Match Python round(): halfway values go to the even integer, independent of the caller's rounding mode.
-    const auto whole = static_cast<std::int64_t>(value);
-    const auto fraction = value - static_cast<double>(whole);
-    return whole + (fraction > 0.5 || (fraction == 0.5 && whole % 2 != 0));
-}
-
-auto measured_bounds(const Json & bounds) {
-    std::map<std::string, ServiceModel::Range, std::less<>> result;
-    for (const auto & [name, range] : bounds.get_ref<const Json::object_t &>()) {
-        const auto & values = range.get_ref<const Json::array_t &>();
-        if (values.size() != 2) throw std::invalid_argument("cost feature bounds require two coordinates");
-        const ServiceModel::Range limits{ values[0].get<double>(), values[1].get<double>() };
-        if (!std::isfinite(limits.lower) || !std::isfinite(limits.upper) || limits.lower > limits.upper)
-            throw std::invalid_argument("cost feature bounds must be finite and ordered");
-        result.emplace(name, limits);
-    }
-    return result;
-}
-
-class BoundedCurve final : public ServiceModel {
+class Evaluation {
 public:
-    BoundedCurve(const Json & model, std::size_t ordinal) : ServiceModel(model, ordinal) {
-        if (!model.at("axis").is_null()) axis_ = model.at("axis").get<std::string>();
-        for (const auto & row : model.at("knots").get_ref<const Json::array_t &>()) {
-            const auto & values = row.get_ref<const Json::array_t &>();
-            if (values.size() != 2 || !values[1].is_number_integer())
-                throw std::invalid_argument("cost knot requires a coordinate and integer service nanoseconds");
-            const Point point{ values[0].get<double>(), read_nonnegative_integer(values[1], "service knot") };
-            if (!std::isfinite(point.coordinate) || (!knots_.empty() && point.coordinate <= knots_.back().coordinate))
-                throw std::invalid_argument("cost knots require increasing coordinates and nonnegative costs");
-            knots_.push_back(point);
-        }
+    Evaluation(const FeatureVector & features, ExtrapolationPolicy policy) : features_(features), policy_(policy) {}
 
-        // Interpolation covers the entire declared axis. Constant services retain their measured feature bounds too.
-        if (axis_) {
-            const auto found = bounds.find(*axis_);
-            if (knots_.size() < 2 || found == bounds.end() || knots_.front().coordinate != found->second.lower
-                || knots_.back().coordinate != found->second.upper)
-                throw std::invalid_argument("cost knots do not span their declared feature axis");
-        } else if (knots_.size() != 1) {
-            throw std::invalid_argument("a constant cost model requires one knot");
-        }
+    std::expected<ModelEvaluation, ModelGap> run(const ServiceModel & model) {
+        const auto value = std::visit([this](const auto & body) { return estimate(body); }, model);
+        if (!value) return std::unexpected(value.error());
+        result_.ns = *value;
+        return std::move(result_);
     }
 
 private:
-    struct Point {
-        double coordinate;
-        std::int64_t ns;
-    };
-    std::optional<std::string> axis_;
-    std::vector<Point> knots_;
-
-    std::int64_t predict(const FeatureValues & features) const override {
-        if (!axis_) return knots_.front().ns;
-        const auto coordinate = *features.value(*axis_);
-        const auto right = std::ranges::lower_bound(knots_, coordinate, {}, &Point::coordinate);
-        if (right->coordinate == coordinate) return right->ns;
-        const auto & left = *std::prev(right);
-        const double offset = static_cast<double>(right->ns - left.ns) * (coordinate - left.coordinate) / (right->coordinate - left.coordinate);
-        return service_ns(static_cast<double>(left.ns) + offset);
-    }
-};
-
-class LinearRegression final : public ServiceModel {
-public:
-    LinearRegression(const Json & model, std::size_t ordinal, const Json & encoding)
-        : ServiceModel(model, ordinal), startup_ns_(model.at("startup_ns").get<double>()) {
-        if (!std::isfinite(startup_ns_) || startup_ns_ < 0) throw std::invalid_argument("invalid linear service startup");
-
-        // Published named rates and newly registered coefficients both describe the same ordered sum.
-        if (encoding.contains("rates")) {
-            for (const auto & [axis, field] : encoding.at("rates").items())
-                rates_.emplace(axis, model.at(field.get_ref<const std::string &>()).get<double>());
-        } else {
-            rates_ = model.at("coefficients").get<decltype(rates_)>();
+    std::expected<double, ModelGap> coordinate(AxisSupport support, bool bounded = false, bool transition = false) {
+        const auto value = features_.get(support.axis);
+        if (!value) return std::unexpected(ModelGap{ ModelGapReason::MissingAxis, support });
+        if (!std::isfinite(*value) || *value < 0) return std::unexpected(ModelGap{ ModelGapReason::OutOfSupport, support, value });
+        const auto [lo, hi] = support.range;
+        if (*value >= lo && *value <= hi) return *value;
+        const auto anchor = *value < lo ? *value : hi;
+        if (anchor == 0) {
+            const auto reason = bounded ? ModelGapReason::OutOfSupport : ModelGapReason::ZeroAnchorViolation;
+            return std::unexpected(ModelGap{ reason, support, value, {}, transition });
         }
-        if (rates_.empty()) throw std::invalid_argument("linear service requires at least one feature axis");
-        double maximum = startup_ns_;
-        for (const auto & [axis, rate] : rates_) {
-            const auto span = bounds.find(axis);
-            if (span == bounds.end() || span->second.lower <= 0 || span->second.lower >= span->second.upper || !std::isfinite(rate) || rate <= 0)
-                throw std::invalid_argument("linear service requires a positive measured span and rate");
-            maximum += span->second.upper * rate;
+        const auto ratio = (*value < lo ? lo : *value) / anchor;
+        if (bounded || policy_.mode == ExtrapolationMode::Strict)
+            return std::unexpected(ModelGap{ ModelGapReason::OutOfSupport, support, value, ratio, transition });
+        if (!std::isfinite(ratio) || (policy_.max_ratio && ratio > *policy_.max_ratio))
+            return std::unexpected(ModelGap{ ModelGapReason::RatioExceeded, support, value, ratio, transition });
+
+        const auto same =
+            std::ranges::find_if(result_.axes, [&](const auto & item) { return item.support.axis == support.axis && item.support.range == support.range; });
+        if (same == result_.axes.end()) result_.axes.push_back({ support, *value, ratio });
+        return *value;
+    }
+
+    std::expected<std::int64_t, ModelGap> estimate(const ConstantModel & model) {
+        for (const auto & support : model.observed_support) {
+            if (const auto value = coordinate(support); !value) return std::unexpected(value.error());
         }
-        service_ns(maximum);
+        result_.constant_assumption = !result_.axes.empty();
+        return service_ns(model.startup_ns);
     }
 
-private:
-    std::map<std::string, double> rates_;
-    double startup_ns_;
-
-    std::int64_t predict(const FeatureValues & features) const override {
-        double value = startup_ns_;
-        for (const auto & [axis, rate] : rates_) value += *features.value(axis) * rate;
-        return service_ns(value);
+    std::expected<std::int64_t, ModelGap> estimate(const AffineModel & model) {
+        auto ns = model.startup_ns;
+        for (const auto & term : model.terms) {
+            const auto value = coordinate(term.support);
+            if (!value) return std::unexpected(value.error());
+            ns += *value * term.rate;
+        }
+        return service_ns(ns);
     }
+
+    std::expected<std::int64_t, ModelGap> estimate(const PiecewiseAffineModel & model) {
+        const auto value = features_.get(model.regime_axis);
+        if (!value)
+            return std::unexpected(ModelGap{
+                ModelGapReason::MissingAxis,
+                AxisSupport{ model.regime_axis, { model.segments.front().regime_support.lo, model.segments.back().regime_support.hi } }
+            });
+        const auto selected = std::ranges::find_if(model.segments, [&](const Segment & segment) { return !segment.max_value || *value <= *segment.max_value; });
+        const bool transition = (*value < selected->regime_support.lo && selected != model.segments.begin() && *value > (selected - 1)->regime_support.hi)
+                                || (*value > selected->regime_support.hi && selected + 1 != model.segments.end() && *value < (selected + 1)->regime_support.lo);
+        if (auto checked = coordinate({ model.regime_axis, selected->regime_support }, false, transition); !checked) return std::unexpected(checked.error());
+        result_.transition_band = transition;
+        return std::visit([this](const auto & body) { return estimate(body); }, selected->body);
+    }
+
+    std::expected<std::int64_t, ModelGap> estimate(const BoundedCurveModel & model) {
+        const auto value = coordinate(
+            {
+                model.axis,
+                { model.knots.front().x, model.knots.back().x }
+        },
+            true);
+        if (!value) return std::unexpected(value.error());
+        const auto right = std::ranges::lower_bound(model.knots, *value, {}, &Knot::x);
+        if (right->x == *value) return right->ns;
+        const auto left = right - 1;
+        return service_ns(static_cast<double>(left->ns) + static_cast<double>(right->ns - left->ns) * (*value - left->x) / (right->x - left->x));
+    }
+
+    const FeatureVector & features_;
+    ExtrapolationPolicy policy_;
+    ModelEvaluation result_;
 };
 
 } // namespace
 
-ServiceModel::ServiceModel(const Json & model, std::size_t ordinal)
-    : binding(ordinal), bounds(measured_bounds(model.at("bounds"))) {}
-
-const Json & ServiceModelRegistry::encoding(const Json & model) {
-    if (model.contains("form")) return model;
-    static const Json catalog = Json::parse(published_family_contracts);
-    const auto & family = model.at("family").get_ref<const std::string &>();
-    const auto found = catalog.find(family);
-    if (found == catalog.end()) throw std::invalid_argument("unknown service cost model family: " + family);
-    return *found;
-}
-
-std::unique_ptr<const ServiceModel> ServiceModelRegistry::decode(const Json & model, std::size_t binding) {
-    const auto & wire = encoding(model);
-    const auto & form = wire.at("form").get_ref<const std::string &>();
-    if (form == "curve") return std::make_unique<BoundedCurve>(model, binding);
-    if (form == "linear") return std::make_unique<LinearRegression>(model, binding, wire);
-    throw std::invalid_argument("unknown service model evaluator: " + form);
-}
-
-std::optional<std::int64_t> ServiceModel::estimate(const FeatureValues & features) const {
-    for (const auto & [name, bound] : bounds) {
-        const auto value = features.value(name);
-        if (!value || !std::isfinite(*value) || *value < bound.lower || *value > bound.upper) return {};
-    }
-    return predict(features);
+std::expected<ModelEvaluation, ModelGap> evaluate_model(const ServiceModel & model, const FeatureVector & features, ExtrapolationPolicy policy) {
+    return Evaluation(features, policy).run(model);
 }
 
 } // namespace prologue

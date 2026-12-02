@@ -9,7 +9,8 @@ from statistics import median
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import FitCostsOptions
-from prologue.host.performance.fitting import FittedCosts
+from prologue.host.performance.catalog import load_catalog
+from prologue.host.performance.fitting import FittedCosts, load_primitive_records, load_shared_models
 from prologue.host.performance.requirements import CostRequirements
 from prologue.host.runtime.docker import ModelingProcess
 
@@ -58,22 +59,37 @@ class FitCosts:
         self.reuse_samples = reuse_samples
 
     @staticmethod
-    def qualify(sources, demand, model, directory, reuse_samples, accounting=nullcontext, *, held_out=None):
+    def qualify(
+        sources,
+        demand,
+        model,
+        directory,
+        reuse_samples,
+        accounting=nullcontext,
+        *,
+        held_out=None,
+        records=(),
+        shared=(),
+        catalog=None,
+    ):
         with accounting():
-            fitted = FittedCosts(sources, [])
-        counts, missing, estimates = demand.check(model, fitted.domains, directory, accounting, held_out=held_out)
+            fitted = FittedCosts(sources, [], records=records, shared=shared, catalog=catalog)
+        counts, missing, estimates = demand.check(model, fitted.document(), directory, accounting, held_out=held_out)
         with accounting():
-            reused = reuse_samples(demand, missing, sources)
+            reused = reuse_samples(demand, missing, sources) if reuse_samples is not None and missing else []
             if reused:
-                fitted = FittedCosts(sources, reused)
+                fitted = FittedCosts(sources, reused, records=records, shared=shared, catalog=catalog)
         if reused:
-            counts, missing, estimates = demand.check(model, fitted.domains, directory, accounting, held_out=held_out)
+            counts, missing, estimates = demand.check(
+                model, fitted.document(), directory, accounting, held_out=held_out
+            )
         return fitted, counts, missing, estimates
 
     @staticmethod
     def assess(source, estimates):
         counts, errors = defaultdict(Counter), defaultdict(list)
-        for row, (status, estimate) in zip(source["samples"], estimates, strict=True):
+        for row, result in zip(source["samples"], estimates, strict=True):
+            status, estimate = result.status, result.service_ns
             kind = source["definitions"][row["definition"]]["work"][row["interval"]]["kind"]
             observations = row["observations_ns"]
             counts[kind][status] += len(observations)
@@ -111,15 +127,32 @@ class FitCosts:
             directory.mkdir(parents=True, exist_ok=True)
             model = ModelingProcess(self.arguments.binary, self.arguments.modeling_image, self.arguments.timeout)
 
+        catalog = load_catalog()
+        records = load_primitive_records(self.arguments.primitive_samples, catalog)
+        shared = load_shared_models(self.arguments.shared)
         fitted, counts, missing, estimates = self.qualify(
-            sources, demand, model, directory, self.reuse_samples, held_out=checks
+            sources,
+            demand,
+            model,
+            directory,
+            self.reuse_samples,
+            held_out=checks,
+            records=records,
+            shared=shared,
+            catalog=catalog,
         )
-        evaluations = [{"source": name, **self.assess(source, (estimates[point] for point in points))}
-                       for name, source, points in check_sources]
+        evaluations = [
+            {"source": name, **self.assess(source, (estimates[point] for point in points))}
+            for name, source, points in check_sources
+        ]
 
-        write_json(self.arguments.output, {
-            **fitted.document(),
-            "source_gaps": [source["unmeasured"] for source in sources.values()],
-            "checks": evaluations,
-            "demand": demand.report(counts, missing),
-        }, replace=False)
+        write_json(
+            self.arguments.output,
+            {
+                **fitted.document(),
+                "source_gaps": [source["unmeasured"] for source in sources.values()],
+                "checks": evaluations,
+                "demand": demand.report(counts, missing),
+            },
+            replace=False,
+        )
