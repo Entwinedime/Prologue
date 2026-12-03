@@ -1,18 +1,21 @@
 """Project a closed native capture, optionally compiling representative templates."""
 
 import subprocess
+from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic_ns
+from typing import IO
 from uuid import uuid4
 
 from prologue.common.capture import CapturedWorkers
-from prologue.common.io import discard_path, read_json, write_json
-from prologue.host.acquisition.adapters import ProductionAdapter
+from prologue.common.io import discard_path, write_json
 from prologue.host.acquisition.options import ProductionOptions
+from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.runtime.docker import DockerImage, OwnedContainers
-from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage
-from prologue.host.runtime.workspace import BinarySnapshot, TaskWorkspace, file_lock
+from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit
+from prologue.host.runtime.workspace import claim_workspace, file_digest, file_lock, reserve_budget
 
 
 class CaptureProduction:
@@ -20,14 +23,18 @@ class CaptureProduction:
     against private source copies.
     """
 
-    @staticmethod
-    def usage(directory):
-        state = directory / "production.json"
-        return Usage(processing_ns=read_json(state)["spent_ns"]) if state.is_file() else Usage()
-
-    def __init__(self, arguments: ProductionOptions, recording, adapter: type[ProductionAdapter], limit=None) -> None:
-        self.arguments, self.adapter = arguments, adapter
-        self.operation_limit = limit if limit is not None else OperationLimit()
+    def __init__(
+        self,
+        arguments: ProductionOptions,
+        recording: PublishedCapture,
+        *,
+        export_profile: Callable[[int, str], list[str]],
+        interpret: Callable[[int, str, str], list[str]],
+        image_revision: Callable[[dict], str],
+    ) -> None:
+        self.arguments = arguments
+        self.export_profile, self.interpret = export_profile, interpret
+        self.operation_limit = OperationLimit()
         self.output = arguments.output.resolve()
         self.capture = recording.source
         self.binary = arguments.binary.resolve(strict=True)
@@ -39,27 +46,33 @@ class CaptureProduction:
         if self.limit_ns <= 0:
             raise ValueError("postprocessing budget must be positive")
 
-        if recording.inputs.get("latency_only"):
-            raise ValueError("source production requires a detailed native recording")
         capture = recording.manifest
         self.ranks = CapturedWorkers(capture["instances"]).observed
-        if not self.ranks:
-            raise ValueError("source production requires at least one profiled worker")
+        if recording.inputs.get("latency_only") or not self.ranks:
+            raise ValueError("source production requires a detailed native recording with a profiled worker")
         images = {}
         for role, image in (("source", arguments.source_image), ("modeling", arguments.modeling_image)):
             images[role] = DockerImage.inspect(image)
 
-        if adapter.image_revision(images["source"]) != capture["framework_revision"]:
+        if image_revision(images["source"]) != capture["framework_revision"]:
             raise ValueError("source postprocessing image differs from the captured framework revision")
-        self.inputs = {"capture_path": str(self.capture), "capture": capture, "native_image": recording.inputs["image"],
-                       "images": {role: image["Id"] for role, image in images.items()},
-                       "product": arguments.product, "keep_intermediates": arguments.keep_intermediates}
+        self.inputs = {
+            "capture_path": str(self.capture),
+            "capture": capture,
+            "native_image": recording.inputs["image"],
+            "recording": recording.attempt_id,
+            "deployment": recording.inputs["deployment"],
+            "binary": file_digest(self.binary),
+            "images": {role: image["Id"] for role, image in images.items()},
+            "product": arguments.product,
+            "keep_intermediates": arguments.keep_intermediates,
+        }
 
     def publish_state(self) -> None:
         write_json(self.output / "production.json", self.state, indent=2)
 
     @classmethod
-    def release_work(cls, output, graph_ranks=()):
+    def release_work(cls, output: Path, graph_ranks: Sequence[int] = ()) -> None:
         work = output / "work"
         if not graph_ranks:
             discard_path(work)
@@ -70,41 +83,22 @@ class CaptureProduction:
             if path.name not in published:
                 discard_path(path)
 
-    @classmethod
-    def retire_projection(cls, output):
-
-        # The cost task has consumed its private projection. Its original processing charge stays auditable.
-        if output.is_dir():
-            for path in output.iterdir():
-                if path.name not in {"production.json", ".lock"}:
-                    discard_path(path)
-
     def prepare(self) -> None:
-        snapshot = BinarySnapshot(self.binary)
-        with TaskWorkspace(self.output).initialize("production.json") as draft:
-            if draft is not None:
-                for name in ("inputs", "work", "logs"):
-                    (draft / name).mkdir()
-                snapshot.copy_to(draft / "inputs/prologue")
+        self.state = claim_workspace(
+            self.output,
+            "production.json",
+            {"inputs": self.inputs, "spent_ns": 0, "attempts": 0, "completed": [], "running": {}, "error": None},
+            identity_key="inputs",
+        )
+        (self.output / "logs").mkdir(exist_ok=True)
+        if not (self.output / "result.json").is_file():
+            (self.output / "work").mkdir(exist_ok=True)
+        if self.arguments.product == "templates":
+            path = self.output / "inputs/templates.json"
+            if not path.exists():
+                write_json(path, [f"/production/work/{rank}-templates.json" for rank in self.ranks])
 
-                if self.arguments.product == "templates":
-                    templates = [f"/production/work/{rank}-templates.json" for rank in self.ranks]
-                    write_json(draft / "inputs/templates.json", templates)
-
-                self.state = {"inputs": self.inputs, "spent_ns": 0, "attempts": 0,
-                              "completed": [], "running": {}, "error": None}
-                write_json(draft / "production.json", self.state, indent=2)
-                return
-
-        self.state = read_json(self.output / "production.json")
-        if self.state["inputs"] != self.inputs:
-            raise ValueError("production inputs changed; use a new output directory")
-        snapshot.check(self.output / "inputs/prologue")
-
-        running = self.state["running"] or {}
-        if "container" in running:
-            running = {running["step"]: running}
-
+        running = self.state["running"]
         if running:
             OwnedContainers(step["container"] for step in running.values()).close()
             for step in running.values():
@@ -112,10 +106,8 @@ class CaptureProduction:
 
             self.state.update(running={}, error="interrupted production charged its reserved remaining budget")
             self.publish_state()
-        else:
-            self.state["running"] = {}
 
-    def completed(self, name):
+    def completed(self, name: str) -> bool:
         with self.lock:
             return name in self.state["completed"]
 
@@ -128,22 +120,38 @@ class CaptureProduction:
             raise AllowanceExhausted("cumulative postprocessing budget exhausted")
         return remaining / 1_000_000_000
 
-    def create(self, container, image, command, log):
+    def create(self, container: str, image: str, command: list[str], log: IO) -> None:
         # Creation completes before the cancellable attach so cleanup can find the owned container.
-        subprocess.run([
-            "docker", "create", "--rm", "--init", "--runtime", "runc", "--network", "none",
-            "--name", container, "--entrypoint", "/usr/bin/timeout", "-e", "LD_PRELOAD=",
-            "--mount", f"type=bind,src={self.capture},dst=/source,readonly",
-            "--mount", f"type=bind,src={self.output},dst=/production",
-            self.inputs["images"][image], "--signal=KILL", f"{self.remaining()}s", *command,
-        ], stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=self.remaining())
+        docker = ["docker", "create", "--rm", "--init", "--runtime", "runc", "--network", "none"]
+        mounts = [
+            "--mount",
+            f"type=bind,src={self.capture},dst=/source,readonly",
+            "--mount",
+            f"type=bind,src={self.output},dst=/production",
+        ]
+        if image == "modeling":
+            mounts.extend(("--mount", f"type=bind,src={self.binary},dst=/app/prologue,readonly"))
+
+        invocation = [
+            *docker,
+            "--name",
+            container,
+            "--entrypoint",
+            "/usr/bin/timeout",
+            "-e",
+            "LD_PRELOAD=",
+            *mounts,
+            self.inputs["images"][image],
+            "--signal=KILL",
+            f"{self.remaining()}s",
+            *command,
+        ]
+        subprocess.run(invocation, stdout=subprocess.DEVNULL, stderr=log, check=True, timeout=self.remaining())
 
     def step(self, name: str, output: str, image: str, command: list[str]) -> None:
         path = self.output / output
         with self.lock:
             if name in self.state["completed"]:
-                if not path.exists():
-                    raise FileNotFoundError(f"completed production step lost its output: {output}")
                 return
 
             self.remaining()
@@ -156,15 +164,12 @@ class CaptureProduction:
         succeeded = False
         try:
             self.operation_limit.check()
-            with log.open("x") as stream:
+            with log.open("x", encoding="utf-8") as stream:
                 self.create(container, image, command, stream)
                 attach = ["docker", "start", "--attach", container]
                 code = self.operation_limit.run(attach, stream, self.remaining(), cancelled=self.cancelled)
-                if code:
-                    raise subprocess.CalledProcessError(code, command)
+                subprocess.CompletedProcess(attach, code).check_returncode()
 
-            if not path.exists():
-                raise FileNotFoundError(f"production command did not publish {output}")
             succeeded = True
         finally:
             OwnedContainers([container]).close()
@@ -177,7 +182,7 @@ class CaptureProduction:
                 del self.state["running"][name]
                 self.publish_state()
 
-    def project_rank(self, rank, *, templates, evidence):
+    def project_rank(self, rank: int, *, templates: bool, evidence: bool) -> None:
         facts, graph, template = (
             f"work/{rank}-facts.json",
             f"work/{rank}-graph.json",
@@ -191,23 +196,38 @@ class CaptureProduction:
                 f"{rank}-export",
                 exported,
                 "source",
-                self.adapter.export_profile(rank, f"/production/{exported}"),
+                self.export_profile(rank, f"/production/{exported}"),
             )
-            command = self.adapter.interpret(rank, f"/production/{exported}/trace.json", f"/production/{facts}",
-                                             evidence=evidence)
+            command = self.interpret(rank, f"/production/{exported}/trace.json", f"/production/{facts}")
             self.step(f"{rank}-interpret", facts, "source", command)
 
-        self.step(f"{rank}-project", graph, "modeling", [
-            "/production/inputs/prologue", "project", f"/production/{facts}", f"/production/{graph}",
-            *(["--evidence"] if evidence else []),
-        ])
+        self.step(
+            f"{rank}-project",
+            graph,
+            "modeling",
+            [
+                "/app/prologue",
+                "project",
+                f"/production/{facts}",
+                f"/production/{graph}",
+                *(["--evidence"] if evidence else []),
+            ],
+        )
 
         if templates:
-            self.step(f"{rank}-templates", template, "modeling", [
-                "/production/inputs/prologue", "templates", f"/production/{graph}", f"/production/{template}",
-            ])
+            self.step(
+                f"{rank}-templates",
+                template,
+                "modeling",
+                [
+                    "/app/prologue",
+                    "templates",
+                    f"/production/{graph}",
+                    f"/production/{template}",
+                ],
+            )
 
-    def project_ranks(self, *, templates):
+    def project_ranks(self, *, templates: bool) -> None:
         evidence = self.arguments.keep_intermediates
         with ThreadPoolExecutor(max_workers=min(len(self.ranks), 8)) as pool:
             futures = []
@@ -216,51 +236,60 @@ class CaptureProduction:
                     futures.append(pool.submit(self.project_rank, rank, templates=templates, evidence=evidence))
                 for future in as_completed(futures):
                     future.result()
-            except BaseException:
+            finally:
                 self.cancelled.set()
                 for future in futures:
                     future.cancel()
-                raise
+            self.cancelled.clear()
 
-    def produce(self, templates):
+    def produce(self, templates: bool) -> None:
         if self.completed("link-templates"):
-            if not (self.output / "assets").is_dir():
-                raise FileNotFoundError("completed production lost its linked templates")
             return
 
         self.project_ranks(templates=templates)
         if templates:
-            self.step("link-templates", "assets", "modeling", [
-                "/production/inputs/prologue", "link-templates",
-                "/production/inputs/templates.json", "/production/assets",
-            ])
+            self.step(
+                "link-templates",
+                "assets",
+                "modeling",
+                [
+                    "/app/prologue",
+                    "link-templates",
+                    "/production/inputs/templates.json",
+                    "/production/assets",
+                ],
+            )
 
-    def publish(self, templates):
-        if not self.arguments.keep_intermediates:
-            self.release_work(self.output, () if templates else self.ranks)
-
-        write_json(self.output / "result.json", {
-            self.arguments.product: [
-                f"assets/{rank}.json" if templates else f"work/{rank}-graph.json" for rank in self.ranks
-            ],
-            "observed_roles": self.ranks,
-            "postprocessing_ns": self.state["spent_ns"],
-            "qualification": "compiled_source_templates" if templates else "observed_coarse_graphs",
-        }, indent=2)
+    def publish(self, templates: bool) -> None:
+        write_json(
+            self.output / "result.json",
+            {
+                self.arguments.product: [
+                    f"assets/{rank}.json" if templates else f"work/{rank}-graph.json" for rank in self.ranks
+                ],
+                "observed_roles": self.ranks,
+                "postprocessing_ns": self.state["spent_ns"],
+                "qualification": "compiled_source_templates" if templates else "observed_coarse_graphs",
+            },
+            indent=2,
+        )
 
     def run(self) -> None:
         with file_lock(self.output / ".lock"):
             self.prepare()
+            templates = self.arguments.product == "templates"
             if (self.output / "result.json").is_file():
+                if not self.arguments.keep_intermediates:
+                    self.release_work(self.output, () if templates else self.ranks)
                 return
 
-            templates = self.arguments.product == "templates"
             remaining = self.limit_ns - self.state["spent_ns"]
             self.state["error"] = None
 
             # All workers draw on one wall-clock reservation. Recovery can reuse only sealed steps.
-            with TaskWorkspace.reserve(self.state, "spent_ns", remaining, self.publish_state,
-                                       settled=lambda: not self.state["running"]) as deadline:
+            with reserve_budget(
+                self.state, "spent_ns", remaining, self.publish_state, settled=lambda: not self.state["running"]
+            ) as deadline:
                 self.deadline = deadline
                 try:
                     self.produce(templates)
@@ -270,5 +299,7 @@ class CaptureProduction:
                     raise
 
             self.publish(templates)
+            if not self.arguments.keep_intermediates:
+                self.release_work(self.output, () if templates else self.ranks)
 
         print(f"Created {self.output / 'result.json'}")

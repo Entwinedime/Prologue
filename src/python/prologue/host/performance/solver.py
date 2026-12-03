@@ -1,10 +1,12 @@
 """Fit nonnegative service models on independent coordinates."""
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import combinations, pairwise
 from math import sqrt
 from statistics import mean, median, stdev
+from typing import assert_never
 
 from .catalog import (
     AffineModel,
@@ -136,22 +138,37 @@ def _curve(points: list[Point], axis: str) -> BoundedCurveModel:
 
 
 def _predict(model: ServiceModel, axes: Axes) -> float:
-    if isinstance(model, PiecewiseAffineModel):
-        x = axes[model.regime_axis]
-        model = next(row.body for row in model.segments if row.max_value is None or x <= row.max_value)
-    if isinstance(model, BoundedCurveModel):
-        x = axes[model.axis]
-        if x <= model.knots[0][0]:
-            return model.knots[0][1]
-        for (x1, y1), (x2, y2) in pairwise(model.knots):
-            if x <= x2:
-                return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
-        return model.knots[-1][1]
-    result = model.startup_ns
-    if isinstance(model, AffineModel):
-        for term in model.terms:
-            result += axes[term.axis] * term.rate
-    return result
+    match model:
+        case PiecewiseAffineModel(axis, segments):
+            x = axes[axis]
+            body = next(row.body for row in segments if row.max_value is None or x <= row.max_value)
+            return _predict(body, axes)
+        case BoundedCurveModel(axis, knots):
+            x = axes[axis]
+            if x <= knots[0][0]:
+                return knots[0][1]
+            for (x1, y1), (x2, y2) in pairwise(knots):
+                if x <= x2:
+                    return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
+            return knots[-1][1]
+        case ConstantModel(startup, _):
+            return startup
+        case AffineModel(startup, terms):
+            for term in terms:
+                startup += axes[term.axis] * term.rate
+            return startup
+        case _:
+            assert_never(model)
+
+
+def _body_fitter(model: SegmentBody) -> Callable[[list[Point], tuple[str, ...]], SegmentBody]:
+    match model:
+        case AffineModel():
+            return _affine
+        case ConstantModel():
+            return _constant
+        case _:
+            assert_never(model)
 
 
 def _relative_error(model: ServiceModel, point: Point) -> float:
@@ -159,7 +176,7 @@ def _relative_error(model: ServiceModel, point: Point) -> float:
 
 
 def _loss(model: ServiceModel, points: list[Point]) -> float:
-    return mean(_relative_error(model, point)**2 for point in points)
+    return mean(_relative_error(model, point) ** 2 for point in points)
 
 
 Fold = tuple[list[Point], list[Point]]
@@ -184,17 +201,25 @@ def _coordinate_folds(points: list[Point], axes: tuple[str, ...]) -> list[Fold]:
 
 def _cross_loss(models: list[ServiceModel], folds: list[Fold]) -> float:
     return mean(
-        _relative_error(model, point)**2
+        _relative_error(model, point) ** 2
         for model, (_, validation) in zip(models, folds, strict=True)
         for point in validation
     )
 
 
 def _prefer_affine(
-    affine: SegmentBody, constant: ConstantModel, points: list[Point], axes: tuple[str, ...], folds: list[Fold],
+    affine: SegmentBody,
+    constant: ConstantModel,
+    points: list[Point],
+    axes: tuple[str, ...],
+    folds: list[Fold],
 ) -> SegmentBody:
-    if not isinstance(affine, AffineModel) or _loss(affine, points) >= 0.9 * _loss(constant, points):
-        return constant
+    match affine:
+        case ConstantModel():
+            return constant
+        case AffineModel() if _loss(affine, points) >= 0.9 * _loss(constant, points):
+            return constant
+
     if folds:
         trend = _cross_loss([_affine(training, axes) for training, _ in folds], folds)
         flat = _cross_loss([_constant(training, ()) for training, _ in folds], folds)
@@ -213,14 +238,14 @@ def _segment_fit(points: list[Point], axes: tuple[str, ...], axis: str, regulari
 def _curve_improves(curve: BoundedCurveModel, baseline: SegmentBody, validation: list[Point], noise: float) -> bool:
     by_coordinate = defaultdict(list)
     for point in validation:
-        flat = _relative_error(baseline, point)**2
-        gain = flat - _relative_error(curve, point)**2
+        flat = _relative_error(baseline, point) ** 2
+        gain = flat - _relative_error(curve, point) ** 2
         by_coordinate[point.axes[curve.axis]].append((flat, gain))
     baseline_mse = mean(mean(flat for flat, _ in pairs) for pairs in by_coordinate.values())
     gains = [mean(gain for _, gain in pairs) for pairs in by_coordinate.values()]
     return (
         len(gains) >= 3
-        and baseline_mse > max(0.15, noise)**2
+        and baseline_mse > max(0.15, noise) ** 2
         and mean(gains) > max(0.5 * baseline_mse, stdev(gains) / sqrt(len(gains)))
     )
 
@@ -251,13 +276,13 @@ def _hold(points: list[Point], axis: str, coordinates: list[float]) -> Fold:
 
 def _select_split(points: list[Point], axes: tuple[str, ...], regime: str, baseline: SegmentBody) -> ServiceModel:
     coordinates = sorted({point.axes[regime] for point in points})
-    fit_body = _affine if isinstance(baseline, AffineModel) else _constant
+    fit_body = _body_fitter(baseline)
     best: ServiceModel = baseline
     best_loss = 0.9 * _loss(baseline, points)
     for index in range(2, len(coordinates) - 1):
         cut = coordinates[index - 1]
         # Preserve each proposed regime's boundary anchors while testing its interior.
-        interior = coordinates[1:index - 1] + coordinates[index + 1:-1]
+        interior = coordinates[1 : index - 1] + coordinates[index + 1 : -1]
         folds = [_hold(points, regime, interior[start::2]) for start in range(min(2, len(interior)))]
         if not folds:
             continue
@@ -284,6 +309,7 @@ def fit_service(
     present = tuple(axis for axis in candidates if all(axis in point.axes for point in points))
     axes = tuple(axis for axis in present if (span := _support(points, axis)).lo < span.hi)[:6]
     constant = _constant(points, axes or present)
+
     if regime is not None and not all(regime in point.axes for point in points):
         regime = None
     folds = _coordinate_folds(points, (regime,) if regime is not None else axes)
@@ -297,12 +323,22 @@ def fit_service(
         withheld = coordinates[1:-1:2]
         if len(withheld) >= 3:
             training, validation = _hold(points, comparison, withheld)
-            trial = (_affine if isinstance(baseline, AffineModel) else _constant)(training, axes)
+            trial = (_body_fitter(baseline))(training, axes)
             curve = _curve(training, comparison)
             noise = sqrt(mean(point.relative_mad**2 for point in training))
             if _curve_improves(curve, trial, validation, noise):
                 model = _curve(points, comparison)
 
-    bodies = [segment.body for segment in model.segments] if isinstance(model, PiecewiseAffineModel) else [model]
-    active = {term.axis for body in bodies if isinstance(body, AffineModel) for term in body.terms}
+    match model:
+        case PiecewiseAffineModel(_, segments):
+            bodies = [segment.body for segment in segments]
+        case _:
+            bodies = [model]
+
+    active = set()
+    for body in bodies:
+        match body:
+            case AffineModel(_, terms):
+                active.update(term.axis for term in terms)
+
     return Fit(model, tuple(axis for axis in (axes or present) if axis not in active))

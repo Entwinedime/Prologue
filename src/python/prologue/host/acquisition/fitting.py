@@ -1,92 +1,62 @@
 """Qualify training samples against required work before publishing fitted costs."""
 
-import hashlib
-import json
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
+from pathlib import Path
 from statistics import median
 
-from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
+from prologue.common.cost import WorkCatalog
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import FitCostsOptions
-from prologue.host.performance.catalog import load_catalog
-from prologue.host.performance.fitting import FittedCosts, load_primitive_records, load_shared_models
-from prologue.host.performance.requirements import CostRequirements
+from prologue.host.performance.catalog import PerformanceCatalog, load_catalog
+from prologue.host.performance.fitting import FittedCosts, PrimitiveRecord, load_primitive_records, load_shared_models
+from prologue.host.performance.requirements import Accounting, CostRequirements, ModelRunner, PointEstimate, WorkPoint
 from prologue.host.runtime.docker import ModelingProcess
 
-
-class TransportSamples:
-    """Select immutable external calibrations without importing a donor's local work or templates."""
-
-    def __init__(self, paths):
-        self.sources, self.selection = {}, {}
-        protocols = {}
-        for path in dict.fromkeys(p.resolve(strict=True) for p in paths):
-            content = path.read_bytes()
-            source = json.loads(content)
-            if "transport_profile" not in source:
-                raise ValueError(f"expected a physical peer service profile at {path}")
-
-            protocol = source["transport_profile"].get("state_transfer_protocol")
-            notices = {(row["operation"], row["dependencies"]) for row in source.get("notification_measurements", ())
-                       if row["duration_bounds_ns"] is not None}
-            for row in source["samples"]:
-                definition = source["definitions"][row["definition"]]
-                interval = row["interval"]
-                if "external" in definition and definition["work"] == [{"kind": "collective"}]:
-                    continue
-
-                axes = row["features"]["axes"]
-                notification = (
-                    definition["work"] == [{"kind": "transfer"}]
-                    and axes.keys() == {"parameter.dependencies"}
-                    and (definition.get("external", {}).get("operation"), axes["parameter.dependencies"]) in notices
-                )
-
-                if not protocol or not (notification or ServiceSamples.state_transfer(definition, interval)):
-                    raise ValueError(f"physical peer profile contains unrelated work at {path}")
-                domain = cost_identity(source["domain"])
-                if protocols.setdefault(domain, protocol) != protocol:
-                    raise ValueError(f"physical state transfer protocols differ in one cost domain at {path}")
-
-            self.sources[path] = source
-            self.selection[str(path)] = hashlib.sha256(content).hexdigest()
+ReuseSamples = Callable[[CostRequirements, Iterable[WorkPoint], Mapping[Path, dict]], list[dict]]
 
 
 class FitCosts:
-    def __init__(self, arguments: FitCostsOptions, reuse_samples):
+    def __init__(self, arguments: FitCostsOptions, reuse_samples: ReuseSamples | None) -> None:
         self.arguments = arguments
         self.reuse_samples = reuse_samples
 
     @staticmethod
     def qualify(
-        sources,
-        demand,
-        model,
-        directory,
-        reuse_samples,
-        accounting=nullcontext,
+        sources: Mapping[Path, dict],
+        demand: CostRequirements,
+        model: ModelRunner | None,
+        directory: Path,
+        reuse_samples: ReuseSamples | None,
+        accounting: Accounting = nullcontext,
         *,
-        held_out=None,
-        records=(),
-        shared=(),
-        catalog=None,
-    ):
+        held_out: CostRequirements | None = None,
+        records: Iterable[PrimitiveRecord] = (),
+        shared: Iterable[dict] = (),
+        catalog: PerformanceCatalog | None = None,
+        extrapolation: str | None = None,
+        max_extrapolation_ratio: float | None = None,
+    ) -> tuple[FittedCosts, dict[str, Counter[str]], dict[WorkPoint, str], dict[WorkPoint, PointEstimate]]:
+        policy = {"extrapolation": extrapolation, "max_extrapolation_ratio": max_extrapolation_ratio}
+
         with accounting():
             fitted = FittedCosts(sources, [], records=records, shared=shared, catalog=catalog)
-        counts, missing, estimates = demand.check(model, fitted.document(), directory, accounting, held_out=held_out)
+        counts, missing, estimates = demand.check(
+            model, fitted.document(), directory, accounting, held_out=held_out, **policy
+        )
         with accounting():
             reused = reuse_samples(demand, missing, sources) if reuse_samples is not None and missing else []
             if reused:
                 fitted = FittedCosts(sources, reused, records=records, shared=shared, catalog=catalog)
         if reused:
             counts, missing, estimates = demand.check(
-                model, fitted.document(), directory, accounting, held_out=held_out
+                model, fitted.document(), directory, accounting, held_out=held_out, **policy
             )
         return fitted, counts, missing, estimates
 
     @staticmethod
-    def assess(source, estimates):
+    def assess(source: dict, estimates: Iterable[PointEstimate]) -> dict:
         counts, errors = defaultdict(Counter), defaultdict(list)
         for row, result in zip(source["samples"], estimates, strict=True):
             status, estimate = result.status, result.service_ns
@@ -103,14 +73,14 @@ class FitCosts:
             "unmeasured": source["unmeasured"],
         }
 
-    def run(self):
+    def run(self) -> None:
         sources = self.arguments.samples
         demand = CostRequirements()
         for graph_path, identities_path in self.arguments.demand:
             demand.graph(str(graph_path.resolve()), WorkCatalog(graph_path, identities_path))
 
         for path in self.arguments.gap:
-            demand.gap(str(path.resolve()), read_json(path))
+            demand.gap_report(str(path.resolve()), read_json(path))
 
         checks = CostRequirements()
         check_sources = []
@@ -140,6 +110,8 @@ class FitCosts:
             records=records,
             shared=shared,
             catalog=catalog,
+            extrapolation=self.arguments.extrapolation,
+            max_extrapolation_ratio=self.arguments.max_extrapolation_ratio,
         )
         evaluations = [
             {"source": name, **self.assess(source, (estimates[point] for point in points))}

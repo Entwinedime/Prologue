@@ -1,19 +1,22 @@
 """Read a fixed, portable pair of template and service-cost publications."""
 
 from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
+from typing import Self
 from uuid import uuid4
 
 from prologue.common.cost import cost_identity
 from prologue.common.io import content_id, read_json, write_json
+from prologue.host.performance.fitting import FittedCosts, _primitive_origins, cost_asset
 
 
-def asset_path(directory, name):
+def asset_path(directory: Path, name: str | Path) -> Path:
     path = Path(name)
     resolved = (directory / path).resolve()
     if path.is_absolute() or not resolved.is_relative_to(directory):
@@ -36,23 +39,14 @@ class BoundTemplates:
 class TemplateCatalog:
     """Resolve worker bindings and compatible reusable templates against the released observation catalog."""
 
-    def __init__(self, directory, index):
+    def __init__(self, directory: Path, index: dict) -> None:
         self.directory = directory
         self.observations = index["observations"]
         self.body_digests = {}
-        self.bindings = {}
-
-        for binding in index["bindings"]:
-            key = cost_identity(binding["domain"])
-            if key in self.bindings:
-                raise ValueError(f"template publication has conflicting worker bindings for {binding['domain']}")
-            if {binding["workers"], *binding["imports"], *binding.get("sources", ())} - self.observations.keys():
-                raise ValueError("worker binding refers to an unpublished observation")
-
-            self.bindings[key] = binding
+        self.bindings = {cost_identity(binding["domain"]): binding for binding in index["bindings"]}
 
     @staticmethod
-    def write_shard(directory, name, template, *, sampling=None):
+    def write_shard(directory: Path, name: str, template: dict) -> dict:
         header = {key: template[key] for key in ("domain", "local_domain", "resources")}
         body = {key: value for key, value in template.items() if key not in header and key != "definitions"}
         references = []
@@ -67,43 +61,36 @@ class TemplateCatalog:
 
         # Frames keep their observed positions; equivalent roles point to one immutable definition.
         write_json(directory / name, body | {"definitions": references})
-        shard = {"body": name, "header": header}
-        if sampling is not None:
-            shard["sampling"] = str(Path(name).with_suffix("")) + "-sampling.json"
-            write_json(directory / shard["sampling"], sampling, replace=False)
+        return {"body": name, "header": header}
 
-        return shard
-
-    def read_shard(self, shard):
+    def read_shard(self, shard: dict) -> dict:
         body = read_json(asset_path(self.directory, shard["body"]))
         for position, definition in enumerate(body["definitions"]):
             if "object" in definition:
                 key = definition["object"]
                 path = asset_path(self.directory / "definitions", key + ".json")
                 value = read_json(path)
-                if content_id(value) != key:
-                    raise ValueError(f"published template definition differs from its content address: {key}")
                 body["definitions"][position] = value | {"id": definition["id"]}
         return body
 
     @classmethod
-    def publish(cls, directory, observations, bindings):
+    def publish(
+        cls,
+        directory: Path,
+        observations: Mapping[str, tuple[dict, Sequence[dict]]],
+        bindings: list[dict],
+    ) -> None:
         records = {}
-        for ordinal, (identity, (deployment, paths)) in enumerate(observations.items()):
-            shards = []
-            for role, (path, sampling) in enumerate(paths):
-                name = f"bodies/{ordinal}/{role}.json"
-                recipe = read_json(sampling) if sampling is not None else None
-                shard = cls.write_shard(directory, name, read_json(path), sampling=recipe)
-                shards.append(shard)
-
+        for ordinal, (identity, (deployment, templates)) in enumerate(observations.items()):
+            shards = [
+                cls.write_shard(directory, f"bodies/{ordinal}/{role}.json", template)
+                for role, template in enumerate(templates)
+            ]
             records[identity] = {"deployment": deployment, "shards": shards}
 
-        document = {"bindings": bindings, "observations": records}
-        cls(directory, document)
-        write_json(directory / "index.json", document, replace=False)
+        write_json(directory / "index.json", {"bindings": bindings, "observations": records}, replace=False)
 
-    def select(self, domain):
+    def select(self, domain: dict) -> BoundTemplates | None:
         binding = self.bindings.get(cost_identity(domain))
         if binding is None:
             return None
@@ -117,17 +104,14 @@ class TemplateCatalog:
         definitions = self.directory / "definitions"
         return BoundTemplates(
             [asset_path(self.directory, shard["body"]) for shard in shards],
-            definitions if definitions.is_dir() else None, [shard["header"] for shard in shards],
-            len(workers["shards"]), workers["deployment"], recordings,
+            definitions if definitions.is_dir() else None,
+            [shard["header"] for shard in shards],
+            len(workers["shards"]),
+            workers["deployment"],
+            recordings,
         )
 
-    def sampling_sources(self):
-        for identity, observation in self.observations.items():
-            for shard in observation["shards"]:
-                if "sampling" in shard:
-                    yield identity, read_json(asset_path(self.directory, shard["sampling"]))
-
-    def program_identity(self, binding):
+    def program_identity(self, binding: BoundTemplates) -> list:
         for path in binding.paths:
             if path not in self.body_digests:
                 self.body_digests[path] = sha256(path.read_bytes()).hexdigest()
@@ -145,20 +129,33 @@ class LibraryRelease:
     """Pin a single release for the lifetime of a reader so a concurrent publication cannot change its assets."""
 
     @classmethod
-    def publish(cls, directory, observations, bindings, costs):
+    def publish_from_production(
+        cls,
+        directory: Path,
+        production: Path,
+        domain_of: Callable[[Sequence[dict]], dict],
+        costs: Path | None = None,
+    ) -> Self:
+        production = production.resolve()
+        inputs = read_json(production / "production.json")["inputs"]
+        result = read_json(production / "result.json")
+        if inputs["product"] != "templates":
+            raise ValueError("fixed release publication requires a template production")
+
+        templates = [read_json(asset_path(production, name)) for name in result["templates"]]
+        origin = inputs["recording"]
+        observations = {origin: (inputs["deployment"], templates)}
+        bindings = [{"domain": domain_of(templates), "workers": origin, "imports": []}]
         return cls._publish(directory, lambda target: TemplateCatalog.publish(target, observations, bindings), costs)
 
     @classmethod
     def publish_from_release(cls, directory: Path, source: "LibraryRelease", costs: Path) -> "LibraryRelease":
-        if source.catalog is None:
-            raise ValueError("source release has no frozen templates")
-        if directory.resolve().is_relative_to(source.directory):
-            raise ValueError("new release must be outside its frozen source")
+        if source.catalog is None or directory.resolve().is_relative_to(source.directory):
+            raise ValueError("publication requires frozen templates and a destination outside the source")
         return cls._publish(directory, lambda target: copytree(source.catalog.parent, target), costs)
 
     @classmethod
-    def _publish(cls, directory, templates, costs):
-        from prologue.host.performance.fitting import FittedCosts
+    def _publish(cls, directory: Path, templates: Callable[[Path], None], costs: Path | None) -> Self:
 
         directory = directory.resolve()
         if directory.exists():
@@ -170,14 +167,19 @@ class LibraryRelease:
             staged = Path(temporary) / "release"
             templates(staged / "templates")
             FittedCosts.publish(staged / "performance", costs)
-            write_json(staged / "release.json", {
-                "id": uuid4().hex, "templates": "templates/index.json", "costs": "performance/costs.json",
-            })
+            write_json(
+                staged / "release.json",
+                {
+                    "id": uuid4().hex,
+                    "templates": "templates/index.json",
+                    "costs": "performance/costs.json",
+                },
+            )
             staged.rename(directory)
 
         return cls(directory)
 
-    def __init__(self, directory):
+    def __init__(self, directory: Path) -> None:
         self.root = directory.resolve()
         self.directory = self.root
         pointer = self.root / "current.json"
@@ -187,9 +189,14 @@ class LibraryRelease:
             self.directory = asset_path(self.root, current)
         manifest = self.directory / "release.json"
 
-        if not manifest.exists() and self.directory == self.root and (not self.root.exists() or all(
-            path.name in {".library.lock", ".pending.json", "releases"} for path in self.root.iterdir()
-        )):
+        if (
+            not manifest.exists()
+            and self.directory == self.root
+            and (
+                not self.root.exists()
+                or all(path.name in {".library.lock", "releases"} for path in self.root.iterdir())
+            )
+        ):
             self.identity = None
             self.catalog = None
             self.costs = None
@@ -201,21 +208,36 @@ class LibraryRelease:
         self.costs = asset_path(self.directory, published["costs"])
 
     @cached_property
-    def templates(self):
+    def templates(self) -> TemplateCatalog:
         if self.catalog is None:
             return TemplateCatalog(self.directory, {"bindings": [], "observations": {}})
         return TemplateCatalog(self.catalog.parent, read_json(self.catalog))
 
     @cached_property
-    def cost_identities(self):
+    def cost_identities(self) -> dict[str, str]:
         if self.costs is None:
             return {}
-        return {content_id(group["domain"]): content_id([group["definitions"], group["models"]])
-                for group in read_json(self.costs)["domains"]}
+        return {
+            content_id(group["domain"]): content_id([group["definitions"], group["models"]])
+            for group in read_json(self.costs)["domains"]
+            if "config_id" not in group["domain"]
+        }
 
     @cached_property
-    def shared_cost_identity(self) -> str | None:
-        return content_id(read_json(self.costs)["shared_models"]) if self.costs is not None else None
+    def routed_costs(self) -> tuple[dict, dict[str, dict]]:
+        costs = read_json(self.costs) if self.costs is not None else cost_asset()
+        private = {
+            group["domain"]["config_id"]: group["models"]
+            for group in costs["domains"]
+            if "config_id" in group["domain"]
+        }
+        return costs["shared_models"], private
+
+    def routed_cost_identity(self, config_id: str | None = None) -> str | None:
+        if self.costs is None:
+            return None
+        shared, private = self.routed_costs
+        return content_id([shared, private if config_id is None else private.get(config_id)])
 
     def summarize(self) -> dict:
         """Describe the templates a reader can select and the ranges of the published cost models."""
@@ -234,30 +256,50 @@ class LibraryRelease:
             definitions.update(active)
 
             workers = []
-            for header in selected.headers[:selected.worker_count]:
+            for header in selected.headers[: selected.worker_count]:
                 rank = header["resources"][0]["rank"]
                 roles = header["domain"]["worker_roles"]
-                workers.append({"rank": rank, "roles": [role["parallel"] for role in roles.values()
-                                                       if role["representative"] == rank]})
+                workers.append(
+                    {
+                        "rank": rank,
+                        "roles": [role["parallel"] for role in roles.values() if role["representative"] == rank],
+                    }
+                )
 
-            bindings.append({"domain": binding["domain"], "workers": workers, "templates": len(active),
-                             "recordings": list(selected.recordings)})
+            bindings.append(
+                {
+                    "domain": binding["domain"],
+                    "workers": workers,
+                    "templates": len(active),
+                    "recordings": list(selected.recordings),
+                }
+            )
 
-        costs = read_json(self.costs) if self.costs is not None else {
-            "domains": [], "sample_recordings": [], "shared_models": {}
-        }
+        costs = read_json(self.costs) if self.costs is not None else cost_asset()
         coverage = [{"domain": domain["domain"], **_cost_summary(domain["models"])} for domain in costs["domains"]]
         shared = {tier: _cost_summary(models) for tier, models in costs["shared_models"].items()}
-        return {"release": self.identity, "template_count": len(definitions), "bindings": bindings,
-                "cost_domains": coverage, "shared_models": shared, "sample_tables": len(costs["sample_recordings"]),
-                "cost_recordings": sorted({origin for origins in costs["sample_recordings"] for origin in origins})}
+        recordings = {origin for origins in costs["sample_recordings"] for origin in origins}
+        for row in _primitive_origins(costs):
+            if origin := row["provenance"].get("native_recording"):
+                recordings.add(origin)
+
+        return {
+            "release": self.identity,
+            "template_count": len(definitions),
+            "bindings": bindings,
+            "cost_domains": coverage,
+            "shared_models": shared,
+            "sample_tables": len(costs["sample_recordings"]),
+            "cost_recordings": sorted(recordings),
+            "primitive_sources": len(costs["primitive_sources"]),
+        }
 
 
 def _cost_summary(models: list[dict]) -> dict:
     forms, primitives, support_axes = Counter(), Counter(), Counter()
     extents = {}
 
-    def support(model: dict):
+    def support(model: dict) -> Iterator[tuple[str, Sequence[float]]]:
         match model["form"]:
             case "constant":
                 yield from model.get("observed_support", {}).items()
@@ -278,5 +320,10 @@ def _cost_summary(models: list[dict]) -> dict:
         for axis, (low, high) in rows:
             left, right = extents.get(axis, (low, high))
             extents[axis] = [min(left, low), max(right, high)]
-    return {"models": len(models), "forms": forms, "primitives": primitives,
-            "support_axis_counts": support_axes, "feature_extents": extents}
+    return {
+        "models": len(models),
+        "forms": forms,
+        "primitives": primitives,
+        "support_axis_counts": support_axes,
+        "feature_extents": extents,
+    }

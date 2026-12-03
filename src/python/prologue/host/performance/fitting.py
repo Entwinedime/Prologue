@@ -40,34 +40,61 @@ class PrimitiveRecord:
     row: int
 
 
-def load_primitive_records(paths: Iterable[Path], catalog: PerformanceCatalog) -> list[PrimitiveRecord]:
+def _nonnegative_number(value: object) -> bool:
+    match value:
+        case bool():
+            return False
+        case int() | float():
+            return isfinite(value) and value >= 0
+        case _:
+            return False
+
+
+def _duration(value: object) -> bool:
+    match value:
+        case bool():
+            return False
+        case int():
+            return 0 <= value < 2**63
+        case _:
+            return False
+
+
+def load_primitive_records(
+    paths: Iterable[Path], catalog: PerformanceCatalog, *, base: Path | None = None
+) -> list[PrimitiveRecord]:
     result = []
+    base = base.resolve() if base is not None else None
     for path in dict.fromkeys(path.resolve(strict=True) for path in paths):
+        source = str(path.relative_to(base) if base is not None else path)
         document = read_json(path)
         if document["schema_version"] != catalog.version or not isinstance(document["records"], list):
             raise ValueError(f"invalid primitive sample schema: {path}")
+
         for index, row in enumerate(document["records"]):
             spec = catalog.primitives[row["primitive"]]
             partition = spec.partition(row["partition"])
             values, observations = row["features"], row["observations_ns"]
             candidates = set(spec.candidates(partition))
-            if not spec.dynamic_axes:
-                missing_regime = spec.regime_axis is not None and spec.regime_axis not in values
-                if not candidates.intersection(values) or missing_regime:
-                    raise ValueError(f"missing primitive driver coordinates at {path}:{index}")
-                if values.keys() - (candidates | set(spec.diagnostic_axes) | {spec.regime_axis}):
-                    raise ValueError(f"invalid primitive features at {path}:{index}")
-            if any(type(value) not in (int, float) or not isfinite(value) or value < 0 for value in values.values()):
-                raise ValueError(f"invalid primitive features at {path}:{index}")
-            if not observations or any(type(ns) is not int or not 0 <= ns < 2**63 for ns in observations):
+            if not spec.dynamic_axes and (
+                not candidates.intersection(values)
+                or (spec.regime_axis is not None and spec.regime_axis not in values)
+                or values.keys() - (candidates | set(spec.diagnostic_axes) | {spec.regime_axis})
+            ):
+                raise ValueError(f"invalid primitive feature coordinates at {path}:{index}")
+
+            if any(not _nonnegative_number(value) for value in values.values()):
+                raise ValueError(f"invalid primitive feature values at {path}:{index}")
+            if not observations or any(not _duration(ns) for ns in observations):
                 raise ValueError(f"invalid primitive durations at {path}:{index}")
             provenance = row["provenance"]
             if not {"campaign", "file", "row"} <= provenance.keys():
                 raise ValueError(f"incomplete primitive provenance at {path}:{index}")
+
             match row["split"]:
                 case "train":
                     result.append(
-                        PrimitiveRecord(spec.name, partition, values, tuple(observations), provenance, str(path), index)
+                        PrimitiveRecord(spec.name, partition, values, tuple(observations), provenance, source, index)
                     )
                 case "holdout":
                     pass
@@ -80,6 +107,7 @@ def fit_primitive_records(records: Iterable[PrimitiveRecord], catalog: Performan
     groups: dict[tuple[str, Partition], list[PrimitiveRecord]] = defaultdict(list)
     for record in records:
         groups[record.primitive, record.partition].append(record)
+
     result = cost_asset()
     private: dict[str, Wire] = {}
     for (primitive, partition), rows in groups.items():
@@ -91,6 +119,7 @@ def fit_primitive_records(records: Iterable[PrimitiveRecord], catalog: Performan
         points = measurements([(row.features, row.observations_ns) for row in rows])
         fitted = fit_service(points, axes, regime=spec.regime_axis)
         assert fitted is not None
+
         model = {
             "primitive": primitive,
             "partition": dimensions,
@@ -100,6 +129,7 @@ def fit_primitive_records(records: Iterable[PrimitiveRecord], catalog: Performan
                 {"source": row.source, "row": row.row, "provenance": row.provenance} for row in rows
             ],
         }
+
         if spec.tier == ShareTier.CONFIG_PRIVATE:
             config = dimensions["config_id"]
             domain = private.setdefault(config, {"domain": {"config_id": config}, "definitions": [], "models": []})
@@ -121,6 +151,7 @@ def merge_shared_models(assets: Sequence[Wire], catalog: PerformanceCatalog) -> 
                     raise ValueError(f"model is stored in the wrong sharing tier: {primitive.name}")
                 primitive.partition(source["partition"])
                 key = primitive.name, cost_identity(source["partition"])
+
                 existing = models.get(key)
                 if existing is None:
                     models[key] = {**source, "primitive_training": list(source.get("primitive_training", ()))}
@@ -131,6 +162,7 @@ def merge_shared_models(assets: Sequence[Wire], catalog: PerformanceCatalog) -> 
                 }:
                     raise ValueError(f"conflicting shared models for {tier}/{key[0]} {key[1]}")
                 existing["primitive_training"].extend(source.get("primitive_training", ()))
+
         for key in sorted(models):
             model = models[key]
             evidence = {cost_identity(row): row for row in model["primitive_training"]}
@@ -214,16 +246,44 @@ def residual_kind(definition: Wire, interval: int) -> str:
     return "host_interval" if definition["work"][interval]["kind"] == "host" else "config_residual"
 
 
+def _residual_partition(
+    primitive: str,
+    config_id: str,
+    definition: Wire,
+    interval: int,
+    phase: str,
+    transport: str,
+) -> Wire:
+    definition_key = content_id(definition)
+    if primitive == "host_interval":
+        return {
+            "config_id": config_id,
+            "role": definition.get("role", ""),
+            "implementation": definition.get("implementation", ""),
+            "interval_key": f"{definition_key}/{interval}",
+            "phase": phase,
+        }
+    return {
+        "config_id": config_id,
+        "definition_key": definition_key,
+        "interval": interval,
+        "phase": phase,
+        "transport": transport or cost_identity(definition.get("external")),
+    }
+
+
 def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalog: PerformanceCatalog) -> list[Wire]:
     domains: dict[str, Wire] = {}
     source_indices = {path: index for index, path in enumerate(sources)}
     placements = {}
+
     for index, source in chain(enumerate(sources.values()), ((None, record) for record in reused)):
         if profile := source.get("transport_profile"):
             target = cost_identity(profile["logical_workers"])
             physical = profile["placement"], profile["source_image"]
             if placements.setdefault(target, physical) != physical:
                 raise ValueError("transport profiles select different placements or runtimes for the same workers")
+
         key = cost_identity(source["domain"])
         group = domains.setdefault(
             key, {"domain": source["domain"], "definitions": [], "indices": {}, "groups": defaultdict(list)}
@@ -236,6 +296,7 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
                 indices[identity] = len(definitions)
                 definitions.append(definition)
             local.append(indices[identity])
+
         corrected = source.get("qualification", {}).get("measured_observer_intervals")
         for ordinal, row in enumerate(source["samples"]):
             definition, interval = local[row["definition"]], row["interval"]
@@ -244,6 +305,7 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
             is_external = "external" in definitions[definition]
             transport = cost_identity(operand) if operand is not None and not is_external else ""
             kind = residual_kind(definitions[definition], interval)
+
             if index is None:
                 donor = row["observation"]
                 location = source_indices[donor["source"]], donor["row"]
@@ -258,26 +320,12 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
         definitions = group["definitions"]
         models, unmodeled = [], []
         config_id = content_id(group["domain"])
+
         for (index, interval, phase, transport), rows in sorted(group["groups"].items()):
             definition = definitions[index]
             primitive = residual_kind(definition, interval)
-            definition_key = content_id(definition)
-            if primitive == "host_interval":
-                partition = {
-                    "config_id": config_id,
-                    "role": definition.get("role", ""),
-                    "implementation": definition.get("implementation", ""),
-                    "interval_key": f"{definition_key}/{interval}",
-                    "phase": phase,
-                }
-            else:
-                partition = {
-                    "config_id": config_id,
-                    "definition_key": definition_key,
-                    "interval": interval,
-                    "phase": phase,
-                    "transport": transport or cost_identity(definition.get("external")),
-                }
+            partition = _residual_partition(primitive, config_id, definition, interval, phase, transport)
+
             qualified, ambiguous = _qualified(rows)
             points = measurements([(row.axes, row.observations_ns) for row in qualified])
             # Peer payload and protocol geometry precede general batch coordinates.
@@ -286,6 +334,7 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
             preferred = catalog.primitives[primitive].axes
             axes = tuple(dict.fromkeys((*peer, *preferred, *sorted(shapes))))
             fitted = fit_service(points, axes, allow_curve=True)
+
             report = {
                 "definition": index,
                 "interval": interval,
@@ -304,6 +353,7 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
                 unmodeled.append(report)
             else:
                 models.append({**report, **model_document(fitted.model), "zero_coeff_axes": fitted.zero_coeff_axes})
+
         document = {"domain": group["domain"], "definitions": definitions, "models": models}
         if unmodeled:
             document["unmodeled"] = unmodeled
@@ -317,6 +367,51 @@ def _primitive_origins(asset: Wire) -> Iterable[Wire]:
     )
     for model in models:
         yield from model.get("primitive_training", ())
+
+
+def _replace_models(previous: Iterable[Wire], fresh: Iterable[Wire]) -> list[Wire]:
+    models = {(model["primitive"], cost_identity(model["partition"])): model for model in chain(previous, fresh)}
+    return [models[key] for key in sorted(models)]
+
+
+def merge_fitted_costs(
+    previous: Wire,
+    *,
+    sources: Mapping[str, Wire] | None = None,
+    sample_recordings: list[list[str]] | None = None,
+    primitive_records: Iterable[PrimitiveRecord] = (),
+    catalog: PerformanceCatalog | None = None,
+) -> Wire:
+    catalog = load_catalog() if catalog is None else catalog
+    records = list(primitive_records)
+    fresh = fit_primitive_records(records, catalog)
+    shared = {
+        tier: _replace_models(previous["shared_models"][tier], fresh["shared_models"][tier]) for tier in SHARED_TIERS
+    }
+
+    private = {group["domain"]["config_id"]: group for group in previous["domains"] if "config_id" in group["domain"]}
+    for group in fresh["domains"]:
+        key = group["domain"]["config_id"]
+        private[key] = {**group, "models": _replace_models(private.get(key, {}).get("models", ()), group["models"])}
+
+    if sources is not None:
+        residuals = fit_domain_costs(sources, previous["reused"], catalog)
+        if sample_recordings is None:
+            sample_recordings = [source.get("native_recordings", []) for source in sources.values()]
+    else:
+        residuals = [group for group in previous["domains"] if "config_id" not in group["domain"]]
+
+    merged = {
+        **previous,
+        "shared_models": shared,
+        "domains": [*(private[key] for key in sorted(private)), *residuals],
+        "sources": previous["sources"] if sources is None else list(sources),
+        "sample_recordings": previous["sample_recordings"] if sample_recordings is None else sample_recordings,
+    }
+    merged["primitive_sources"] = sorted(
+        {row["source"] for row in _primitive_origins(merged)} | {r.source for r in records}
+    )
+    return merged
 
 
 class FittedCosts:
@@ -356,12 +451,11 @@ class FittedCosts:
                 zip(fitted["sources"], fitted["sample_recordings"], strict=True)
             ):
                 path = asset.parent / name
-                content = path.read_bytes()
-                if name in names or json.loads(content).get("native_recordings", []) != recordings:
+                content = read_json(path)
+                if content.get("native_recordings", []) != recordings:
                     raise ValueError(f"invalid training source in fitted cost asset: {path}")
                 relative = f"samples/{index}.json"
-                (directory / relative).parent.mkdir(parents=True, exist_ok=True)
-                (directory / relative).write_bytes(content)
+                write_json(directory / relative, content)
                 names[name] = relative
             for group in fitted["reused"]:
                 for sample in group["samples"]:

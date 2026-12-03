@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 description = "Serving execution prediction, evidence acquisition and verification"
 
 [project.scripts]
-prologue-cli = "prologue.host.cli.cli:main"
+prologue-cli = "prologue.host.cli:main"
 
 [project.entry-points."sglang.srt.plugins"]
 prologue = "prologue.workers.plugin:install"

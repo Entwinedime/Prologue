@@ -56,24 +56,8 @@ class FitCostsOptions:
     check: Sequence[Path]
     primitive_samples: Sequence[Path] = ()
     shared: Sequence[Path] = ()
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class CostAcquisitionOptions:
-    output: Path
-    binary: Path
-    source_image: str
-    modeling_image: str
-    timeout: float
-    storage_bytes: int
-    native_budget_seconds: float
-    postprocessing_budget_seconds: float
-    attempt_limit: int
-    keep_intermediates: bool
-    production: Sequence[Path]
-    samples: dict[Path, dict]
-    gap: Sequence[Path]
-    demand: Sequence[tuple[Path, Path]]
+    extrapolation: str | None = None
+    max_extrapolation_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

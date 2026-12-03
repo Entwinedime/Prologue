@@ -27,26 +27,25 @@ flowchart LR
         PL -->|模型参数与范围| Q
         Q -->|自身服务时长 ns| T["资源服务与时间线推进"]
         T -->|完成事件与资源视图| C
-        T --> O["请求指标：TTFT / TPOT / 吞吐 / 首处缺口"]
+        T --> O["请求指标：TTFT / TPOT / 吞吐 / 首处或批量缺口"]
     end
 
     subgraph VER["独立验证（目标完整物理拓扑）"]
         V0["独立原生执行：详细参考 / 轻量参考"] --> V1["执行结构验证"]
-        V0 --> V2["固定图性能验证"]
         V0 --> V3["自主预测闭环评分"]
     end
 ```
 
-### 三条独立验证路径
+### 两条独立验证路径
 
 | 验证路径 | 固定的条件 | 独立检验的结果 |
 | --- | --- | --- |
 | **执行结构验证** | 同一目标的请求、初态与经核对的真实时间条件 | 原生控制与核心自主生成的动作、工作、绑定、必要因果、资源效果与输出，对照真实原生图 |
-| **固定图性能验证** | 真实执行已经发生的工作、特征、资源与依赖 | 用正式成本查询估计工作服务时长，重算事件时序与请求指标，定位成本误差沿既定结构的传播 |
 | **自主预测闭环** | 目标配置、workload、初态与独立发布的双库 | 原生控制与核心自主生成动态执行结构与输出时刻，用独立轻量原生实测评分 |
 
-- **共用与隔离**：结构验证与自主预测共用原生控制、模板展开、资源推进和完成反馈；固定图验证从经核对的真实目标图直接进入共同执行层，冻结控制决定并复用同一 C++23 成本查询合同。目标图仅作固定图输入与结构对照真值，与建库、拟合及自主预测严格隔离。给定统一耗时（`given_work_ns`）仅用于开发与程序测速。
-- **局部构图验证**：可给定真实动作、批次和调用输入，由核心独立完成模板选择、参数求值与依赖连接；验证控制器时由原生代码产生动作与批次。任何被固定的查询、分配或外部交接均在报告中明示，验证资格限于仍由实现自主产生的行为。
+结构验证与自主预测共用控制、模板、资源与完成反馈。独立目标原生记录用于结构对照和性能评分，与建库及拟合隔离。给定统一耗时（`given_work_ns`）用于开发与程序测速。
+
+`--collect-gaps` 记录一条占位时间轨迹访问的缺口。宿主跨目标按硬件、链路与配置分档合并请求，优先补模板，再补物理原语与残差。追加入库的合格样本参与池化重拟合，原子发布后触发相关目标重新预测。详见 [performance.md](performance.md)。
 
 ## 二、三种抽象粒度与观测边界
 
@@ -114,19 +113,21 @@ flowchart LR
 
 ## 五、分层架构、双语言职责与源码映射
 
-系统依赖由宿主把框架、运行时和平台组合成一次执行的适配路由。录制、模板和成本遵循共同合同。公共核心在 `src/engine/core/` 中运行，框架声明经 C++ 适配器接入。验证经窄适配口独立取得原始参考。
+系统依赖由宿主静态组合 SGLang、PyTorch 与 Ascend 的执行入口。录制、模板和成本遵循共同合同。公共核心在 `src/engine/core/` 中运行，框架声明经 C++ 适配器接入。验证经窄适配口独立取得原始参考。
 
 ```mermaid
 flowchart TB
-    EX["example/ 场景与跨案例汇总"] --> APP["host/cli/ 与 host/workflow/ 公开入口及编排"]
-    APP --> VER["verification/ 原生核对、三路对照与误差归因"]
+    EX["example/ 场景与跨案例汇总"] --> APP["host/cli.py 与 host/workflow/ 公开入口及编排"]
+    APP --> VER["verification/ 结构对照与自主评分"]
     APP --> ACQ["host/acquisition/ 采集候选与会话预算"]
     ACQ --> LIB["host/libraries/ 双库读取与增量发布"]
     APP --> LIB
     ACQ --> RT["host/runtime/ 工作区、时限与容器"]
-    ACQ --> INTEGRATION["integrations/ 组合框架、运行时和平台"]
+    APP --> INTEGRATION["integrations/ 组合框架、运行时和平台"]
+    INTEGRATION --> ACQ
+    LIB --> PERF["host/performance/ 拟合与缺口归并"]
     WORKER["workers/ 容器内入口"] --> INTEGRATION
-    VER --> REF["core/adapters.py 参考接入口"] --> INTEGRATION
+    VER --> INTEGRATION
     APP --> CORE
     ADAPTER["engine/adapters/ C++ 框架声明"] --> CORE
     VER --> CORE
@@ -149,26 +150,27 @@ flowchart TB
 
 | 语言与模块归属 | 唯一负责的计算与规则 |
 | --- | --- |
-| **C++23 模拟与模板核心**<br/>（`contracts/`、`graph/`、`templates/`、`serving/`、`performance/*.cpp`） | 粗图投影规约；模板编译、归一化、候选选择、局部补充与实例化；模拟资源服务（槽位、KV 页池、前缀树）、虚拟时钟、依赖与通信推进；统一的成本覆盖判定、求值与固定图时序重算。独立于具体框架构建。 |
-| **C++23 框架声明桥**<br/>（`src/engine/adapters/sglang/`） | 为 `prologue` 与 `prologue_local_graphs` 提供框架特有的模板域、worker 绑定与动作声明解析，封装为 `prologue_sglang` 静态库，不污染 `prologue_core`。 |
+| **C++23 模拟与模板核心**<br/>（`contracts/`、`graph/`、`templates/`、`serving/`、`performance/*.cpp`） | 粗图投影规约；模板编译、归一化、候选选择、局部补充与实例化；模拟资源服务（槽位、KV 页池、前缀树）、虚拟时钟、依赖与通信推进；统一的成本覆盖判定与求值。业务类型与算法不依赖 JSON，工具和适配层使用 yyjson 等解析外部输入，内部以 `std::expected` 表达预期缺口。独立于具体框架构建。 |
+| **C++23 框架声明桥**<br/>（`src/engine/adapters/sglang/`） | 为 `prologue` 提供框架特有的模板域、worker 绑定与动作声明解析，封装为 `prologue_sglang` 静态库，不污染 `prologue_core`。 |
 | **Python 应用、采集与拟合**<br/>（`host/`、`workers/`、`integrations/`） | 公开命令行装配与容器调度；探索任务、补库规划、预算与原子发布；接入原生框架观测与无设备控制；离线样本提取、时钟校准与成本模型拟合。 |
-| **Python 正式验证**<br/>（`verification/`） | 独立核对原生参考证据、生成受控执行输入、执行结构对照/固定图归因/自主闭环评分；固定图成本求值与重算按图批量调用 C++23。 |
+| **Python 正式验证**<br/>（`verification/`） | 独立核对原生参考证据、生成受控执行输入、执行结构对照与自主闭环评分。 |
 | **场景示例**<br/>（`example/`） | 公开预测与验证能力的组合调用、工作负载准备、留出矩阵编排与跨案例汇总。`src` 不导入 `example`，预测路径不导入 `verification`。 |
 
 ### 2. 当前仓库目录映射
 
 | 目录 / 文件 | 核心职责 |
 | --- | --- |
-| [`src/python/prologue/host/`](../../src/python/prologue/host/) | 公开命令、工作流、部署、规则选择、预算、离线生产、拟合和双库发布。 |
+| [`src/python/prologue/host/cli.py`](../../src/python/prologue/host/cli.py) 与 `host/` | 公开命令、工作流、部署、规则选择、预算、离线生产、拟合和双库发布。 |
 | [`src/python/prologue/common/`](../../src/python/prologue/common/) | Python 观测、负载、成本特征和平台协议。 |
 | [`src/python/prologue/workers/`](../../src/python/prologue/workers/) | 采集镜像与无设备控制镜像各自的容器内入口。 |
-| [`src/python/prologue/integrations/`](../../src/python/prologue/integrations/) | SGLang 持有原生 ABI、控制、观测和采集方式。Ascend 持有物理部署、原始记录、解释和独立参考。PyTorch/Gloo 持有张量操作与 CPU 通信边界。 |
-| [`src/python/prologue/verification/`](../../src/python/prologue/verification/) | 原生事实、来源资格、结构比较、固定图计分和自主闭环评分。 |
+| [`src/python/prologue/integrations/`](../../src/python/prologue/integrations/) | SGLang 持有原生 ABI、控制、观测和采集方式。Ascend 持有物理部署、原始记录与解释。PyTorch/Gloo 持有张量操作与 CPU 通信边界。 |
+| [`src/python/prologue/verification/`](../../src/python/prologue/verification/) | 原生事实、来源资格、结构比较和自主闭环评分。 |
 | [`src/engine/`](../../src/engine/) | `core/` 实现粗图、模板、资源、依赖、时间与成本。`adapters/` 接入框架模板与动作声明，`tools/` 提供 C++ 可执行入口。 |
 | [`src/probes/`](../../src/probes/) | Ascend 与 PyTorch/Gloo 原生探针。 |
-| [`src/shared/`](../../src/shared/) | Python 拟合与 C++ 求值共同读取的成本族定义。 |
+| [`src/shared/performance_catalog.json`](../../src/shared/performance_catalog.json) | Python 与 C++ 共用的 18 原语及三档分区词表。 |
+| [`tests/`](../../tests/) | 统一管理引擎、探针和 Python 正式测试。 |
 
-宿主从已安装的框架规则包装配采集候选，原生 worker 从探针包读取模式声明。规则负责匹配、准备原生入口和资格检查。会话负责优先级、回退和累计预算。双库消费取得资格的录制与资产。新增采集方式可贡献新的规则及探针模块。验证的新增检查只消费已核验事实及预测记录。
+宿主静态装配框架采集规则，原生 worker 从探针包读取模式声明。规则负责匹配、准备原生入口和资格检查。会话负责优先级、回退和累计预算。双库消费取得资格的录制与资产。新增采集方式可贡献新的规则及探针模块。验证的新增检查只消费已核验事实及预测记录。
 
 - **条件 EP 路由与拓扑规范化**：条件 EP 路由归属 workload 合同，采集与控制共用实现；框架适配器按原生 MoE 块配对路由器与专家模块取得逐层 top-k、层号和专家数，禁止从首个 router 推断全模型。原生参数规范化若改写用户请求的拓扑，须在启动 worker 前报错，不得将改写结果记为原配置成功。
 
@@ -186,6 +188,6 @@ flowchart TB
 
 | 扩展维度 | 目标目录 | 须实现的最小契约 |
 | --- | --- | --- |
-| **新推理框架** | `integrations/frameworks/<name>/` | ① 模型配置、并行角色、KV 页布局与 MoE 层几何的唯一解释器；② 统一流程动作切口与语义观测 hooks；③ 无设备控制适配（接入核心资源视图、虚拟时钟与 broker）；④ 框架专属局部采集规则登记；⑤ C++ 模板域与动作声明桥。 |
+| **新推理框架** | `integrations/frameworks/<name>/` | ① 模型配置、并行角色、KV 页布局与 MoE 层几何的唯一解释器；② 统一流程动作切口与语义观测 hooks；③ 无设备控制适配（接入核心资源视图、虚拟时钟与 broker）；④ 框架专属局部采集规则；⑤ C++ 模板域与动作声明桥。 |
 | **新硬件平台** | `integrations/platforms/<name>/` | ① 物理设备可见性与容器部署映射；② 独立 SDK/Profiler 原生采集桥（在推理镜像内单独按 C++23 构建，不链入 `prologue_core`）；③ 主机 RAW 时钟与设备流时间校准及不确定性输出；④ 设备队列/事件/集合通信与同步搬运事实解释。 |
 | **公共运行时** | `integrations/runtimes/<name>/` | 跨框架可复用的张量构造语义、CPU 进程组协议（如 Gloo）与容器调度接口，严禁反向导入具体框架。 |

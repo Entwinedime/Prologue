@@ -4,7 +4,6 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
-from pathlib import Path
 from typing import TypeAlias, assert_never
 
 from prologue.common.catalog import load_catalog_document
@@ -54,11 +53,14 @@ class Primitive:
         if source.keys() != set(self.partition_keys):
             raise ValueError(f"invalid partition keys for {self.name}: {list(source)}")
         values = tuple(source[key] for key in self.partition_keys)
-        if any(
-            type(value) not in (str, bool, int, float) or (isinstance(value, float) and not isfinite(value))
-            for value in values
-        ):
+        for value in values:
+            match value:
+                case float() if isfinite(value):
+                    continue
+                case str() | bool() | int():
+                    continue
             raise ValueError(f"invalid partition value for {self.name}")
+
         return values
 
     def candidates(self, partition: Partition) -> tuple[str, ...]:
@@ -81,20 +83,11 @@ class PerformanceCatalog:
         return axis, rank_bytes / group_size if rule and rule.divisor == "group_size" else float(rank_bytes)
 
 
-def load_catalog(path: Path | None = None) -> PerformanceCatalog:
-    document = load_catalog_document(path)
-    if (
-        document["schema_version"] != 2
-        or set(document["tiers"]) != set(ShareTier)
-        or set(document["forms"]) != set(ModelForm)
-    ):
-        raise ValueError("invalid performance catalog version or model vocabulary")
+def load_catalog() -> PerformanceCatalog:
+    document = load_catalog_document()
     primitives = {}
+
     for name, row in document["primitives"].items():
-        if set(
-            (*row["axes"], *row.get("diagnostic_axes", ()), *([row["regime_axis"]] if "regime_axis" in row else ()))
-        ) - set(document["axes"]):
-            raise ValueError(f"unknown catalog axis for {name}")
         primitives[name] = Primitive(
             name,
             ShareTier(row["tier"]),
@@ -171,6 +164,7 @@ def model_document(model: ServiceModel) -> Wire:
                 if support
                 else {"axis_free": True}
             )
+
             return {"form": ModelForm.CONSTANT, "startup_ns": startup, **coverage}
         case AffineModel(startup, terms):
             return {
@@ -178,6 +172,7 @@ def model_document(model: ServiceModel) -> Wire:
                 "startup_ns": startup,
                 "terms": [{"axis": term.axis, "rate": term.rate, "support": term.support.document()} for term in terms],
             }
+
         case PiecewiseAffineModel(axis, segments):
             return {
                 "form": ModelForm.PIECEWISE_AFFINE,
@@ -250,30 +245,33 @@ def evaluate_model(
         return True
 
     transition = False
-    if isinstance(model, PiecewiseAffineModel):
-        axis = model.regime_axis
-        if axis not in axes:
-            return None
-        coordinate = axes[axis]
-        index, segment = next(
-            (i, row) for i, row in enumerate(model.segments) if row.max_value is None or coordinate <= row.max_value
-        )
-        span = segment.regime_support
-        transition = (
-            coordinate < span.lo and index > 0 and coordinate > model.segments[index - 1].regime_support.hi
-        ) or (
-            coordinate > span.hi
-            and index + 1 < len(model.segments)
-            and coordinate < model.segments[index + 1].regime_support.lo
-        )
-        if not supported(axis, span):
-            return None
-        model = segment.body
+    match model:
+        case PiecewiseAffineModel():
+            axis = model.regime_axis
+            if axis not in axes:
+                return None
+            coordinate = axes[axis]
+            index, segment = next(
+                (i, row) for i, row in enumerate(model.segments) if row.max_value is None or coordinate <= row.max_value
+            )
+            span = segment.regime_support
+            transition = (
+                coordinate < span.lo and index > 0 and coordinate > model.segments[index - 1].regime_support.hi
+            ) or (
+                coordinate > span.hi
+                and index + 1 < len(model.segments)
+                and coordinate < model.segments[index + 1].regime_support.lo
+            )
+            if not supported(axis, span):
+                return None
+            model = segment.body
 
+    constant_assumption = False
     match model:
         case ConstantModel(value, support):
             if not all(supported(axis, span) for axis, span in support):
                 return None
+            constant_assumption = bool(exceeded)
         case AffineModel(value, terms):
             for term in terms:
                 if not supported(term.axis, term.support):
@@ -292,10 +290,4 @@ def evaluate_model(
         case _:
             assert_never(model)
     ns = service_ns(value)
-    return (
-        None
-        if ns is None
-        else ModelEvaluation(
-            ns, tuple(exceeded.values()), isinstance(model, ConstantModel) and bool(exceeded), transition
-        )
-    )
+    return None if ns is None else ModelEvaluation(ns, tuple(exceeded.values()), constant_assumption, transition)

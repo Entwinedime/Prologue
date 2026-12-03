@@ -2,22 +2,22 @@
 
 import json
 from collections import ChainMap, Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from prologue.common.cost import WorkCatalog, cost_features, cost_identity
 from prologue.common.io import write_json
 
-from .catalog import ModelForm, Wire, load_catalog
+from .catalog import ModelForm, PerformanceCatalog, ShareTier, Wire, load_catalog
 from .fitting import FittedCosts, normalize_features, residual_kind
 
 
 class ModelRunner(Protocol):
-    def run_model(self, operation: str, output: Path, *inputs: Path) -> None: ...
+    def run_model(self, operation: str, output: Path, *inputs: Path, options: Sequence[str] = ()) -> None: ...
 
 
 Accounting = Callable[[], AbstractContextManager[object]]
@@ -60,6 +60,108 @@ class WorkPoint:
         if self.steps is not None:
             result["steps"] = json.loads(self.steps)
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class PrimitiveGap:
+    tier: ShareTier
+    primitive: str
+    partition: Wire
+    features: Wire
+    query: Wire
+    hits: int
+    targets: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ResidualGap:
+    primitive: str
+    query: Wire
+    hits: int
+    targets: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UnplannedGap:
+    primitive: str
+    reason: str
+    query: Wire
+    hits: int
+    targets: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TieredGapPlan:
+    primitives: tuple[PrimitiveGap, ...]
+    residuals: tuple[ResidualGap, ...]
+    unplanned: tuple[UnplannedGap, ...]
+
+
+def unpack_gap_report(document: Wire) -> list[tuple[Wire, int]]:
+    if not {"gaps", "domains", "definitions"} <= document.keys():
+        return [(document, 1)]
+
+    result = []
+    for row in document["gaps"]:
+        query = {k: v for k, v in row.items() if k not in {"domain_index", "definition_index", "count"}}
+        query["domain"] = document["domains"][row["domain_index"]]
+        query["definition"] = document["definitions"][row["definition_index"]]
+        result.append((query, row["count"]))
+    return result
+
+
+def iter_gap_records(document: Wire) -> list[Wire]:
+    return [query for query, _ in unpack_gap_report(document)]
+
+
+def plan_tiered_gaps(reports: Mapping[str, Wire], catalog: PerformanceCatalog) -> TieredGapPlan:
+    primitives: dict[tuple, PrimitiveGap] = {}
+    residuals: dict[WorkPoint, ResidualGap] = {}
+    unplanned: dict[str, UnplannedGap] = {}
+
+    for target, report in sorted(reports.items()):
+        if report.get("status") == "complete":
+            continue
+        for query, hits in unpack_gap_report(report):
+            failure = query.get("failure", {})
+            reason = failure.get("reason")
+            value = query["features"]
+            primitive = failure.get("primitive") or residual_kind(query["definition"], query["interval"])
+
+            if reason in {"duration_overflow", "missing_axis"}:
+                key = cost_identity(query)
+                previous = unplanned.get(key)
+                row = UnplannedGap(primitive, reason, query, hits, (target,))
+                unplanned[key] = _add_hits(previous, row)
+            elif primitive in {"host_interval", "config_residual"}:
+                point = WorkPoint.at(
+                    cost_identity(query["domain"]), cost_identity(query["definition"]), query["interval"], value
+                )
+                residuals[point] = _add_hits(residuals.get(point), ResidualGap(primitive, query, hits, (target,)))
+            else:
+                tier = catalog.primitives[primitive].tier
+                partition, features = failure["partition"], value["steps"][failure.get("step", 0)]["features"]
+                members = (
+                    tuple(value.get("transport", {}).get("members", ())) if tier == ShareTier.TOPOLOGY_LINK else ()
+                )
+                key = list(ShareTier).index(tier), primitive, cost_identity(partition), cost_identity(features), members
+                row = PrimitiveGap(tier, primitive, partition, features, query, hits, (target,))
+                primitives[key] = _add_hits(primitives.get(key), row)
+
+    return TieredGapPlan(
+        tuple(primitives[key] for key in sorted(primitives)), tuple(residuals.values()), tuple(unplanned.values())
+    )
+
+
+Gap = TypeVar("Gap", PrimitiveGap, ResidualGap, UnplannedGap)
+
+
+def _add_hits(previous: Gap | None, row: Gap) -> Gap:
+    if previous is None:
+        return row
+    return replace(
+        previous, hits=previous.hits + row.hits, targets=tuple(dict.fromkeys((*previous.targets, *row.targets)))
+    )
 
 
 class CostRequirements:
@@ -110,10 +212,19 @@ class CostRequirements:
 
     def gap(self, target: str, gap: Wire) -> WorkPoint:
         require_work_interval(gap)
-        self.targets[target] = "first_prediction_gap"
+        self.targets[target] = "prediction_gap"
         domain = self.intern(self.domains, gap["domain"])
         definition = self.intern(self.definitions, gap["definition"])
         return self.add(target, domain, definition, gap["interval"], gap["features"])
+
+    def gap_report(self, target: str, document: Wire) -> list[WorkPoint]:
+        self.targets[target] = "prediction_gap"
+        points = []
+        for query, hits in unpack_gap_report(document):
+            point = self.gap(target, query)
+            self.points[point][target] += hits - 1
+            points.append(point)
+        return points
 
     def samples(self, target: str, source: Wire, *, basis: str) -> list[WorkPoint]:
         self.targets[target] = basis
@@ -126,16 +237,20 @@ class CostRequirements:
 
     def query(
         self,
-        model: ModelRunner,
+        model: ModelRunner | None,
         costs: Wire,
         directory: Path,
         accounting: Accounting,
         held_out: "CostRequirements | None",
+        *,
+        extrapolation: str | None = None,
+        max_extrapolation_ratio: float | None = None,
     ) -> dict[WorkPoint, PointEstimate]:
         requests = (self, held_out) if held_out is not None else (self,)
         if not any(request.points for request in requests):
             return {}
 
+        assert model is not None
         with TemporaryDirectory(prefix=".cost-points-", dir=directory) as scratch:
             scratch = Path(scratch)
             points_path, asset_path, result_path = (
@@ -169,7 +284,13 @@ class CostRequirements:
                 write_json(points_path, queries)
                 write_json(asset_path, costs)
 
-            model.run_model("cost-points", result_path, points_path, asset_path)
+            options = []
+            if extrapolation is not None:
+                options.extend(("--extrapolation", extrapolation))
+            if max_extrapolation_ratio is not None:
+                options.extend(("--max-extrapolation-ratio", str(max_extrapolation_ratio)))
+            model.run_model("cost-points", result_path, points_path, asset_path, options=options)
+
             with accounting():
                 estimates = json.loads(result_path.read_text(encoding="utf-8"))["groups"]
                 return {
@@ -180,14 +301,25 @@ class CostRequirements:
 
     def check(
         self,
-        model: ModelRunner,
+        model: ModelRunner | None,
         costs: Wire,
         directory: Path,
         accounting: Accounting = nullcontext,
         *,
         held_out: "CostRequirements | None" = None,
+        extrapolation: str | None = None,
+        max_extrapolation_ratio: float | None = None,
     ) -> tuple[dict[str, Counter[str]], dict[WorkPoint, str], dict[WorkPoint, PointEstimate]]:
-        estimates = self.query(model, costs, directory, accounting, held_out)
+        estimates = self.query(
+            model,
+            costs,
+            directory,
+            accounting,
+            held_out,
+            extrapolation=extrapolation,
+            max_extrapolation_ratio=max_extrapolation_ratio,
+        )
+
         with accounting():
             # Held-out points share the evaluator. Only training demand can trigger reuse or a native measurement.
             counts = {target: Counter() for target in self.targets}
@@ -210,6 +342,7 @@ class CostRequirements:
     ) -> Wire:
         domains = {}
         catalog = load_catalog() if missing else None
+
         for point, status in missing.items():
             domain = domains.setdefault(point.domain, {"definitions": {}, "work": {}})
             definitions = domain["definitions"]
@@ -223,6 +356,7 @@ class CostRequirements:
                 spec = catalog.primitives[residual_kind(query["definition"], point.interval)]
                 candidates = (spec.form, ModelForm.CONSTANT, ModelForm.BOUNDED_CURVE)
             key = index, point.interval, point.phase, status, candidates
+
             row = domain["work"].setdefault(
                 key,
                 {
@@ -255,7 +389,7 @@ class CostRequirements:
                 for domain, group in domains.items()
             ],
             "scope": (
-                "Recorded graph and protocol work and each supplied first cost gap. Work on unreached "
+                "Recorded graph and protocol work and each supplied cost gap. Work on unreached "
                 "control paths is unknown."
             ),
         }

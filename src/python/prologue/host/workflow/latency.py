@@ -1,26 +1,28 @@
 """Summarize request output publication on the simulation clock."""
 
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from math import ceil
 from statistics import mean
+from typing import Self
 
 
-def percentile95(values):
+def percentile95(values: Iterable[int]) -> int:
     ordered = sorted(values)
     return ordered[ceil(len(ordered) * 0.95) - 1]
 
 
 class RequestLatency:
-    def __init__(self, outputs, requests):
+    def __init__(self, outputs: Sequence[dict], requests: Sequence[dict]) -> None:
         self.outputs, self.requests = outputs, requests
 
     @classmethod
-    def predicted(cls, result, requests):
+    def predicted(cls, result: dict, requests: Sequence[dict]) -> Self:
         if result["duration_basis"] != "independent_service_costs" or result["requests"] != len(requests):
             raise ValueError("latency metrics require complete predictions driven by independent costs")
         return cls(result["outputs"], requests)
 
-    def report(self):
+    def report(self) -> dict:
         published = defaultdict(list)
         for token in self.outputs:
             published[token["request"]].append(token)
@@ -34,15 +36,25 @@ class RequestLatency:
             tokens = published[identity]
             times = [token["time_ns"] for token in tokens]
 
-            if (len(times) != count or times != sorted(times) or times[0] < request["arrival_ns"]
-                    or any(row["generated_tokens"] != number or row["finished"] != (number == count)
-                           for number, row in enumerate(tokens, 1))):
+            if (
+                len(times) != count
+                or times != sorted(times)
+                or times[0] < request["arrival_ns"]
+                or any(
+                    row["generated_tokens"] != number or row["finished"] != (number == count)
+                    for number, row in enumerate(tokens, 1)
+                )
+            ):
                 raise ValueError(f"prediction has incomplete or unordered token publication for {identity}")
 
-            requests.append({
-                "id": identity, "ttft_ns": times[0] - request["arrival_ns"], "last_publication_ns": times[-1],
-                "tpot_ns": (times[-1] - times[0]) / (count - 1) if count > 1 else None,
-            })
+            requests.append(
+                {
+                    "id": identity,
+                    "ttft_ns": times[0] - request["arrival_ns"],
+                    "last_publication_ns": times[-1],
+                    "tpot_ns": (times[-1] - times[0]) / (count - 1) if count > 1 else None,
+                }
+            )
             total += count
 
         elapsed = max(row["last_publication_ns"] for row in requests)

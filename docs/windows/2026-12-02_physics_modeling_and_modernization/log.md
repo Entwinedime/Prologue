@@ -162,3 +162,18 @@
 - 实机与双容器全量门禁全绿：Ascend 910B3 `--runtime ascend` 6 模式实机冒烟全通且 FA3 `216/216` 全留存计价；`ruff py311` / `ruff format` / `clang-format` / `git diff --check` / 全量 AST / GCC 13.3 Release + CTest（5/5） / Modeling Py3.12 18 原语 C++ round-trip（12 ok / 3 skip） / SGLang Py3.11 默认 `LD_PRELOAD` 单测（11 ok / 4 skip） / `prologue.verification.tests`（8/8） / Py3.11 独立 wheel 隔离安装验证全部通过。
 
 **结论与交接：** Phase 7B 显式提交并推送 `physics-modeling-and-modernization`，立即连续推进 **Phase 8（宿主编排、批量 `--collect-gaps` 三档补采闭环、`host/performance/` 润色与 `docs/design/` 同步）**。
+
+## 2026-12-04 — Phase 8 收官（PASS，两轮收敛）：宿主编排、批量三档补采闭环与全仓静态文档收口
+
+**范围：** 完成全仓 `src/` 重建收官闭包 **Phase 8（`src/python/prologue/host/` 全量含 `host/performance/`、`__init__.py`/`__main__.py`、`docs/design/` 7 篇 + `README.md`）** 及 6 处登记跨闭包接缝（`pyproject.toml`、`sglang/acquisition/{bindings,sampling,local_recipes,primitive_recipes}.py`），新增统一根单测 [tests/python/test_host_orchestration.py](../../../tests/python/test_host_orchestration.py)（详见 [phase8/plan.md](phase8/plan.md) 与 [phase8/reviews/review-r2.md](phase8/reviews/review-r2.md)）。
+
+**核心改动与四层瘦身总账：**
+- **批量 `--collect-gaps` 与三档共享库补采全链闭环**：`host/workflow/{options,prediction,exploration}.py` 与 `host/cli.py` 完整贯通 C++23 `serve`/`serve-batch` 的 `--collect-gaps` / `--gap-fallback-ns`、外推控制与 `PredictionSession`；纯核 `host/performance/requirements.py` 保持零 I/O/框架耦合完成 `unpack_gap_report()` 与三档 `plan_tiered_gaps()`（`hardware_global` → `topology_link` → `config_private` + 残差，诚实隔离 `duration_overflow`/`missing_axis`）；`sglang/acquisition/primitive_recipes.py` 完成 15 类原语精确反演（`ep_alltoall` 单 rank 诚实抛 `EvidenceGap("unbound_primitive_geometry")`）；`host/libraries/{increment,release,store}.py` 实现 `"records"`/`"samples"`/structure 三分池化重拟合与 `.library.lock` + `.staging-<id>` + `before_commit(staged, identity)` + `current.json` 原子发布；统一 `--deployment --storage-bytes 0` 只读查库零落盘语义并完整保留 `--local-shards`。
+- **高门槛删减、扁平收口与静态文档唯一事实源**：删除 `host/registry.py`、`host/cli/` 9 碎文件（压平为单模块 `host/cli.py` 5 域 12 命令，零 `configure=`）、`host/acquisition/{costs,adapters}.py`、`host/workflow/{targets,report}.py`、26 处 `local_core` 死双轨、`BinarySnapshot` / `.staging` / `.pending.json` 及刚落盘拉 Docker 自查仪式；全量同步 7 篇 `docs/design/*.md` 与 `README.md`（29 相对链接 0 断链 / 0 跨层 / 27 组禁用词 0 命中 / 与源码 100% 事实一致）。
+- **量化总账与 Python 3.11 品质**：闭包 `45 → 32` 文件，`5,639 → 5,523` LOC，`raise` **`153 → 85`（`-44.4%`）**、`isinstance` **`18 → 4`**、`type()` 比较 **`4 → 0`**、未标注函数 **`217/311 → 0/278`（100% Py3.11 注解）**、MaxNB **`56 → 25`**、缩进双空行 `0`、`src/` 零新增测试脚本。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p8-plan-a` || `p8-plan-b` → `p8-plan-merge`）→ GPT R1 实施 → R1 双审仲裁（代码/测试/Gate 1–4 一次全绿，仅 1 项文档事实 `MF-1`）→ GPT R2 外科手术修正 2 篇设计文档 → R2 双独立 Gemini 审查与仲裁（[review-r2.md](phase8/reviews/review-r2.md)）一致裁决 **PASS**（0 Must Fix，全部临时 `.a.md`/`.b.md` 草稿均已清除）；
+- 隔离容器（`--runtime runc --network none`）Gate 1–5 全绿：`ruff py311` / `ruff format` / `git diff --check` / Py3.11 & Py3.12 `compileall` / Release C++23 60/60 + CTest 5/5 / 带真二进制 `tests/python` 25 tests OK / `prologue.verification.tests` 8/8 / 离线 wheel + 12 CLI 命令 / 真引擎 + Control 容器 5 场景离线 E2E / 8 篇静态文档全审全部通过。
+
+**结论与交接：** Phase 8 显式提交并推送 `physics-modeling-and-modernization`，Phase 5–8 逐闭包重建全部收官；立即启动 **Phase 9（至少 3 轮串行独立全仓库代码质量优化与统一 `tests/` 改造，Impl=`gemini-4-carbon-high`）**。

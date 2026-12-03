@@ -309,9 +309,6 @@ class LocalSchedulerBatch(LocalRule):
             host = HostCostSamples.local(worker, timed, catalog)
             device = CostSamples.worker_table(facts, catalog)
 
-            # Copies in serving may wait for an input. The ready-buffer sampler owns their durations.
-            if copies := [[d, i, f] for work, d, i, f in catalog if "copy" in work]:
-                device["required_work"] = copies
             for kind, table, parts in (("host", host, ["structure", "timing"]), ("device", device, ["structure"])):
                 probe = {"cut": name, "rank": rank, "parts": parts}
                 products[f"samples/{name}-{kind}.json"] = table | {"native_probe": probe}

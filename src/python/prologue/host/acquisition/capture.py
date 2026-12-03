@@ -10,7 +10,7 @@ from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import CaptureOptions
 from prologue.host.runtime.docker import OwnedContainers
 from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage
-from prologue.host.runtime.workspace import TaskWorkspace, file_lock
+from prologue.host.runtime.workspace import claim_workspace, file_lock, reserve_budget
 from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 
 
@@ -20,38 +20,38 @@ class NativeAttempt:
     """
 
     @staticmethod
-    def attempts(directory):
+    def attempts(directory: Path) -> list[dict]:
         state = directory / "execution.json"
         return read_json(state)["attempts"] if state.is_file() else []
 
-    @classmethod
-    def usage(cls, directory):
-        return cls.charges(cls.attempts(directory))
-
     @staticmethod
-    def charges(attempts):
+    def charges(attempts: list[dict]) -> Usage:
         return Usage(sum(row["charged_ns"] for row in attempts), len(attempts))
 
     def __init__(
         self,
         arguments: CaptureOptions,
-        inputs,
-        options,
-        worker_options,
-        mounts,
+        inputs: dict,
+        options: list[str],
+        worker_options: list[str],
+        mounts: list[str],
         runtime: type[AscendDeployment],
-        limit=None,
-    ):
+        limit: OperationLimit | None = None,
+    ) -> None:
         self.entrypoint = runtime.capture_entrypoint()
         self.arguments, self.inputs = arguments, inputs
         self.options, self.worker_options, self.mounts = options, worker_options, mounts
         self.output = arguments.output.resolve()
         self.operation_limit = limit if limit is not None else OperationLimit()
 
-        if not math.isfinite(arguments.timeout) or arguments.timeout < 1e-9:
-            raise ValueError("native timeout must be finite and at least one nanosecond")
-        if not math.isfinite(arguments.budget_seconds) or arguments.budget_seconds < 0 or arguments.attempt_limit < 0:
-            raise ValueError("native cumulative time and attempt allowances must be nonnegative")
+        if (
+            not math.isfinite(arguments.timeout)
+            or arguments.timeout < 1e-9
+            or not math.isfinite(arguments.budget_seconds)
+            or arguments.budget_seconds < 0
+            or arguments.attempt_limit < 0
+        ):
+            raise ValueError("native capture requires a positive timeout and nonnegative finite allowances")
 
         self.limit_ns = int(arguments.budget_seconds * 1_000_000_000)
         self.timeout_ns = int(arguments.timeout * 1_000_000_000)
@@ -60,24 +60,30 @@ class NativeAttempt:
         write_json(self.output / "execution.json", self.state, indent=2)
 
     def prepare(self) -> None:
-        with TaskWorkspace(self.output).initialize("execution.json") as draft:
-            if draft is not None:
-                self.state = {"inputs": self.inputs, "attempts": []}
-                write_json(draft / "input.json", self.inputs["job"], indent=2, replace=False)
-                write_json(draft / "execution.json", self.state, indent=2)
-                return
-        self.state = read_json(self.output / "execution.json")
-        if self.state["inputs"] != self.inputs or read_json(self.output / "input.json") != self.inputs["job"]:
-            raise ValueError("capture inputs, deployment or image changed; use a new task directory")
+        self.state = claim_workspace(
+            self.output, "execution.json", {"inputs": self.inputs, "attempts": []}, identity_key="inputs"
+        )
+        path = self.output / "input.json"
+        if not path.exists():
+            write_json(path, self.inputs["job"], indent=2, replace=False)
 
     @staticmethod
-    def recover(directory, state):
+    def recover(directory: Path, state: dict) -> None:
         attempt = state["attempts"][-1]
         owned = OwnedContainers([attempt["container"]])
         if attempt["exit_code"] is None and owned.remaining():
-            status = json.loads(subprocess.check_output([
-                "docker", "inspect", attempt["container"], "--format", "{{json .State}}",
-            ], text=True))
+            status = json.loads(
+                subprocess.check_output(
+                    [
+                        "docker",
+                        "inspect",
+                        attempt["container"],
+                        "--format",
+                        "{{json .State}}",
+                    ],
+                    text=True,
+                )
+            )
 
             if status["Status"] == "exited":
                 attempt["exit_code"] = status["ExitCode"]
@@ -85,12 +91,13 @@ class NativeAttempt:
         # A retained container supplies exit evidence after client interruption; a raw manifest alone does not.
         owned.close()
         attempt["status"] = "exited" if attempt["exit_code"] == 0 else "failed"
-        attempt["error"] = (None if attempt["status"] == "exited"
-                            else "interrupted native attempt; reserved time remains charged")
+        attempt["error"] = (
+            None if attempt["status"] == "exited" else "interrupted native attempt; reserved time remains charged"
+        )
         write_json(directory / "execution.json", state, indent=2)
 
     @classmethod
-    def recover_pending(cls, directory):
+    def recover_pending(cls, directory: Path) -> None:
         if not (attempts := cls.attempts(directory)) or attempts[-1]["status"] != "running":
             return
         with file_lock(directory / ".lock"):
@@ -102,33 +109,58 @@ class NativeAttempt:
         number = len(self.state["attempts"]) + 1
         output = self.output / "attempts" / str(number)
         container = f"prologue-capture-{uuid4().hex}"
-        command = [
-            "docker", "run", "--init", "--name", container, *self.options,
-            "--workdir", str(Path.cwd()), "--entrypoint", "/usr/bin/timeout",
+
+        docker = ["docker", "run", "--init", "--name", container, *self.options]
+        mounts = [
             *self.mounts,
-            "--mount", f"type=bind,src={self.output / 'input.json'},dst=/input.json,readonly",
-            "--mount", f"type=bind,src={output},dst=/capture",
-            self.inputs["image"], "--signal=KILL", f"{allowance_ns / 1_000_000_000}s", self.entrypoint,
-            "--input", "/input.json", "--output", "/capture/source",
-            *self.worker_options,
+            "--mount",
+            f"type=bind,src={self.output / 'input.json'},dst=/input.json,readonly",
+            "--mount",
+            f"type=bind,src={output},dst=/capture",
         ]
+        worker = [self.entrypoint, "--input", "/input.json", "--output", "/capture/source", *self.worker_options]
+        command = [
+            *docker,
+            "--workdir",
+            str(Path.cwd()),
+            "--entrypoint",
+            "/usr/bin/timeout",
+            *mounts,
+            self.inputs["image"],
+            "--signal=KILL",
+            f"{allowance_ns / 1_000_000_000}s",
+            *worker,
+        ]
+
         attempt = {
-            "number": number, "container": container, "command": command, "timeout_ns": allowance_ns,
-            "charged_ns": 0, "elapsed_ns": None, "exit_code": None, "status": "running", "error": None,
+            "number": number,
+            "container": container,
+            "command": command,
+            "timeout_ns": allowance_ns,
+            "charged_ns": 0,
+            "elapsed_ns": None,
+            "exit_code": None,
+            "status": "running",
+            "error": None,
         }
 
         # Reserve before launch; the container's own deadline also survives a killed coordinator.
         self.state["attempts"].append(attempt)
-        with TaskWorkspace.reserve(attempt, "charged_ns", allowance_ns, self.save, elapsed_field="elapsed_ns",
-                                   settled=lambda: attempt["status"] != "running"):
+        with reserve_budget(
+            attempt,
+            "charged_ns",
+            allowance_ns,
+            self.save,
+            elapsed_field="elapsed_ns",
+            settled=lambda: attempt["status"] != "running",
+        ):
             try:
                 output.mkdir(parents=True)
-                with (output / "capture.log").open("x") as log:
+                with (output / "capture.log").open("x", encoding="utf-8") as log:
                     attempt["exit_code"] = self.operation_limit.run(command, log, allowance_ns / 1_000_000_000)
 
                 self.save()
-                if attempt["exit_code"]:
-                    raise subprocess.CalledProcessError(attempt["exit_code"], command)
+                subprocess.CompletedProcess(command, attempt["exit_code"]).check_returncode()
             except BaseException as error:
                 attempt["error"] = f"{type(error).__name__}: {error}"
                 raise
@@ -155,9 +187,15 @@ class NativeAttempt:
             # Publish from the successful attempt even if the coordinator stopped after the worker exited.
             source = self.output / "attempts" / str(attempts[-1]["number"]) / "source"
             capture = read_json(source / "capture.json")
-            write_json(self.output / "result.json", {
-                "source": str(source.relative_to(self.output)), **capture,
-                "native_charged_ns": sum(attempt["charged_ns"] for attempt in attempts), "attempts": len(attempts),
-            }, indent=2)
+            write_json(
+                self.output / "result.json",
+                {
+                    "source": str(source.relative_to(self.output)),
+                    **capture,
+                    "native_charged_ns": sum(attempt["charged_ns"] for attempt in attempts),
+                    "attempts": len(attempts),
+                },
+                indent=2,
+            )
 
         print(f"Created {self.output / 'result.json'}")

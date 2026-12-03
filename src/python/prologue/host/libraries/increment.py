@@ -1,7 +1,7 @@
 """Qualify one local recording for persistent structure or service-cost publication."""
 
 from collections import defaultdict
-from contextlib import nullcontext
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
@@ -9,8 +9,9 @@ from typing import Protocol
 from prologue.common.io import content_id, read_json, write_json
 from prologue.host.libraries.release import asset_path
 from prologue.host.libraries.templates import TemplatePublication
-from prologue.host.performance.fitting import FittedCosts
-from prologue.host.performance.requirements import CostRequirements, MeasuredWork
+from prologue.host.performance.catalog import load_catalog
+from prologue.host.performance.fitting import load_primitive_records, merge_fitted_costs
+from prologue.host.performance.requirements import MeasuredWork, ModelRunner
 
 
 class NativeRecording(Protocol):
@@ -27,8 +28,19 @@ class NativeRecording(Protocol):
 
 
 class EvidenceQualifier(Protocol):
-    def requalify(self, recording: NativeRecording, queries: list[dict]) -> tuple[dict, list[dict]]: ...
     def template_resources(self, facts: dict) -> list[dict]: ...
+
+
+class ResidualMeasurements(Protocol):
+    def product(self, recording: NativeRecording, query: dict) -> str | None: ...
+    def extract(
+        self,
+        session: Path,
+        recording: NativeRecording,
+        queries: Sequence[dict],
+        model: ModelRunner,
+        scratch: Path,
+    ) -> dict: ...
 
 
 class LocalLibraryIncrement:
@@ -39,13 +51,13 @@ class LocalLibraryIncrement:
     def __init__(
         self,
         recording: NativeRecording,
-        queries,
+        queries: Iterable[dict],
         qualifier: EvidenceQualifier,
-        model,
-        cost_source,
+        model: ModelRunner,
+        cost_source: ResidualMeasurements,
         *,
-        measured=None,
-    ):
+        measured: dict | None = None,
+    ) -> None:
         self.recording = recording
         self.session = recording.session
         self.receipt = receipt = recording.receipt
@@ -53,7 +65,6 @@ class LocalLibraryIncrement:
         self.measured = measured
         acquired = dict(zip(receipt["queries"], receipt["answers"], strict=True))
 
-        self.direct = []
         self.derived = set()
         self.questions = defaultdict(dict)
         self.support = defaultdict(set)
@@ -62,89 +73,72 @@ class LocalLibraryIncrement:
             key = content_id(query)
             if key in acquired:
                 answer = acquired[key]
-                if answer["status"] != "qualified":
-                    raise ValueError(f"native session did not answer query {key}")
-
-                name = answer["asset"]
-                self.direct.append(query)
+                name = answer["asset"] if answer["status"] == "qualified" else None
                 for related in answer.get("support", ()):
                     self.support[related].add(key)
-            elif "work" in query:
-                name = cost_source.product(recording, query)
-                if name is None:
-                    raise ValueError("the local recording has no measurement for this work or its required peers")
-
-                self.derived.add(name)
             else:
-                raise ValueError(f"structure query {key} does not belong to this native session")
+                name = cost_source.product(recording, query) if "work" in query else None
+                if name is not None:
+                    self.derived.add(name)
 
+            if name is None:
+                raise ValueError(f"the recording did not qualify query {key}")
             self.questions[name][key] = query
-
-        if not self.questions:
-            raise ValueError("local publication requires an original query")
 
         self.identities = {
             name: content_id([recording.attempt_id, name]) for name in self.questions.keys() | self.support.keys()
         }
 
-    def applied(self, receipts):
-        return all(identity in receipts and self.questions.get(name, {}).keys() <= set(receipts[identity]["queries"])
-                   and self.support.get(name, set()) <= set(receipts[identity].get("supports", ()))
-                   for name, identity in self.identities.items())
+    def applied(self, receipts: dict) -> bool:
+        return all(
+            identity in receipts
+            and self.questions.get(name, {}).keys() <= set(receipts[identity]["queries"])
+            and self.support.get(name, set()) <= set(receipts[identity].get("supports", ()))
+            for name, identity in self.identities.items()
+        )
 
-    def products(self, scratch):
-        products = {}
-        if self.direct:
-            if "assets" in self.receipt:
-                for name in sorted(self.identities.keys() - self.derived):
-                    product = read_json(asset_path(self.session, name))
-                    if content_id(product) != self.receipt["assets"][name]:
-                        raise ValueError(f"local product changed after qualification: {name}")
-
-                    products[name] = product
-            else:
-
-                # Receipts without product digests can be qualified again from the owning native recording.
-                products, answers = self.qualifier.requalify(self.recording, self.direct)
-                if any(answer["status"] != "qualified" for answer in answers):
-                    raise ValueError("original query failed native requalification")
-
-        for name in self.derived:
+    def products(self, scratch: Path) -> dict[str, dict]:
+        products = {
+            name: read_json(asset_path(self.session, name)) for name in sorted(self.identities.keys() - self.derived)
+        }
+        for name in sorted(self.derived):
             queries = list(self.questions[name].values())
-            products[name] = self.measured if self.measured is not None else self.cost_source.extract(
-                self.session, self.recording, queries, self.model, scratch)
+            if self.measured is not None:
+                products[name] = self.measured
+                continue
 
-        if products.keys() != self.identities.keys():
-            raise ValueError("native products differ from the qualified query receipts")
+            table = self.cost_source.extract(self.session, self.recording, queries, self.model, scratch)
+            if MeasuredWork(table).uncovered(queries, self.model, scratch):
+                raise ValueError("the recording has no qualified measurement of the requested interval")
+            products[name] = table
         return products
 
-    def apply(self, candidate, receipts):
+    def apply(self, candidate: Path, receipts: dict) -> None:
         with TemporaryDirectory(dir=candidate) as temporary:
             scratch = Path(temporary)
             products = self.products(scratch)
+            native = self.recording
             structure, costs = {}, {}
 
             for name, product in products.items():
-                if (
-                    self.recording.attempt_id not in product["native_recordings"]
-                    or product["acquisition_rule"] != self.receipt["rule"]
-                ):
-                    raise ValueError("local product belongs to a different native measurement")
-
-                destination = costs if "samples" in product else structure
+                destination = costs if "records" in product or "samples" in product else structure
                 destination[name] = product
 
             if structure:
-                native = self.recording
-                update = TemplatePublication(candidate / "templates", scratch, self.model, native.attempt_id,
-                                             native.inputs["deployment"], self.qualifier.template_resources)
-
+                update = TemplatePublication(
+                    candidate / "templates",
+                    scratch,
+                    self.model,
+                    native.attempt_id,
+                    native.inputs["deployment"],
+                    self.qualifier.template_resources,
+                )
                 for name, facts in structure.items():
                     update.observe(self.identities[name], facts, self.questions[name].values())
                 update.publish()
 
             if costs:
-                self.costs(candidate / "performance", scratch, receipts, costs)
+                self.costs(candidate / "performance", costs)
 
             for name, product in products.items():
                 identity = self.identities[name]
@@ -155,59 +149,48 @@ class LocalLibraryIncrement:
                     "queries": sorted(self.questions[name].keys() | set(prior.get("queries", ()))),
                     "recordings": product["native_recordings"],
                     "rule": self.receipt["rule"],
-                    "deployment": self.recording.inputs["deployment"],
-                    "physical_devices": self.recording.inputs["physical_devices"],
-                    "image": self.recording.inputs["image"],
+                    "deployment": native.inputs["deployment"],
+                    "physical_devices": native.inputs["physical_devices"],
+                    "image": native.inputs["image"],
                 }
-
                 if related:
                     receipts[identity]["supports"] = sorted(related)
 
-    def costs(self, directory, scratch, receipts, products):
+    def costs(self, directory: Path, products: dict[str, dict]) -> None:
         previous = read_json(directory / "costs.json")
         sources = dict.fromkeys(previous["sources"])
-        measured_tables = {
-            content_id(read_json(directory / path))
-            for path, origins in zip(sources, previous["sample_recordings"], strict=True)
-            if self.recording.attempt_id in origins
-        }
-        demand = CostRequirements()
+        primitive_sources = set(previous["primitive_sources"])
 
-        for name, product in products.items():
-            identity = self.identities[name]
-
-            # Native work binds its exact interval. A peer profile binds a measured physical operand across graph forms.
-            queries = self.questions[name].values()
-            if name in self.derived and MeasuredWork(product).uncovered(queries, self.model, scratch):
-                if "transport_profile" in product:
-                    raise ValueError("the physical calibration does not cover the requested collective operand")
-                raise ValueError("the native measurement does not contain the requested work and features")
-
-            for query in queries:
-                demand.gap(identity, query)
-
-            # One physical measurement can answer an original query and later requests for the same worker.
-            digest = content_id(product)
-            if identity not in receipts and digest not in measured_tables:
-                path = f"samples/{digest}.json"
+        for product in products.values():
+            folder = "primitive-samples" if "records" in product else "samples"
+            path = f"{folder}/{content_id(product)}.json"
+            if not (directory / path).exists():
                 write_json(directory / path, product, replace=False)
+            if folder == "primitive-samples":
+                primitive_sources.add(path)
+            else:
                 sources[path] = None
-                measured_tables.add(digest)
 
-        # Source indices stay stable across releases, including any qualified cross-role donor references.
-        fitted = previous
-        if len(sources) != len(previous["sources"]):
-            fitted = FittedCosts({path: read_json(directory / path) for path in sources}, previous["reused"]).document()
-            fitted["shared_models"] = previous["shared_models"]
-            fitted["primitive_sources"] = previous["primitive_sources"]
-            for domain in previous["domains"]:
-                if "config_id" in domain["domain"]:
-                    fitted["domains"].append(domain)
-        covered = demand.query(self.model, fitted, scratch, nullcontext, None)
+        has_records = primitive_sources != set(previous["primitive_sources"])
+        has_samples = len(sources) != len(previous["sources"])
+        if not (has_records or has_samples):
+            return
 
-        for estimate in covered.values():
-            status = estimate.status
-            if status != "covered":
-                raise ValueError(f"fitted publication cannot answer original cost query: {status}")
-        if fitted is not previous:
-            write_json(directory / "costs.json", fitted)
+        catalog = load_catalog()
+        records = (
+            load_primitive_records(
+                (asset_path(directory, path) for path in sorted(primitive_sources)),
+                catalog,
+                base=directory,
+            )
+            if has_records
+            else ()
+        )
+        fitted = merge_fitted_costs(
+            previous,
+            sources={path: read_json(asset_path(directory, path)) for path in sources} if has_samples else None,
+            primitive_records=records,
+            catalog=catalog,
+        )
+        fitted["primitive_sources"] = sorted(primitive_sources)
+        write_json(directory / "costs.json", fitted)
