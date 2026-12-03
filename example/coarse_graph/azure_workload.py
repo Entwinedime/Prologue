@@ -2,30 +2,32 @@
 
 import argparse
 import csv
+import json
 import re
 from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path
+from typing import TypedDict
 
-from prologue.common.io import write_json
-from prologue.integrations.frameworks.sglang.shared.configuration import ServingInput
+
+class Workload(TypedDict):
+    id: str
+    prefixes: list[dict[str, str]]
+    requests: list[dict[str, int | str]]
 
 
 def trace_time(value: str) -> tuple[datetime, int]:
     seconds, dot, tail = value.partition(".")
     if not dot:
         return datetime.fromisoformat(seconds), 0
-
-    # Keep Azure's seventh fractional digit without rounding through datetime.
     fraction = re.match(r"[0-9]{1,9}(?![0-9])", tail)
     if fraction is None:
         raise ValueError("trace timestamp requires one to nine fractional digits")
-    instant = datetime.fromisoformat(seconds + tail[fraction.end():])
-    return instant, int(fraction[0].ljust(9, "0"))
+    return datetime.fromisoformat(seconds + tail[fraction.end():]), int(fraction[0].ljust(9, "0"))
 
 
-def convert(path: Path, first_row: int, count: int) -> dict:
-    requests = []
+def convert(path: Path, first_row: int, count: int) -> Workload:
+    requests: list[dict[str, int | str]] = []
     origin = None
     previous_ns = 0
     with path.open(encoding="utf-8", newline="") as stream:
@@ -34,42 +36,37 @@ def convert(path: Path, first_row: int, count: int) -> dict:
             raise ValueError("expected the Azure 2024 inference trace columns")
 
         for index, row in enumerate(islice(rows, first_row - 1, first_row - 1 + count), first_row):
-            arrival, fraction_ns = trace_time(row["TIMESTAMP"])
-            if origin is None:
-                origin = arrival, fraction_ns
-            start, start_fraction_ns = origin
-            if (arrival.utcoffset() is None) != (start.utcoffset() is None):
-                raise ValueError(f"Azure row {index} changes timestamp timezone convention")
-
-            # A timezone-free trace shares one wall-clock basis. Replay uses elapsed nanoseconds.
-            elapsed_ns = ((arrival - start) // timedelta(microseconds=1)) * 1000 + fraction_ns - start_fraction_ns
-            if elapsed_ns < previous_ns:
-                raise ValueError(f"Azure row {index} has an unordered timestamp")
-            requests.append({
-                "id": f"azure-{index}",
-                "arrival_ns": elapsed_ns,
-                "prompt_tokens": int(row["ContextTokens"]),
-                "output_tokens": int(row["GeneratedTokens"]),
-            })
-            previous_ns = elapsed_ns
+            arrival, fraction = trace_time(row["TIMESTAMP"])
+            origin = origin or (arrival, fraction)
+            start, start_fraction = origin
+            elapsed = ((arrival - start) // timedelta(microseconds=1)) * 1000 + fraction - start_fraction
+            prompt, output = int(row["ContextTokens"]), int(row["GeneratedTokens"])
+            if elapsed < previous_ns or min(prompt, output) <= 0:
+                raise ValueError(f"Azure row {index} requires ordered timestamps and positive token counts")
+            requests.append({"id": f"azure-{index}", "arrival_ns": elapsed,
+                             "prompt_tokens": prompt, "output_tokens": output})
+            previous_ns = elapsed
 
     if len(requests) != count:
         raise ValueError(f"the trace has fewer than {count} rows starting at {first_row}")
-
-    return ServingInput.workload_input({"id": f"azure-{first_row}-{count}", "requests": requests})
+    return {"id": f"azure-{first_row}-{count}", "prefixes": [], "requests": requests}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--first-row", type=int, required=True, help="one-based data row, excluding the header")
+    parser.add_argument("--first-row", type=int, required=True)
     parser.add_argument("--requests", type=int, required=True)
     args = parser.parse_args()
-    if args.first_row <= 0 or args.requests <= 0:
+    if min(args.first_row, args.requests) <= 0:
         parser.error("the first data row and request count must be positive")
 
-    write_json(args.output, convert(args.trace, args.first_row, args.requests), replace=False)
+    workload = convert(args.trace, args.first_row, args.requests)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(workload, stream)
+        stream.write("\n")
 
 
 if __name__ == "__main__":

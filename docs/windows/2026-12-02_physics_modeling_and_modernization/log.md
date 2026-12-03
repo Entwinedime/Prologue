@@ -99,3 +99,17 @@
 - **升级 [swarm-workflow.md](swarm-workflow.md) §4 为四层评判宪法**：① 顶层架构与物理/业务主线正确性 → ② 高门槛功能/支线/接口删减（坚决零历史兼容）→ ③ 底层代码精简度与清除防御噪音（残留冗余防御/样板膨胀列为反向硬阻塞）→ ④ 现代 C++23 / Python 3.11 设计美感与充足段落空行可读性；严禁把规划与审查异化为安全审计。
 - **重划全 `src/` 后续闭包并同步 [outline.md](outline.md)、[status.md](status.md) 与 `phases/`**：按无双轨依赖序重建为 **Phase 5（`verification/` + `example/` 清场重建）→ Phase 6（C++ 引擎/探针/共享层全量瘦身与 18 原语接缝）→ Phase 7A（Python 底座/平台/运行时与 SGLang 控制面重建）→ Phase 7B（SGLang 观察层 18 原语直出与采集配方重建）→ Phase 8（Host 编排、`--collect-gaps` 批量三档补采闭环、`host/performance/` 润色与 `docs/design/` 同步）**，大范围实证顺延为 **Phase 9**（停止屏障设于 Phase 8 PASS 之后）。
 - **保持独立规划纪律**：回滚按旧规程起草的 `phase5/plan.md` 初稿，后续每个 Phase 的详细 `plan.md` 均由短命规划 Agent 基于实时代码树独立起草。
+
+## 2026-12-03 — Phase 5 收官（PASS，首轮收敛）：验证层与公开示例四层清场重建
+
+**范围：** 完成按四层宪法与双独立 Gemini 规划/审查协议推进的 **Phase 5（`src/python/prologue/verification/` + `example/` + `src/python/prologue/host/cli/commands/verify.py`）**，零越界修改（详见 [phase5/plan.md](phase5/plan.md) 与 [phase5/reviews/review-r1.md](phase5/reviews/review-r1.md)）。
+
+**核心改动与四层瘦身总账：**
+- **体量腰斩再腰斩**：全闭包从 **66 生产文件 / 15,678 行**收口为扁平深模块化的 **12 生产文件 / 1,949 行**（含 `verification/tests.py` 共 13 文件 / 2,117 行，生产代码净减 **-87.6%**）；生产 `raise` 从 **434 → 22**（**-94.9%**），`isinstance(` 从 **60 → 2**（**-96.7%**），`type(...) is` 从 **49 → 0**（**-100%**）。
+- **整块清场与双主线重塑**：彻底删除 `verification/fixed/`（8 文件 / 2,418 行）、全部兄弟猜忌自审与影子模拟器、`scipy`/`sympy` LP 求解器（替换为 34 行纯标准库 O(V+E) 两遍拓扑钳位 `realize_clocks()`）、6 份历史 `example/` 实验脚手架以及 5 个废弃 `verify` 子命令；收敛为单阶段 `verify structure`（含 `--compare-only`）与 `verify autonomous`（含 `--sealed-prediction`、v2 `costs.json` 训练隔离及外推透传摘要），静态导入彻底切断对 `platforms/ascend/reference/`、`sglang/acquisition/reference.py` 与 `integrations/bindings.py` 的依赖，为 Phase 6 与 Phase 7A/7B 扫清全部上层羁绊。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p5-plan-a` || `p5-plan-b` → `p5-plan-merge`）→ GPT 实施 → 双独立 Gemini 审查（`p5-rev-a-r1` || `p5-rev-b-r1` → `p5-rev-merge-r1`）**首轮即一致裁决 PASS**（0 Must Fix，全部临时 `.a.md`/`.b.md` 草稿均已删除）；
+- 隔离容器（`--runtime runc --network none`）独立复核全部 5 项门禁全绿：`ruff check`（`py311`）0 告警、Python 3.11 / 3.12 兼容导入与 `verification/tests.py` 全通、离线与实时 Release C++ 引擎 TP2/PD/PP3 `verify structure` 全 `structure_matched`、Phase 1/2 封印与在线 `verify autonomous` 复核一致。
+
+**结论与交接：** Phase 5 显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 6（C++ 引擎、探针与共享层全量瘦身与现代提纯）**。
