@@ -143,3 +143,7 @@
 - 隔离容器（`--runtime runc --network none`）5 道门禁全绿：离线重建 `prologue-control`（Py 3.11.15）与三镜像隔离导入、`ruff check`（`py311`）0 告警、`compileall` 全通、`prologue.verification.tests` 8/8、Phase 3 真实数据离线回归 4/4、实时 CPU 控制面 `serve`（0 ns 回归 `52,369,057,121 ns`）与常驻 `--batch` 双轮会话全通。
 
 **结论与暂停屏障：** Phase 7A 显式提交并推送 `physics-modeling-and-modernization`。按用户指示在 Phase 7A 结束后暂停汇报，待放行后再启动 **Phase 7B**。
+
+## 2026-12-03 — 路线增补：插入 Phase 9 全仓库串行独立代码质量优化（≥3 轮，Impl=`gemini-4-carbon-high`）
+
+**改动：** 按用户指示在 Phase 8 与大范围实验验证之间插入 **Phase 9（[phase-9-repo-quality-polish.md](phases/phase-9-repo-quality-polish.md)）**，原大范围实证顺延为 **Phase 10（[phase-10-large-scale-validation.md](phases/phase-10-large-scale-validation.md)）**；同步更新 [outline.md](outline.md)、[status.md](status.md)、[swarm-workflow.md](swarm-workflow.md) 与 `phase9/iter-{1,2,3}/`、`phase10/` 执行目录。Phase 9 严格执行至少 3 轮串行独立的全局代码质量优化，作为 Phase 5–8 重构的收尾总结，沿用双独立 `gemini-4-neon-xhigh` + 仲裁的 Plan/Review 架构，**Step 3 实现改由 `gemini-4-carbon-high` 执行**（不使用 GPT）。当前仍保持暂停于 Phase 7B 之前，等待用户放行。

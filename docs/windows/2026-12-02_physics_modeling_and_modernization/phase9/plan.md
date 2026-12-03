@@ -1,8 +1,8 @@
-# Phase 9 详细执行计划 — 大范围实验验证与跨配置实证
+# Phase 9 详细执行索引 — 全仓库串行独立代码质量优化（≥3 轮，Phase 5–8 收尾总结）
 
-**状态**：待启动（位于停止屏障之后；须待 Phase 8 PASS 并获用户明确放行后再独立起草）
+**状态**：待启动（待 Phase 8 PASS 后按至少 3 轮串行推进：`iter-1/` → `iter-2/` → `iter-3/`，每轮独立规划、由 `gemini-4-carbon-high` 实施、双独立 Gemini 审查与仲裁并显式 `commit + push`）
 
-**定位**：全系统大范围真实长流、多维参数外推、跨模型/跨拓扑排序与全维度工程总账实证  
-**宏观指导输入**：[../phases/phase-9-large-scale-validation.md](../phases/phase-9-large-scale-validation.md)  
-**协作规程**：[../swarm-workflow.md](../swarm-workflow.md)  
-**审查归档目录**：`reviews/`
+**范围**：完整仓库（`src/` + `example/` + `CMakeLists.txt` + `docker/` + `docs/design/`）  
+**宏观指导输入**：[../phases/phase-9-repo-quality-polish.md](../phases/phase-9-repo-quality-polish.md)  
+**协作规程**：[../swarm-workflow.md](../swarm-workflow.md)（Phase 9 特例：Step 3 Impl 使用 `gemini-4-carbon-high`）  
+**轮次目录**：`iter-1/`、`iter-2/`、`iter-3/`（每轮独立 `plan.md` + `reviews/`），收官总账落盘 `summary.md`
