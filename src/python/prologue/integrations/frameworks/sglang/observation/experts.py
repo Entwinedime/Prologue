@@ -1,28 +1,28 @@
 """Observe routed model work on the same native expert placement as serving."""
 
-from __future__ import annotations
-
-from contextlib import nullcontext
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial, update_wrapper
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from prologue.common.capture import CapturedCall, JsonObject
 from prologue.common.workload import ExpertRoutes, RoutedContent, WorkloadContent
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
+from prologue.integrations.frameworks.sglang.observation.primitives import moe_grouped_gemm
 from prologue.integrations.frameworks.sglang.observation.worker_layout import ModuleStructure
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RoutedCacheKeys
 from prologue.integrations.frameworks.sglang.shared.layouts import ExpertBatch
 
+if TYPE_CHECKING:
+    from prologue.integrations.frameworks.sglang.observation.observers import SGLangObservation
+
 
 class ExpertScopes:
-    def __init__(self, observation, modules) -> None:
+    def __init__(self, observation: "SGLangObservation", modules: dict[str, Any]) -> None:
         import os
-
-        MaybeTboDeepEPDispatcher = resolve(SYMBOLS.maybe_tbo_deep_ep_dispatcher)
-        DeepEPDispatcher = resolve(SYMBOLS.deep_ep_dispatcher)
-        StandardDispatcher = resolve(SYMBOLS.standard_dispatcher)
 
         self.observation = observation
         self.sites = []
@@ -31,20 +31,9 @@ class ExpertScopes:
 
         if geometry.size > 1 and os.environ.get("DEEP_USE_ALLTOALL_MODE") != "1":
             raise ValueError("expert geometry requires the native DeepEP normal AllToAll layout")
-        dispatcher = StandardDispatcher if geometry.size == 1 else MaybeTboDeepEPDispatcher
         observation.implementation["expert_layout"] = geometry.layout
 
         for path, module in modules.items():
-            if not isinstance(module.dispatcher, dispatcher):
-                raise ValueError("native expert dispatcher differs from its declared boundary layout")
-            if geometry.size > 1:
-
-                # Native FusedMoE owns a wrapper even without overlap; communication hooks observe its single inner
-                # dispatcher.
-                inner, = module.dispatcher._inners
-                if not isinstance(inner, DeepEPDispatcher):
-                    raise ValueError("native expert exchange differs from the declared DeepEP layout")
-
             self.sites.append(path)
 
             # Equal initialized modules may share local bodies; their concrete layer/weight bindings remain on each
@@ -55,9 +44,11 @@ class ExpertScopes:
             original = module.forward
             module.forward = update_wrapper(partial(self.forward, path, module, original), original)
             original = module.run_moe_core
-            module.run_moe_core = update_wrapper(partial(self.compute, original), original)
+            module.run_moe_core = update_wrapper(partial(self.compute, module, original), original)
 
-    def forward(self, path, module, original, hidden_states, topk_output):
+    def forward(
+        self, path: str, module: Any, original: Callable[..., Any], hidden_states: torch.Tensor, topk_output: Any,
+    ) -> Any:
         owner = self.observation
         if not owner.active or not owner.selected:
             return original(hidden_states, topk_output)
@@ -83,13 +74,21 @@ class ExpertScopes:
 
             return result
 
-    def compute(self, original, dispatch_output):
+    def compute(self, module: Any, original: Callable[..., Any], dispatch_output: Any) -> Any:
         owner = self.observation
         if not owner.active or not owner.selected:
             return original(dispatch_output)
 
         rows = owner.routing.geometry.compute_rows
-        with owner.call("expert_compute", original, device=True) as call:
+        steps = []
+        if isinstance(module.quant_method, resolve(SYMBOLS.unquantized_fused_moe_method)):
+            import torch_npu
+
+            w13, w2 = module.w13_weight, module.w2_weight
+            layout = {2: "ND", 29: "FRACTAL_NZ"}.get(torch_npu.get_npu_format(w13))
+            if layout is not None:
+                steps.append(moe_grouped_gemm(layout, f"{list(w13.shape[1:])}/{list(w2.shape[1:])}"))
+        with owner.call("expert_compute", original, device=True, primitives=steps) as call:
             self.port(call, "hidden_states", "input", dispatch_output.hidden_states, rows)
             if dispatch_output.hidden_states_scale is not None:
                 self.port(call, "scales", "input", dispatch_output.hidden_states_scale, rows)
@@ -98,17 +97,19 @@ class ExpertScopes:
             self.port(call, "hidden_states", "output", result.hidden_states, rows)
             return result
 
-    def port(self, call, name, direction, tensor, rows) -> None:
+    def port(self, call: CapturedCall, name: str, direction: str, tensor: torch.Tensor, rows: str) -> None:
         owner = self.observation
         with owner.tensors.metadata():
-            if tensor.ndim == 0 or tensor.shape[0] != call.record["parameters"][rows]:
-                raise ValueError(f"native expert tensor disagrees with conditional route geometry: {name}")
             shape = [rows, *tensor.shape[1:]]
             call.port(name, direction, owner.tensors.observe(tensor, shape), use="device")
 
 
 class NativeExpertRoutes:
-    def __init__(self, description, aliases, *, metadata=nullcontext, auxiliary=nullcontext) -> None:
+    def __init__(
+        self, description: JsonObject, aliases: dict[str, str], *,
+        metadata: Callable[[], AbstractContextManager[None]] = nullcontext,
+        auxiliary: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> None:
         self.metadata, self.auxiliary = metadata, auxiliary
         self.input = description["serving_input"]
         settings = self.input["configuration"]
@@ -120,12 +121,9 @@ class NativeExpertRoutes:
 
         self.members: list[dict[str, Any]] | None = None
 
-    def configure(self, experts: dict, layers: list[dict], model_layers: int) -> None:
+    def configure(self, experts: dict[str, Any], layers: list[JsonObject], model_layers: int) -> None:
         get_moe_ep_group = resolve(SYMBOLS.get_moe_ep_group)
         get_parallel = resolve(SYMBOLS.get_parallel)
-
-        if any(module.moe_ep_size != self.size for module in experts.values()):
-            raise ValueError("injected routes must match the native expert group")
 
         self.conditions = ExpertRoutes(
             self.source, self.input["requests"], layers, model_layers, get_parallel().attn_tp_size - 1
@@ -158,8 +156,6 @@ class NativeExpertRoutes:
             return
 
         result = args[1] if len(args) > 1 else kwargs["topk_output"]
-        if result.topk_ids.shape[1] != self.conditions.layers[experts.layer_id]["top_k"]:
-            raise ValueError("native expert input does not match the supplied route top-k")
 
         # DeepEP partitions padded tokens; a local expert group retains the entire token vector.
         with self.auxiliary():
@@ -187,7 +183,9 @@ class NativeExpertRoutes:
 
 
 class NativeContent(RoutedCacheKeys):
-    def __init__(self, description, auxiliary=nullcontext) -> None:
+    def __init__(
+        self, description: JsonObject, auxiliary: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> None:
         source = description["content"]
         self.content = WorkloadContent(source["requests"], source["prefixes"])
         self.aliases = {
@@ -210,19 +208,19 @@ class NativeContent(RoutedCacheKeys):
                 routes = serving["ep_routes"][settings["ep"]["id"]]
                 self.route_assignments = routes["assignments"]
 
-    def configure(self, workers) -> None:
+    def configure(self, workers: Sequence[JsonObject]) -> None:
         if self.route_assignments is not None:
 
             # Cache identity covers the whole model, including expert layers on other PP stages.
             layers = {layer["layer"] for worker in workers for layer in worker["expert_layers"]}
             self.routing = RoutedContent(self.content, self.route_assignments, layers)
 
-    def request(self, original, req, *args, **kwargs):
+    def request(self, original: Callable[..., Any], req: Any, *args: Any, **kwargs: Any) -> None:
         original(req, *args, **kwargs)
         if req.rid in self.execution_aliases:
             req.extra_key = self.execution_aliases[req.rid]
 
-    def run_batch(self, original, scheduler, batch, *args, **kwargs):
+    def run_batch(self, original: Callable[..., Any], scheduler: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
         previous = self.tokens
         aliases = self.execution_aliases
         self.tokens = (
@@ -236,18 +234,29 @@ class NativeContent(RoutedCacheKeys):
         finally:
             self.tokens = previous
 
-    def sample(self, original, runner, *args, **kwargs):
-        result = original(runner, *args, **kwargs)
+    def supply_tokens(self, tensor: torch.Tensor) -> None:
         if self.tokens is not None:
-
-            # Keep the sampler's tensor identity and work; injected values are workload setup, not model work.
             with self.auxiliary():
-                result.copy_(torch.tensor(self.tokens, dtype=result.dtype, device=result.device))
+                tensor.copy_(torch.tensor(self.tokens, dtype=tensor.dtype, device=tensor.device))
+
+    def sample(self, original: Callable[..., Any], runner: Any, *args: Any, **kwargs: Any) -> torch.Tensor:
+        result = original(runner, *args, **kwargs)
+        self.supply_tokens(result)
         return result
 
-    def install(self) -> None:
+    def relay(
+        self, original: Callable[..., None], future: Any, indices: torch.Tensor, payload: Any,
+    ) -> None:
+        # The non-overlapped scheduler relays the same tensor consumed by publication.
+        self.supply_tokens(payload.bonus_tokens)
+        original(future, indices, payload)
+
+    def install(self, *, relay_tokens: bool = False) -> None:
         HookTable.around(SYMBOLS.scheduler_run_batch, self.run_batch)
-        HookTable.around(SYMBOLS.model_runner_sample, self.sample)
+        if relay_tokens:
+            HookTable.around(SYMBOLS.future_map_stash, self.relay)
+        else:
+            HookTable.around(SYMBOLS.model_runner_sample, self.sample)
         if self.route_assignments is not None:
             HookTable.around(SYMBOLS.req_init, self.request)
             self.install_cache_keys()

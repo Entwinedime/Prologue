@@ -6,7 +6,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -549,3 +549,14 @@ class AscendProfiling:
             "torch_npu.profiler._ExperimentalConfig.__init__": cls.configuration,
             "torch_npu.profiler.tensorboard_trace_handler": cls.handler,
         }
+
+
+def scoped_profile(root: Path, rank: int) -> AbstractContextManager[Any]:
+    import torch_npu.profiler as sdk
+
+    return sdk.profile(
+        activities=[sdk.ProfilerActivity.CPU, sdk.ProfilerActivity.NPU],
+        on_trace_ready=sdk.tensorboard_trace_handler(str(root / "native" / f"rank-{rank}"), analyse_flag=False),
+        experimental_config=sdk._ExperimentalConfig(profiler_level=sdk.ProfilerLevel.Level1,
+                                                    aic_metrics=sdk.AiCMetrics.AiCoreNone),
+    )

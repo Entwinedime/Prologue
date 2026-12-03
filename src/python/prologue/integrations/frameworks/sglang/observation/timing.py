@@ -1,37 +1,47 @@
 """Observe host-only services, requests and completed token publications."""
 
-from __future__ import annotations
-
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, update_wrapper
-from inspect import signature
+from inspect import Signature, signature
 from pathlib import Path
 from threading import get_native_id
-from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
+from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns, process_time_ns, thread_time_ns
+from typing import TYPE_CHECKING, Any
 
+from prologue.common.capture import JsonObject
 from prologue.common.io import write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.communications import (
+    CollectiveOperand,
     DeviceCollectiveCuts,
 )
 from prologue.integrations.frameworks.sglang.observation.experts import NativeContent, NativeExpertRoutes
 from prologue.integrations.frameworks.sglang.observation.kv_scopes import NativeKvScopes
 from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
 from prologue.integrations.frameworks.sglang.observation.pipeline import HostPipelineScopes
-from prologue.integrations.frameworks.sglang.observation.probes.batch_timing import BatchTiming
 from prologue.integrations.frameworks.sglang.observation.serving import ReceiverTableCopies, ServingCuts
 from prologue.integrations.frameworks.sglang.observation.window import ObservationWindow
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls
-from prologue.integrations.frameworks.sglang.shared.calls import native_implementation
+from prologue.integrations.frameworks.sglang.shared.calls import ActionCall, CallFrame, native_implementation
 from prologue.integrations.frameworks.sglang.shared.configuration import ParallelGroups
 from prologue.integrations.frameworks.sglang.shared.transport import MetadataTransfers, PipelineABI
+from prologue.integrations.platforms.ascend.runtime.profiling import (
+    AscendHostProfile,
+    AscendLightweightProfile,
+    AscendSpecializations,
+)
 from prologue.integrations.runtimes.pytorch.capture import CpuProtocol
+
+if TYPE_CHECKING:
+    import torch
+    import torch.distributed as distributed
 
 
 class NativeHostSamples(ServingCuts):
-    def __init__(self, aliases, description, host_profile):
+    def __init__(self, aliases: dict[str, str], description: JsonObject, host_profile: type[AscendHostProfile]) -> None:
         super().__init__(aliases, description["mode"])
         self.rank_offset = description["rank_offset"]
         self.ep_size = description["ep_size"]
@@ -56,7 +66,7 @@ class NativeHostSamples(ServingCuts):
             )
             self.pipeline = HostPipelineScopes(self)
 
-    def start(self, scheduler, rank, directory):
+    def start(self, scheduler: Any, rank: int, directory: Path) -> None:
         self.scheduler = scheduler
         self.rank = rank
         self.groups = ParallelGroups()
@@ -68,7 +78,7 @@ class NativeHostSamples(ServingCuts):
 
     @staticmethod
     @contextmanager
-    def protocol_service(interval):
+    def protocol_service(interval: dict[str, int]) -> Iterator[None]:
         interval["begin_raw_ns"] = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         try:
             yield
@@ -77,9 +87,10 @@ class NativeHostSamples(ServingCuts):
 
     @contextmanager
     def scope(
-        self, role, site, implementation, *, work=None, condition=None, parameters=None, bindings=None,
-        dimensions=None, entered=None,
-    ):
+        self, role: str, site: str, implementation: str, *, work: JsonObject | None = None,
+        condition: JsonObject | None = None, parameters: dict[str, int] | None = None,
+        bindings: JsonObject | None = None, dimensions: dict[str, int] | None = None, entered: int | None = None,
+    ) -> Iterator[JsonObject]:
         observed_begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if entered is None else entered
         occurrence = {
             "id": len(self.scopes), "parent": self.parent.get(), "role": role, "site": site,
@@ -106,7 +117,7 @@ class NativeHostSamples(ServingCuts):
             self.parent.reset(previous)
             self.record_auxiliary(observed_begin, occurrence)
 
-    def record_auxiliary(self, entered, occurrence=None):
+    def record_auxiliary(self, entered: int, occurrence: JsonObject | None = None) -> None:
         if occurrence is None:
             self.auxiliary_intervals.append([get_native_id(), entered, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
             return
@@ -115,16 +126,20 @@ class NativeHostSamples(ServingCuts):
         self.auxiliary_intervals.append([thread, entered, native_begin])
         self.auxiliary_intervals.append([thread, native_end, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
 
-    def native_call(self, role, original, *, implementation=None, **facts):
+    def native_call(
+        self, role: str, original: Callable[..., Any], *, implementation: str | None = None, **facts: Any,
+    ) -> AbstractContextManager[JsonObject]:
         implementation = implementation or native_implementation(original)
         return self.scope(role, original.__qualname__, implementation, **facts)
 
     @property
-    def collective_at_root(self):
+    def collective_at_root(self) -> bool:
         return self.parent.get() == 0
 
     @contextmanager
-    def local_exchange(self, operation, source, _outputs):
+    def local_exchange(
+        self, operation: str, source: "torch.Tensor", _outputs: Sequence["torch.Tensor"],
+    ) -> Iterator[None]:
         owner = self.parent.get()
         if self.enabled and owner:
             stamp = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
@@ -135,7 +150,10 @@ class NativeHostSamples(ServingCuts):
                 })
         yield
 
-    def observe_exchange(self, original, role, group, root_rank, operand, run, *, entered=None):
+    def observe_exchange(
+        self, original: Callable[..., Any], role: str, group: "distributed.ProcessGroup", root_rank: int | None,
+        operand: CollectiveOperand, run: Callable[[], Any], *, entered: int | None = None,
+    ) -> Any:
         work, parameters, bindings = None, None, None
         if operand is not None and operand.output is None:
             parameters = PipelineABI.tensor_parameters(operand.tensor)
@@ -150,40 +168,42 @@ class NativeHostSamples(ServingCuts):
         ) as scope:
             return self.timed_call(scope, run)
 
-    def observe_expert_exchange(self, original, dispatcher, *args, **kwargs):
+    def observe_expert_exchange(self, original: Callable[..., Any], dispatcher: Any, *args: Any, **kwargs: Any) -> Any:
         if not self.enabled:
             return original(dispatcher, *args, **kwargs)
         with self.native_call("communication", original) as scope:
             return self.timed_call(scope, original, dispatcher, *args, **kwargs)
 
-    def collective(self, original, boundary, arguments):
+    def collective(self, original: Callable[..., Any], boundary: ActionCall, arguments: dict[str, Any]) -> Any:
         role = boundary.condition["collective"]["group"]
         with self.native_call(boundary.operation, original, work=boundary.work, condition=boundary.condition) as scope:
             scope["group"] = self.collective_groups[role]
             scope["parameters"] = boundary.parameters
             return self.timed_call(scope, original, **arguments)
 
-    def enclosing(self, frame):
+    def enclosing(self, frame: CallFrame) -> AbstractContextManager[JsonObject] | AbstractContextManager[None]:
         entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         call = self.native_call("invocation", frame.original, work=frame.work, parameters=dict(frame.parameters),
                                 entered=entered)
         table = self.receiver_rows(frame)
-        return call if table is None else self.receiver_invocation(call, table, frame.inputs)
+        return call if table is None else self.receiver_invocation(call, table)
 
     @contextmanager
-    def receiver_invocation(self, call, table, batch):
-        with call:
-            with table:
-                yield
-            with self.receiver_metadata():
-                table.readback(batch.out_cache_loc)
+    def receiver_invocation(
+        self, call: AbstractContextManager[JsonObject], table: ReceiverTableCopies,
+    ) -> Iterator[None]:
+        with call, table:
+            yield
 
-    def receiver_row(self, operation, args, kwargs, work, parameters, _position):
+    def receiver_row(
+        self, operation: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any], work: JsonObject,
+        parameters: dict[str, int], _position: int,
+    ) -> Any:
         with self.scope(*ReceiverTableCopies.cut, work=work, parameters=parameters) as scope:
             return self.timed_call(scope, operation, *args, **kwargs)
 
     @contextmanager
-    def fragment(self, frame):
+    def fragment(self, frame: CallFrame) -> Iterator[None]:
         entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         with self.native_call(
             "segment", frame.original, parameters=dict(frame.parameters), entered=entered
@@ -193,7 +213,7 @@ class NativeHostSamples(ServingCuts):
         occurrence["work"]["continuation"] = frame.continuation
 
     @contextmanager
-    def boundary(self, original, boundary):
+    def boundary(self, original: Callable[..., Any], boundary: ActionCall) -> Iterator[None]:
         with self.native_call(boundary.operation, original, work=boundary.work,
                               condition=boundary.condition, implementation=boundary.implementation) as occurrence:
             yield
@@ -201,11 +221,13 @@ class NativeHostSamples(ServingCuts):
         occurrence["parameters"] = boundary.parameters
 
     @contextmanager
-    def read_boundary(self, kind, original, work, condition):
+    def read_boundary(
+        self, kind: str, original: Callable[..., Any], work: JsonObject, condition: JsonObject,
+    ) -> Iterator[JsonObject]:
         with self.native_call("query", original, work=work, condition=condition) as occurrence:
             yield {"native_read": original, "scope": occurrence}
 
-    def native_read(self, query, original, *args, **kwargs):
+    def native_read(self, query: JsonObject | None, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if query is None or query["native_read"] is not original:
             return original(*args, **kwargs)
 
@@ -215,23 +237,23 @@ class NativeHostSamples(ServingCuts):
         return self.timed_call(occurrence, original, *args, **kwargs)
 
     @staticmethod
-    def timed_call(occurrence, original, *args, **kwargs):
+    def timed_call(occurrence: JsonObject, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         result = original(*args, **kwargs)
         occurrence["raw_interval"] = [begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)]
         return result
 
-    def load_model(self, original, runner):
+    def load_model(self, original: Callable[..., Any], runner: Any) -> Any:
         result = original(runner)
         self.attach_model(runner.model)
         return result
 
-    def attach_model(self, model):
+    def attach_model(self, model: Any) -> None:
         modules = dict(model.named_modules())
         for site, role in ModelScopes.selected(modules).items():
             self.attach(site, role, modules[site])
 
-    def attach(self, site, role, module, method="forward"):
+    def attach(self, site: str, role: str, module: Any, method: str = "forward") -> None:
         original = getattr(module, method)
         identity = type(module) if method == "forward" else original
         implementation = f"{identity.__module__}.{identity.__qualname__}"
@@ -239,12 +261,15 @@ class NativeHostSamples(ServingCuts):
         wrapped = partial(self.module, role, site, implementation, body, original)
         setattr(module, method, update_wrapper(wrapped, original))
 
-    def observe_expert_layers(self, experts):
+    def observe_expert_layers(self, experts: dict[str, Any]) -> None:
         for site, module in experts.items():
             self.attach(site, "experts", module)
             self.attach(module.run_moe_core.__qualname__, "expert_compute", module, "run_moe_core")
 
-    def module(self, role, site, implementation, body_signature, original, *args, **kwargs):
+    def module(
+        self, role: str, site: str, implementation: str, body_signature: Signature, original: Callable[..., Any],
+        *args: Any, **kwargs: Any,
+    ) -> Any:
         if not self.enabled:
             return original(*args, **kwargs)
 
@@ -258,7 +283,7 @@ class NativeHostSamples(ServingCuts):
         with self.scope(role, site, implementation, dimensions=dimensions, entered=enter_ns) as scope:
             return self.timed_call(scope, original, *args, **kwargs)
 
-    def run_batch(self, original, scheduler, batch, *args, **kwargs):
+    def run_batch(self, original: Callable[..., Any], scheduler: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         work = self.batch_work(batch)
         members = work["members"]
@@ -276,19 +301,19 @@ class NativeHostSamples(ServingCuts):
             scope["slot_operands"] = accesses.bindings(self.aliases)
             return result
 
-    def forward(self, original, runner, batch, *args, **kwargs):
+    def forward(self, original: Callable[..., Any], runner: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         dimensions = BatchTensors.input_dimensions(batch.input_ids.numel(), batch.batch_size)
         with self.native_call("model", original, dimensions=dimensions, entered=enter_ns) as scope:
             return self.timed_call(scope, original, runner, batch, *args, **kwargs)
 
-    def sample(self, original, runner, *args, **kwargs):
+    def sample(self, original: Callable[..., Any], runner: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         with self.native_call("sample", original, entered=enter_ns) as scope:
             return self.timed_call(scope, original, runner, *args, **kwargs)
 
     @contextmanager
-    def auxiliary(self):
+    def auxiliary(self) -> Iterator[None]:
         if not self.enabled:
             yield
             return
@@ -298,7 +323,7 @@ class NativeHostSamples(ServingCuts):
         finally:
             self.auxiliary_intervals.append([get_native_id(), begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
 
-    def install(self, device_api):
+    def install(self, device_api: str) -> None:
         if self.protocol is not None:
             MetadataTransfers(self, self.protocol).install()
         HookTable.around(SYMBOLS.model_runner_load_model, self.load_model)
@@ -311,7 +336,7 @@ class NativeHostSamples(ServingCuts):
         if self.pipeline is not None:
             self.pipeline.install(device_api)
 
-    def document(self):
+    def document(self) -> JsonObject:
         document = {
             "clock": "monotonic_raw_ns", "scopes": self.scopes,
             "auxiliary_intervals": self.auxiliary_intervals, "timing": self.profile.finish(),
@@ -323,7 +348,7 @@ class NativeHostSamples(ServingCuts):
         return document
 
 
-def received_requests(messages):
+def received_requests(messages: Iterable[Any] | None) -> Iterator[Any]:
     batch_type = resolve(SYMBOLS.batch_tokenized_generate_req_input)
     request_type = resolve(SYMBOLS.tokenized_generate_req_input)
     for message in messages or ():
@@ -343,14 +368,14 @@ class RequestTiming:
     def reset(self) -> None:
         self.requests = {native: {"id": identity} for native, identity in self.aliases.items()}
 
-    def document(self) -> list[dict]:
+    def document(self) -> list[JsonObject]:
         return [row for row in self.requests.values() if len(row) > 1]
 
     def install(self) -> None:
         HookTable.around(SYMBOLS.pull_raw_reqs, self.receive)
         HookTable.around(SYMBOLS.sender_wrapper_send_output, self.publish)
 
-    def receive(self, original, receiver):
+    def receive(self, original: Callable[..., Any], receiver: Any) -> Any:
         messages = original(receiver)
         if not messages or receiver.ps.pp_rank != 0:
             return messages
@@ -360,7 +385,7 @@ class RequestTiming:
                 self.requests[request.rid].setdefault("ingress_raw_ns", received_ns)
         return messages
 
-    def publish(self, original, sender, output, *args, **kwargs):
+    def publish(self, original: Callable[..., Any], sender: Any, output: Any, *args: Any, **kwargs: Any) -> Any:
         BatchTokenIDOutput = resolve(SYMBOLS.batch_token_id_output)
 
         result = original(sender, output, *args, **kwargs)
@@ -385,8 +410,10 @@ class RequestTiming:
 
 class NativeTiming:
     def __init__(
-        self, description, *, host_profile=None, specializations=None, attention=None, lightweight_profile=None,
-    ):
+        self, description: JsonObject, *, host_profile: type[AscendHostProfile] | None = None,
+        specializations: AscendSpecializations | None = None,
+        lightweight_profile: type[AscendLightweightProfile] | None = None,
+    ) -> None:
         self.directory = Path(description["instance_directory"]) / "timing"
         self.rank_offset = description["rank_offset"]
         self.pipeline_stages = description["pp_size"]
@@ -394,15 +421,14 @@ class NativeTiming:
         self.content = NativeContent(description)
         self.host = None
         self.lightweight_profile = lightweight_profile
-        self.attention = attention(self.window, description) if attention else None
-        self.batch_timing = BatchTiming(self.window, self.content.aliases) if description["batch_timing"] else None
+        self.batch_timing = BatchTiming(self.window, self.content.aliases) if lightweight_profile else None
         self.routing = None
-        self.requests = RequestTiming(self.content.aliases) if self.attention is None else None
+        self.requests = RequestTiming(self.content.aliases)
 
         if host_profile is not None:
             self.host = NativeHostSamples(self.content.aliases, description, host_profile)
             self.content.auxiliary = self.host.auxiliary
-        elif self.attention is None:
+        else:
             self.specializations = specializations
 
         if "ep" in description["serving_input"]["configuration"]:
@@ -411,7 +437,7 @@ class NativeTiming:
                 description, self.content.execution_aliases, metadata=auxiliary, auxiliary=auxiliary
             )
 
-    def load_routed_model(self, original, runner):
+    def load_routed_model(self, original: Callable[..., Any], runner: Any) -> Any:
         result = original(runner)
         experts, layers = ModelScopes.expert_structure(dict(runner.model.named_modules()))
         self.routing.configure(experts, layers, runner.model_config.hf_config.num_hidden_layers)
@@ -433,17 +459,17 @@ class NativeTiming:
 
         return result
 
-    def rank(self, scheduler):
+    def rank(self, scheduler: Any) -> int:
         coordinates = scheduler.ps
         return self.rank_offset + coordinates.pp_rank * coordinates.tp_size + coordinates.tp_rank
 
-    def request(self, original, scheduler, request):
+    def request(self, original: Callable[..., Any], scheduler: Any, request: Any) -> Any:
         self.window.begin(request.rid)
         if self.host is not None and request.rid in self.window.requests["source"]:
             self.host.enabled = True
         return original(scheduler, request)
 
-    def flush(self, original, scheduler, empty_cache=True):
+    def flush(self, original: Callable[..., Any], scheduler: Any, empty_cache: bool = True) -> Any:
         result = original(scheduler, empty_cache=False)
         if not result or not self.window.drained:
             return result
@@ -454,18 +480,16 @@ class NativeTiming:
             directory.mkdir(parents=True)
             if self.host is not None:
                 self.host.start(scheduler, rank, directory)
-            elif self.attention is None:
+            else:
                 self.specializations.start()
                 if self.lightweight_profile is not None:
                     self.performance = self.lightweight_profile(directory)
                     self.performance.start()
         elif self.window.phase == "source":
-            probe = self.host or self.attention
-            if probe is not None:
-                record = probe.document()
-                if self.host is not None:
-                    record["requests"] = self.requests.document()
-                    record["specialization_loads"] = record["timing"]["specialization_loads"]
+            if self.host is not None:
+                record = self.host.document()
+                record["requests"] = self.requests.document()
+                record["specialization_loads"] = record["timing"]["specialization_loads"]
             else:
                 requests = self.requests.document()
                 record = {"requests": requests, "specialization_loads": self.specializations.finish()}
@@ -479,7 +503,7 @@ class NativeTiming:
         self.window.prepared_phase = self.window.phase
         return result
 
-    def idle(self, original, scheduler):
+    def idle(self, original: Callable[..., Any], scheduler: Any) -> Any:
         if scheduler.is_fully_idle() and not PipelineABI.pending_model_sends(scheduler):
             rank = self.rank(scheduler)
             self.window.group_idle(rank)
@@ -491,15 +515,12 @@ class NativeTiming:
                 self.window.complete(rank, scheduler.idle_sleeper is not None)
         return original(scheduler)
 
-    def install(self, device_api):
+    def install(self, device_api: str) -> None:
         if self.host is not None:
             self.host.install(device_api)
-        elif self.attention is not None:
-            self.attention.install()
-        if self.requests is not None:
-            self.requests.install()
+        self.requests.install()
 
-        self.content.install()
+        self.content.install(relay_tokens=self.host is None)
         if self.batch_timing is not None:
             self.batch_timing.install()
         if self.routing is not None:
@@ -509,3 +530,67 @@ class NativeTiming:
         HookTable.around(SYMBOLS.scheduler_handle_generate_request, self.request)
         HookTable.around(SYMBOLS.scheduler_flush_cache, self.flush)
         HookTable.around(SYMBOLS.scheduler_on_idle, self.idle)
+
+
+class BatchTiming:
+    def __init__(self, window: ObservationWindow, aliases: dict[str, str]) -> None:
+        self.window = window
+        self.aliases = aliases
+        self.calls = []
+
+    @property
+    def active(self) -> bool:
+        return self.window.phase == "source" and not self.window.drained
+
+    def work(self, batch: Any) -> JsonObject | None:
+        if batch is None or not batch.reqs:
+            return None
+
+        members = BatchTensors.members(batch)
+        for member in members:
+            member["id"] = self.aliases[member["id"]]
+            del member["slot"]
+        return {"phase": BatchTensors.phase(batch), "members": members}
+
+    @staticmethod
+    def measure(original: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, dict[str, int]]:
+        begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        process_begin = process_time_ns()
+        thread_begin = thread_time_ns()
+        result = original(*args, **kwargs)
+        thread_cpu = thread_time_ns() - thread_begin
+        process_cpu = process_time_ns() - process_begin
+        return result, {
+            "begin_raw_ns": begin, "end_raw_ns": clock_gettime_ns(CLOCK_MONOTONIC_RAW),
+            "thread_cpu_ns": thread_cpu, "process_cpu_ns": process_cpu,
+        }
+
+    def select(self, original: Callable[..., Any], scheduler: Any) -> Any:
+        if not self.active:
+            return original(scheduler)
+
+        batch, timing = self.measure(original, scheduler)
+        self.calls.append({"call": "select", **timing, "work": self.work(batch)})
+        return batch
+
+    def invoke(
+        self, call: str, original: Callable[..., Any], scheduler: Any, batch: Any, *args: Any, **kwargs: Any,
+    ) -> Any:
+        if not self.active:
+            return original(scheduler, batch, *args, **kwargs)
+
+        # Result processing can release native slots. Identify the batch before starting the clock.
+        work = self.work(batch)
+        result, timing = self.measure(original, scheduler, batch, *args, **kwargs)
+        self.calls.append({"call": call, **timing, "work": work})
+        return result
+
+    def install(self) -> None:
+        HookTable.group({
+            SYMBOLS.scheduler_get_next_batch_to_run: self.select,
+            SYMBOLS.scheduler_run_batch: partial(self.invoke, "run_batch"),
+            SYMBOLS.scheduler_process_batch_result: partial(self.invoke, "process_result"),
+        }).install()
+
+    def document(self) -> JsonObject:
+        return {"clock": "monotonic_raw_ns", "calls": self.calls}

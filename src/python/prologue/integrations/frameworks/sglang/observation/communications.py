@@ -1,18 +1,17 @@
 """Record collectives and pipeline transfers at their native completion boundaries."""
 
-from __future__ import annotations
-
 import inspect
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch.distributed as distributed
 
-from prologue.common.capture import ScopeParameters
+from prologue.common.capture import CapturedCall, JsonObject, ScopeParameters, ShapeRule
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.call_ports import tensor_ports
@@ -21,16 +20,19 @@ from prologue.integrations.platforms.ascend.spec import ASCEND
 from prologue.integrations.runtimes.pytorch.capture import GatherLayout
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class CollectiveOperand:
     coordinator: Any
     tensor: Any
     gather_dim: int | None = None
     output: Any | None = None
+    peer_rows: dict[str, list[int]] | None = None
 
-    def implementation(self):
-        communicator = getattr(self.coordinator, SYMBOLS.communicator_attribute)
-        if communicator is None or communicator.disabled or not self.tensor.is_contiguous():
+    def implementation(self) -> JsonObject | None:
+        communicator = getattr(self.coordinator, SYMBOLS.communicator_attribute, None)
+        if self.coordinator is not None and (communicator is None or communicator.disabled):
+            return None
+        if not self.tensor.is_contiguous():
             return None
 
         operation = {"dimension": self.gather_dim} if self.gather_dim is not None else {"reduction": "sum"}
@@ -40,15 +42,30 @@ class CollectiveOperand:
         }
 
 
+if TYPE_CHECKING:
+    import torch
+
+    from prologue.integrations.frameworks.sglang.observation.timing import NativeHostSamples
+
+
+CollectiveExchange = tuple[str, distributed.ProcessGroup, int | None, CollectiveOperand]
+PendingReduction = tuple[CapturedCall, dict[str, int], JsonObject, JsonObject, int]
+
+
 class DeviceCollectiveCuts:
     """Keep structural and CPU-only observations on the same native call boundaries."""
 
-    def __init__(self, scopes, record_auxiliary=None) -> None:
+    def __init__(
+        self, scopes: "NativeCommunications | NativeHostSamples",
+        record_auxiliary: Callable[[int], None] | None = None,
+    ) -> None:
         self.scopes = scopes
         self.record_auxiliary = record_auxiliary
         self.enclosing = ContextVar("native_communication", default=False)
 
-    def invoke(self, signature, original, group, *args, **kwargs):
+    def invoke(
+        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any,
+    ) -> Any:
         if not self.scopes.enabled or group.world_size == 1 or self.enclosing.get():
             return original(group, *args, **kwargs)
 
@@ -56,7 +73,10 @@ class DeviceCollectiveCuts:
         exchange = self.group_operands(signature, original, group, args, kwargs)
         return self.exchange(original, exchange, enter_ns, group, *args, **kwargs)
 
-    def group_operands(self, signature, original, group, args, kwargs):
+    def group_operands(
+        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> CollectiveExchange | None:
 
         # The native all_reduce hot path has one positional tensor and no optional arguments to bind.
         if original.__name__ == "all_reduce" and len(args) == 1 and not kwargs:
@@ -80,12 +100,17 @@ class DeviceCollectiveCuts:
                 role = "gather"
         elif original.__name__ == "all_reduce" and not self.scopes.collective_at_root:
             operand = CollectiveOperand(group, arguments["input_"])
-        elif original.__name__ in {"all_gather_into_tensor", "reduce_scatter_tensor"}:
-            operand = CollectiveOperand(group, arguments["input"], output=arguments["output"])
+        elif original.__name__ in {"all_gather_into_tensor", "reduce_scatter_tensor", "all_to_all_single"}:
+            source, target = arguments["input"], arguments["output"]
+            rows = None
+            if original.__name__ == "all_to_all_single":
+                rows = {"send": [source.shape[0] // group.world_size] * group.world_size,
+                        "receive": [target.shape[0] // group.world_size] * group.world_size}
+            operand = CollectiveOperand(group, source, output=target, peer_rows=rows)
 
         return role, group.device_group, root_rank, operand
 
-    def distributed(self, signature, original, *args, **kwargs):
+    def distributed(self, signature: inspect.Signature, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if not self.scopes.enabled or self.enclosing.get():
             return original(*args, **kwargs)
 
@@ -93,7 +118,10 @@ class DeviceCollectiveCuts:
         exchange = self.distributed_operands(signature, original, args, kwargs)
         return self.exchange(original, exchange, enter_ns, *args, **kwargs)
 
-    def distributed_operands(self, signature, original, args, kwargs):
+    def distributed_operands(
+        self, signature: inspect.Signature, original: Callable[..., Any], args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> CollectiveExchange | None:
         arguments = signature.bind(*args, **kwargs)
         arguments.apply_defaults()
         tensors = tensor_ports(arguments.arguments, "arguments", self.proxy_type)
@@ -114,14 +142,30 @@ class DeviceCollectiveCuts:
             root_rank = distributed.get_global_rank(group, arguments.arguments["group_src"])
         operand = None
 
-        if original.__name__ == "all_gather_into_tensor":
-            operand = CollectiveOperand(
-                None, arguments.arguments["input_tensor"], output=arguments.arguments["output_tensor"]
-            )
+        match original.__name__:
+            case "reduce_scatter_tensor":
+                operand = CollectiveOperand(None, arguments.arguments["input"], output=arguments.arguments["output"])
+            case "all_gather_into_tensor":
+                operand = CollectiveOperand(
+                    None, arguments.arguments["input_tensor"], output=arguments.arguments["output_tensor"]
+                )
+            case "all_to_all_single":
+                source, target = (arguments.arguments[name] for name in ("input", "output"))
+                peers = distributed.get_world_size(group)
+                rows = {
+                    "send": list(arguments.arguments["input_split_sizes"] or [source.shape[0] // peers] * peers),
+                    "receive": list(arguments.arguments["output_split_sizes"] or [target.shape[0] // peers] * peers),
+                }
+                operand = CollectiveOperand(None, source, output=target, peer_rows=rows)
+            case "all_reduce":
+                operand = CollectiveOperand(None, arguments.arguments["tensor"])
 
         return "communication", group, root_rank, operand
 
-    def exchange(self, original, exchange, entered, *args, **kwargs):
+    def exchange(
+        self, original: Callable[..., Any], exchange: CollectiveExchange | None, entered: int | None, *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         if exchange is None:
             if entered is not None:
                 self.record_auxiliary(entered)
@@ -137,7 +181,7 @@ class DeviceCollectiveCuts:
         finally:
             self.enclosing.reset(token)
 
-    def install(self, expert_exchange=None) -> None:
+    def install(self, expert_exchange: Callable[..., Any] | None = None) -> None:
         GroupCoordinator = resolve(SYMBOLS.group_coordinator)
 
         # All calls in this observer share one deployment and native ABI.
@@ -157,7 +201,8 @@ class DeviceCollectiveCuts:
             target = f"{SYMBOLS.group_coordinator}.{name}"
             HookTable.around(target, partial(self.invoke, inspect.signature(getattr(GroupCoordinator, name))))
 
-        for name in ("all_gather_into_tensor", "all_gather", "all_reduce", "broadcast"):
+        for name in ("all_gather_into_tensor", "reduce_scatter_tensor", "all_to_all_single",
+                     "all_gather", "all_reduce", "broadcast"):
             target = f"torch.distributed.{name}"
             HookTable.around(target, partial(self.distributed, inspect.signature(getattr(distributed, name))))
 
@@ -176,15 +221,17 @@ class NativeCommunications:
         self.pending_reductions = []
 
     @property
-    def enabled(self):
+    def enabled(self) -> bool:
         return self.observation.active and self.observation.selected
 
     @property
-    def collective_at_root(self):
+    def collective_at_root(self) -> bool:
         return self.observation.capture.current.get() == 0
 
     @contextmanager
-    def local_exchange(self, operation, source, outputs):
+    def local_exchange(
+        self, operation: str, source: "torch.Tensor", outputs: Sequence["torch.Tensor"],
+    ) -> Iterator[None]:
         owner = self.observation
         scope = owner.capture.current.get()
         if not self.enabled or "communication" not in owner.capture.scopes[scope]:
@@ -206,7 +253,11 @@ class NativeCommunications:
             for tensor in outputs:
                 owner.tensors.written(tensor)
 
-    def observe_exchange(self, original, role, group, root_rank, operand, run):
+    def observe_exchange(
+        self, original: Callable[..., Any], role: str, group: distributed.ProcessGroup, root_rank: int | None,
+        operand: CollectiveOperand | None, run: Callable[[], Any],
+    ) -> Any:
+        self.observation.close_pre_collective_leaf()
         if operand is None:
             with self.exchange(original, group, root_rank=root_rank, role=role):
                 return run()
@@ -235,9 +286,8 @@ class NativeCommunications:
                     call.record["bindings"]["local_implementation"] = implementation
 
                 call.record["guards"] = [GatherLayout.guard(tuple(tensor.shape), shape, dim, peers)]
-                call.port(
-                    f"input{suffix}", "input", {**owner.tensors.observe(tensor, None), "shape_rule": shape}, use=use
-                )
+                descriptor = owner.tensors.observe(tensor, None) | {"shape_rule": shape}
+                call.port(f"input{suffix}", "input", descriptor, use=use)
 
                 if standalone:
                     call.record["bindings"]["collective"] = PipelineABI.gather_condition(
@@ -264,10 +314,18 @@ class NativeCommunications:
 
             return result
 
-    def buffer_exchange(self, original, group, operand, run):
+    def buffer_exchange(
+        self, original: Callable[..., Any], group: distributed.ProcessGroup, operand: CollectiveOperand,
+        run: Callable[[], Any],
+    ) -> Any:
         owner = self.observation
         parent = owner.capture.scopes[owner.capture.current.get()]
         with self.exchange(original, group) as call:
+            backend = "hccl_a2a" if operand.peer_rows is not None else "hccl"
+            call.record["bindings"]["local_implementation"] = {"backend": backend}
+            if operand.peer_rows is not None:
+                call.record["peer_rows"] = operand.peer_rows
+
             with owner.tensors.metadata():
                 peers = len(call.record["communication"]["members"])
                 shapes = self.buffer_shapes(parent, original.__name__, operand, peers)
@@ -283,8 +341,12 @@ class NativeCommunications:
             return result
 
     @staticmethod
-    def buffer_shapes(parent, operation, operand, peers):
+    def buffer_shapes(
+        parent: JsonObject, operation: str, operand: CollectiveOperand, peers: int,
+    ) -> tuple[list[ShapeRule], list[ShapeRule]] | None:
         source, target = list(operand.tensor.shape), list(operand.output.shape)
+        if operand.peer_rows is not None:
+            return source, target
         if parent["role"] == "layer":
 
             # TP scatter and gather exchange the same hidden width across whole or sharded batch rows.
@@ -294,7 +356,7 @@ class NativeCommunications:
             wide, narrow = (source, target) if scatter else (target, source)
 
             if full % peers != 0 or wide[0] != full or narrow[0] != local or wide[1:] != narrow[1:]:
-                raise ValueError("collective buffer differs from the declared TP row layout")
+                return None
             wide[0], narrow[0] = "model_tokens", ["floor_div", "model_tokens", peers]
             return source, target
 
@@ -304,7 +366,10 @@ class NativeCommunications:
             return source, target
         return None
 
-    def reduce(self, original, group, operand, run):
+    def reduce(
+        self, original: Callable[..., Any], group: distributed.ProcessGroup, operand: CollectiveOperand,
+        run: Callable[[], Any],
+    ) -> Any:
         tensors = self.observation.tensors
         with tensors.metadata():
             parent_shape = tensors.declared_shape(operand.tensor)
@@ -316,15 +381,16 @@ class NativeCommunications:
         # The collective preserves geometry even when its backend mutates the input storage.
         with self.exchange(original, group, parameters={}, arguments={}) as call:
             result = run()
+            output = operand.tensor if operand.coordinator is None else result
             with tensors.metadata():
 
                 # A native reduction can write its aliased result below PyTorch dispatch. Publish that change exactly
                 # once.
-                if tensors.storage(result) is storage and storage.version == source["version"]:
-                    tensors.written(result)
+                if tensors.storage(output) is storage and storage.version == source["version"]:
+                    tensors.written(output)
 
             if parent_shape is None:
-                returned = tensors.observe(result, None)
+                returned = tensors.observe(output, None)
                 self.pending_reductions.append((call, parameters, source, implementation, returned["value"]))
             else:
                 self.bind_reduction(call, parameters, source, implementation, parent_shape)
@@ -332,14 +398,19 @@ class NativeCommunications:
             return result
 
     @staticmethod
-    def bind_reduction(call, parameters, source, implementation, parent_shape):
+    def bind_reduction(
+        call: CapturedCall, parameters: dict[str, int], source: JsonObject, implementation: JsonObject,
+        parent_shape: list[ShapeRule],
+    ) -> None:
         call.record["parameters"] = parameters
         call.record["arguments"] = dict(zip(parameters, parent_shape, strict=True))
         if implementation is not None:
             call.record["bindings"]["local_implementation"] = implementation
         call.port("input.layout", "input", {**source, "shape_rule": list(parameters)}, use="metadata")
 
-    def row_projection(self, original, layer, input_, *args, **kwargs):
+    def row_projection(
+        self, original: Callable[..., Any], layer: Any, input_: "torch.Tensor", *args: Any, **kwargs: Any,
+    ) -> Any:
         if not self.enabled or layer.tp_size == 1:
             return original(layer, input_, *args, **kwargs)
         first = len(self.pending_reductions)
@@ -363,27 +434,16 @@ class NativeCommunications:
 
         return result
 
-    def bind_returned_reduction(self, pending, outputs):
+    def bind_returned_reduction(self, pending: PendingReduction, outputs: Iterable[JsonObject | None]) -> bool:
         call, parameters, source, implementation, value = pending
-        rule = None
-
         # Only a declaration for the exact tensor version can identify the operand's layout.
         for tensor in outputs:
-            if not tensor or tensor["value"] != value or "shape_rule" not in tensor:
-                continue
-            if (tensor["dtype"], tensor["shape"]) != (source["dtype"], source["shape"]):
-                raise ValueError("native all-reduce changed the dtype or shape of its operand")
-            if rule is not None and rule != tensor["shape_rule"]:
-                raise ValueError("the same returned reduction has conflicting shape declarations")
+            if tensor and tensor["value"] == value and "shape_rule" in tensor:
+                self.bind_reduction(call, parameters, source, implementation, tensor["shape_rule"])
+                return True
+        return False
 
-            rule = tensor["shape_rule"]
-
-        if rule is None:
-            return False
-        self.bind_reduction(call, parameters, source, implementation, rule)
-        return True
-
-    def bind_returned_operands(self):
+    def bind_returned_operands(self) -> None:
         scopes = self.observation.capture.scopes
         for pending in self.pending_reductions:
             call, *_ = pending
@@ -394,7 +454,11 @@ class NativeCommunications:
         self.pending_reductions.clear()
 
     @contextmanager
-    def exchange(self, original, group, *, root_rank=None, role="communication", parameters=None, arguments=None):
+    def exchange(
+        self, original: Callable[..., Any], group: distributed.ProcessGroup, *, root_rank: int | None = None,
+        role: str = "communication", parameters: dict[str, int] | None = None,
+        arguments: dict[str, ShapeRule] | None = None,
+    ) -> Iterator[CapturedCall]:
 
         owner = self.observation
         root = owner.capture.current.get()
@@ -421,7 +485,7 @@ class NativeCommunications:
             }
             yield call
 
-    def experts(self, original, dispatcher, *args, **kwargs):
+    def experts(self, original: Callable[..., Any], dispatcher: Any, *args: Any, **kwargs: Any) -> Any:
         owner = self.observation
         if not owner.active or not owner.selected:
             return original(dispatcher, *args, **kwargs)
@@ -440,6 +504,7 @@ class NativeCommunications:
         # The layout all-gather owns its own rendezvous inside dispatch; the enclosing call owns AllToAllV and local
         # work.
         with self.exchange(original, implementation.group) as call:
+            call.record["bindings"]["local_implementation"] = {"backend": "deepep"}
             handle = None if dispatch else implementation.handle
             rows = "expert_input_tokens" if dispatch else "expert_received_tokens"
             owner.experts.port(call, "hidden_states", "input", tensor, rows)

@@ -4,14 +4,19 @@ import fcntl
 import inspect
 import os
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial, update_wrapper
+from inspect import Signature
 from itertools import chain
+from multiprocessing.connection import Connection
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as distributed
 
+from prologue.common.capture import JsonObject
 from prologue.common.io import write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
@@ -22,12 +27,14 @@ from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 class LayerWeights:
-    def __init__(self, tensors, auxiliary):
+    def __init__(
+        self, tensors: Sequence[torch.Tensor], auxiliary: Callable[[], AbstractContextManager[None]],
+    ) -> None:
         self.auxiliary = auxiliary
         self.storage = [(tensor, torch.empty(tensor.untyped_storage().nbytes(), dtype=torch.uint8, device="cpu"))
                         for tensor in tensors]
 
-    def move(self, to_device):
+    def move(self, to_device: bool) -> None:
         with self.auxiliary():
             if not to_device:
 
@@ -36,7 +43,7 @@ class LayerWeights:
             for tensor, backing in self.storage:
                 move_weight(tensor, backing, to_device)
 
-    def forward(self, original, *args, **kwargs):
+    def forward(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         self.move(True)
         try:
             return original(*args, **kwargs)
@@ -45,15 +52,17 @@ class LayerWeights:
 
 
 class ShardWeights:
-    def __init__(self, directory, workers, auxiliary):
+    def __init__(
+        self, directory: Path, workers: int, auxiliary: Callable[[], AbstractContextManager[None]],
+    ) -> None:
         self.directory, self.workers, self.auxiliary = directory, workers, auxiliary
 
-    def measure(self, original, runner, *args, **kwargs):
+    def measure(self, original: Callable[..., Any], runner: Any, *args: Any, **kwargs: Any) -> Any:
         available_gib = original(runner, *args, **kwargs)
         self.share = int(available_gib * (1 << 30) * runner.mem_fraction_static) // self.workers
         return available_gib
 
-    def load(self, original, *args, **kwargs):
+    def load(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         model = original(*args, **kwargs)
         weights = {
             t.untyped_storage()._cdata: t
@@ -110,11 +119,14 @@ class ShardWeights:
 class StagedWork:
     """Keep posted operands alive and publish the received values at the native wait."""
 
-    def __init__(self, transport, native, source, copies, observation=None):
+    def __init__(
+        self, transport: "ShardTransport", native: distributed.Work, source: torch.Tensor,
+        copies: Sequence[tuple[torch.Tensor, torch.Tensor]], observation: ExitStack | None = None,
+    ) -> None:
         self.transport, self.native = transport, native
         self.source, self.copies, self.observation = source, copies, observation
 
-    def wait(self, *args, **kwargs):
+    def wait(self, *args: Any, **kwargs: Any) -> Any:
         if self.native is None:
             return True
         with self.transport.auxiliary():
@@ -134,26 +146,29 @@ class StagedWork:
 
 class ShardTransport:
     @staticmethod
-    def world(size, rank, rendezvous):
+    def world(size: int, rank: int, rendezvous: str) -> None:
         parallel_state = resolve(SYMBOLS.parallel_state)
 
         # SGLang reuses this host group for real logical shards placed together on device zero.
         distributed.init_process_group("gloo", init_method=rendezvous, world_size=size, rank=rank)
         parallel_state.init_distributed_environment(size, rank, rendezvous, local_rank=0, backend="gloo")
 
-    def __init__(self, directory, auxiliary, record=None):
+    def __init__(
+        self, directory: Path, auxiliary: Callable[[], AbstractContextManager[None]],
+        record: Callable[[str, torch.Tensor, Sequence[torch.Tensor]], AbstractContextManager[None]] | None = None,
+    ) -> None:
         self.device = Path(directory) / ".shard-device.lock"
         self.auxiliary = auxiliary
         self.record = record
         self.lease = None
         self.local_only = False
 
-    def acquire(self, handle):
+    def acquire(self, handle: int) -> None:
         with self.auxiliary():
             fcntl.flock(handle, fcntl.LOCK_EX)
         self.lease = handle
 
-    def release(self):
+    def release(self) -> None:
         with self.auxiliary():
 
             # All streams from this segment finish before a different worker can use the card.
@@ -161,7 +176,7 @@ class ShardTransport:
             fcntl.flock(self.lease, fcntl.LOCK_UN)
         self.lease = None
 
-    def compute(self, original, *args, **kwargs):
+    def compute(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if self.lease is not None:
             return original(*args, **kwargs)
         with self.device.open("a") as handle:
@@ -172,7 +187,7 @@ class ShardTransport:
                 self.release()
 
     @contextmanager
-    def peers(self):
+    def peers(self) -> Iterator[None]:
         if self.local_only:
             raise ValueError("targeted local work cannot issue a peer transfer")
         handle = self.lease
@@ -185,7 +200,10 @@ class ShardTransport:
         finally:
             self.acquire(handle)
 
-    def exchange(self, name, signature, source_name, output_name, original, *args, **kwargs):
+    def exchange(
+        self, name: str, signature: Signature, source_name: str, output_name: str | None,
+        original: Callable[..., Any], *args: Any, **kwargs: Any,
+    ) -> Any:
         arguments = signature.bind(*args, **kwargs)
         values = arguments.arguments
         source = values[source_name]
@@ -194,7 +212,8 @@ class ShardTransport:
             with self.peers():
                 return original(*args, **kwargs)
         output = values[output_name]
-        outputs = output if isinstance(output, list) else [output]
+        multiple = isinstance(output, list)
+        outputs = output if multiple else [output]
 
         with ExitStack() as observation:
             if self.record is not None:
@@ -206,7 +225,7 @@ class ShardTransport:
                     buffers = [host]
                 else:
                     buffers = [torch.empty_like(tensor, device="cpu") for tensor in outputs]
-                    values[output_name] = buffers if isinstance(output, list) else buffers[0]
+                    values[output_name] = buffers if multiple else buffers[0]
 
                 # Gloo uses the native group, reduction or row splits on the original contributions.
                 with self.peers():
@@ -220,7 +239,7 @@ class ShardTransport:
 
         return result
 
-    def post(self, name, signature, original, *args, **kwargs):
+    def post(self, name: str, signature: Signature, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         arguments = signature.bind(*args, **kwargs)
         tensor = arguments.arguments["tensor"]
         if tensor.device.type == "cpu":
@@ -243,7 +262,10 @@ class ShardTransport:
         return StagedWork(self, work, buffer, ((tensor, buffer),) if receives else ())
 
     @staticmethod
-    def expert_buffer(buffer, group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False, **options):
+    def expert_buffer(
+        buffer: Any, group: Any, num_nvl_bytes: int = 0, num_rdma_bytes: int = 0, low_latency_mode: bool = False,
+        **options: Any,
+    ) -> None:
         if low_latency_mode or os.environ.get("DEEP_USE_ALLTOALL_MODE") != "1":
             raise ValueError("single-device expert exchange requires the native normal AllToAll layout")
 
@@ -253,7 +275,7 @@ class ShardTransport:
         buffer.low_latency_mode, buffer.alltoall_mode = False, True
         buffer._alltoall_layout = None
 
-    def install_collectives(self, ep_size):
+    def install_collectives(self, ep_size: int) -> None:
         for name, source, output in (
             ("all_reduce", "tensor", "tensor"), ("broadcast", "tensor", "tensor"),
             ("all_gather_into_tensor", "input_tensor", "output_tensor"), ("all_gather", "tensor", "tensor_list"),
@@ -269,7 +291,7 @@ class ShardTransport:
         if ep_size > 1:
             HookTable.replace("deep_ep.Buffer.__init__", self.expert_buffer)
 
-    def install(self, description):
+    def install(self, description: JsonObject) -> None:
 
         self.install_collectives(description["ep_size"])
         weights = ShardWeights(Path(description["instance_directory"]), description["worker_count"], self.auxiliary)
@@ -290,8 +312,10 @@ class ShardTransport:
             HookTable.around(target, self.compute)
 
 
-def run_staged_scheduler(server_args, port_args, gpu_id, tp_rank, attn_cp_rank, moe_dp_rank, moe_ep_rank,
-                               pp_rank, dp_rank, pipe_writer):
+def run_staged_scheduler(
+    server_args: Any, port_args: Any, gpu_id: int, tp_rank: int, attn_cp_rank: int, moe_dp_rank: int,
+    moe_ep_rank: int, pp_rank: int, dp_rank: int | None, pipe_writer: Connection,
+) -> None:
     world_size = server_args.tp_size * server_args.pp_size
     rank = pp_rank * server_args.tp_size + tp_rank
     device = activate_device(rank, world_size, staged=True)

@@ -144,22 +144,27 @@ class ExpertBatch:
         model_tokens = parameters["model_tokens"]
         self.routes.check_batch(members, model_tokens)
 
-        if self.size == 1:
-
-            # Local dispatch keeps token rows; expert expansion happens inside the computation scope.
-            return {}
         if model_tokens % self.size:
             raise ValueError("DeepEP input must be padded before splitting tokens across its group")
 
         traffic = {}
         for layer, key in self.layer_parameters.items():
-            sent, received = self.combine_counts(members, model_tokens, layer)
+            width = self.routes.layers[layer]["experts"] // self.size
+            start = self.rank * width
+            loads: Counter[int] = Counter()
+            for count, experts in self.routes.batch_segments(members, layer, model_tokens):
+                for expert in experts:
+                    if start <= expert < start + width:
+                        loads[expert] += count
 
-            # Combine sends back one row for every expert selected on this worker.
-            parameters[key] = sum(sent)
-            traffic[key] = {"send": sent, "receive": received}
+            parameters[key] = sum(loads.values())
+            parameters[f"{key}/active"] = len(loads)
+            parameters[f"{key}/max"] = max(loads.values(), default=0)
+            if self.size > 1:
+                sent, received = self.combine_counts(members, model_tokens, layer)
+                traffic[key] = {"send": sent, "receive": received}
 
-        return {"expert_traffic": traffic}
+        return {"expert_traffic": traffic} if traffic else {}
 
     def combine_counts(
         self, members: Sequence[Record], model_tokens: int, layer: int,
@@ -191,7 +196,12 @@ class ExpertBatch:
         arguments = {name: name for name in parameters if name not in enclosing["constants"]}
         if layer is not None:
             key = self.layer_parameters[layer]
-            if key in enclosing["parameters"]:
-                parameters["expert_received_tokens"] = enclosing["parameters"][key]
-                arguments["expert_received_tokens"] = key
+            for name, source in (
+                ("expert_received_tokens", key),
+                ("expert_active_count", f"{key}/active"),
+                ("expert_max_load", f"{key}/max"),
+            ):
+                if name not in parameters:
+                    parameters[name] = enclosing["parameters"][source]
+                    arguments[name] = source
         return parameters, arguments

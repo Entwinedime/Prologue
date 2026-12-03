@@ -146,9 +146,9 @@ class AutonomousVerification:
     def qualify_reference(self, report: JsonObject) -> VerificationStatus | None:
         recording = self.recording
         recorded, instances = recording.inputs, recording.manifest["instances"]
-        timed = ("host_timing", "batch_timing", "performance_timing")
+        timed = ("host_timing", "performance_timing")
         if (not recorded.get("latency_only") or any(recorded.get(flag) for flag in timed)
-                or "attention_sites" in recorded["job"] or not all("latency" in instance for instance in instances)):
+                or not all("latency" in instance for instance in instances)):
             return VerificationStatus.REFERENCE_REQUIRES_LATENCY_CAPTURE
         if not CapturedWorkers(instances).joint_execution:
             return VerificationStatus.REFERENCE_REQUIRES_JOINT_EXECUTION

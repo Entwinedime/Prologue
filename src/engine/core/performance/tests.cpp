@@ -270,6 +270,28 @@ void declared_primitives() {
     require(step.features.at("attention_pairs") == 23 && step.features.at("query_tokens") == 3 && step.features.at("max_context_tokens") == 9,
             "attention geometry comes from the admitted batch");
     require(std::ranges::find(step.partition, PartitionValue(std::string("decode"))) != step.partition.end(), "batch phase supplies the partition");
+    require(std::get<std::string>(step.partition.back()) == "skew", "mixed context or query sizes select skew");
+    auto & moe = work.primitives[static_cast<std::size_t>(PrimitiveId::MoeGroupedGemm)];
+    moe.features.emplace("max_expert_load", Expression("expert_max_load"));
+    scope.info.parameters.insert({
+        {    "expert_active_count", 2 },
+        {        "expert_max_load", 5 },
+        { "expert_received_tokens", 9 }
+    });
+    auto described = describe_work(graph, 0, context).value();
+    require(std::get<std::string>(described.steps[static_cast<std::size_t>(PrimitiveId::MoeGroupedGemm)].partition.back()) == "skew",
+            "uneven per-expert load selects skew");
+
+    scope.info.parameters.at("expert_received_tokens") = 10;
+    scope.info.work = read_scope_work(Json::parse(R"({
+        "phase":"prefill","members":[{"id":"first","context_tokens":5,"new_tokens":2},{"id":"second","context_tokens":5,"new_tokens":2}]
+    })"));
+    described = describe_work(graph, 0, context).value();
+    const auto & uniform = described.steps[static_cast<std::size_t>(PrimitiveId::PagedAttention)].partition;
+    require(std::get<std::string>(uniform.back()) == "uniform", "equal contexts and query sizes select uniform");
+    require(std::ranges::find(uniform, PartitionValue(std::string("extend"))) != uniform.end(), "prefill normalizes to extend");
+    require(std::get<std::string>(described.steps[static_cast<std::size_t>(PrimitiveId::MoeGroupedGemm)].partition.back()) == "uniform",
+            "balanced per-expert load selects uniform");
     context.attributes.erase("dtype");
     require(!describe_work(graph, 0, context), "missing partition yields no declared estimate");
 }
@@ -318,6 +340,36 @@ void native_p2p() {
     throw std::runtime_error("oversized P2P payload accepted");
 }
 
+void native_all_to_all() {
+    CoarseGraph graph;
+    auto & scope = graph.scopes.emplace_back();
+    scope.info.bindings = read_scope_bindings(Json{
+        { "local_implementation", { { "backend", "hccl_a2a" } } }
+    });
+    auto & group = scope.communication.emplace();
+    group.members = { 0, 1 };
+    group.operation = "all_to_all_single";
+    group.peer_rows = PeerRows{
+        { 16, 3 },
+        { 16, 7 }
+    };
+    scope.ports.push_back({
+        "input.layout",
+        Direction::Input,
+        PortUse::Metadata,
+        Relation::Data,
+        0,
+        TensorObservation{ "x", "x", 0, "torch.bfloat16", { 19, 128 }, {} }
+    });
+    graph.work.emplace_back(GraphWork{ 0, 0, WorkKind::Collective, 0, 1 });
+    const DomainContext context{ { { "hardware", std::string("test") } }, { { { 0, 1 }, "same_numa" } } };
+    const auto descriptor = describe_work(graph, 0, context).value();
+    const auto & step = descriptor.steps.front();
+    require(step.primitive == PrimitiveId::EpAlltoall, "native all_to_all_single uses the HCCL EP primitive");
+    require(step.features.at("remote_total_rows") == 10 && step.features.at("local_rows") == 16,
+            "native EP features exclude self traffic from the remote payload");
+}
+
 void external_and_numeric_input() {
     const auto models = decode_cost_library(Json::parse(R"({
         "schema_version":2,"domains":[],
@@ -364,6 +416,7 @@ int main() {
         physical_geometry();
         declared_primitives();
         native_p2p();
+        native_all_to_all();
         external_and_numeric_input();
     }
     catch (const std::exception & error) {

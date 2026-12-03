@@ -147,3 +147,18 @@
 ## 2026-12-03 — 路线增补：插入 Phase 9 全仓库串行独立代码质量优化（≥3 轮，Impl=`gemini-4-carbon-high`）
 
 **改动：** 按用户指示在 Phase 8 与大范围实验验证之间插入 **Phase 9（[phase-9-repo-quality-polish.md](phases/phase-9-repo-quality-polish.md)）**，原大范围实证顺延为 **Phase 10（[phase-10-large-scale-validation.md](phases/phase-10-large-scale-validation.md)）**；同步更新 [outline.md](outline.md)、[status.md](status.md)、[swarm-workflow.md](swarm-workflow.md) 与 `phase9/iter-{1,2,3}/`、`phase10/` 执行目录。Phase 9 严格执行至少 3 轮串行独立的全局代码质量优化，作为 Phase 5–8 重构的收尾总结，沿用双独立 `gemini-4-neon-xhigh` + 仲裁的 Plan/Review 架构，**Step 3 实现改由 `gemini-4-carbon-high` 执行**（不使用 GPT）。当前仍保持暂停于 Phase 7B 之前，等待用户放行。
+
+## 2026-12-04 — Phase 7B 收官（PASS，三轮收敛）：SGLang 观察层 18 原语直出、采集配方重建与统一测试根治理确立
+
+**范围：** 完成 **Phase 7B（`sglang/{observation,acquisition}` + `docker/images/sglang/`）**、已登记跨闭包薄接缝（`common/catalog.py`、`platforms/ascend/analysis/{commands,queue_dependencies,spans}.py`、`platforms/ascend/runtime/profiling.py`、`src/engine/core/{graph/projection,performance/{work_features,tests}}.cpp` 等），并同步立规确立统一根 `tests/` 测试治理准则（[AGENTS.md](../../../AGENTS.md) §2、[swarm-workflow.md](swarm-workflow.md) §4、[phase-9-repo-quality-polish.md](phases/phase-9-repo-quality-polish.md)）（详见 [phase7b/plan.md](phase7b/plan.md) 与 [phase7b/reviews/review-r3.md](phase7b/reviews/review-r3.md)）。
+
+**核心改动与四层瘦身总账：**
+- **18 原语单一事实源与端到端直出打通**：抽离零外部依赖的 [src/python/prologue/common/catalog.py](../../../src/python/prologue/common/catalog.py) 供 `observation/` 与 `host/performance/` 共享 18 原语目录；打通 `observation/{primitives,model,call_ports,communications,pipeline,experts}.py` → `platforms/ascend/analysis/{spans,queue_dependencies}.py` → `src/engine/core/{graph/projection,performance/work_features}.cpp` 18 原语直出与计费；修复 `spans.py` + `projection.cpp` 使 FA3 `paged_attention` 在 910B3 真机捕获中 100% 留存与计价（`108/108` per rank、`216/216` total），并在 `call_ports.py` 按 `scope["role"]` 隔离 MoE 非专家层回退行符号绑定。
+- **高门槛整块删减与扁平化深模块**：`observation/`（28 → **19**）与 `acquisition/`（17 → **10**）收敛为 **29 个扁平 `.py` 模块 / 0 生产子目录**，彻底删除 `observation/probes/`、`acquisition/recipes/`、`reference.py`、`readback.py`、`host_timing.py`、`kv_evidence.py`、`tensor_transfers.py`、`--attention-sites`、`--batch-timing` 等旧单点探针与配方；新增 v2 原语定向微探针 `primitive_probes.py` / `primitive_recipes.py`（支持不等长 `paged_attention` 与 `MPOL_BIND` `pageable`+`same_numa`），保留 `--local-shards` 单卡结构捕获与 `--performance-timing` / `--latency-only` 零结构 hook 隔离；收口 `docker/images/sglang/Dockerfile`（29 条 `COPY` 源零缺口、独立 Py3.11 wheel 71 文件零 `prologue.host` 依赖）。
+- **量化总账与统一根 `tests/` 治理**：`45 → 29` 文件（`0` 子目录），`raise` **`201 → 71`（`-64.7%`）**、`isinstance` **`42 → 24`（`-42.9%`）**、`type() is` **`7 → 0`**、`from __future__` **`14 → 0`**、`0/619` 未注解、最长函数 `60 LOC`、最大连续非空行 `25 行`；正式单测收敛至根目录 [tests/python/test_sglang_primitives.py](../../../tests/python/test_sglang_primitives.py)（`src/` 零新增临时测试脚本，历史 Phase 2–5 遗留单测将统一于 Phase 9 Iter 1 迁入根 `tests/`）。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p7b-plan-a` || `p7b-plan-b` → `p7b-plan-merge`）→ GPT R1/R2/R3 实施与三轮双独立 Gemini 审查仲裁（[review-r1.md](phase7b/reviews/review-r1.md) 8 项 Must Fix 闭环 → [review-r2.md](phase7b/reviews/review-r2.md) 2 项离线定点收口 → [review-r3.md](phase7b/reviews/review-r3.md) 一致裁决 **PASS**，0 Must Fix，所有 `.a.md`/`.b.md` 草稿已核验清除）；
+- 实机与双容器全量门禁全绿：Ascend 910B3 `--runtime ascend` 6 模式实机冒烟全通且 FA3 `216/216` 全留存计价；`ruff py311` / `ruff format` / `clang-format` / `git diff --check` / 全量 AST / GCC 13.3 Release + CTest（5/5） / Modeling Py3.12 18 原语 C++ round-trip（12 ok / 3 skip） / SGLang Py3.11 默认 `LD_PRELOAD` 单测（11 ok / 4 skip） / `prologue.verification.tests`（8/8） / Py3.11 独立 wheel 隔离安装验证全部通过。
+
+**结论与交接：** Phase 7B 显式提交并推送 `physics-modeling-and-modernization`，立即连续推进 **Phase 8（宿主编排、批量 `--collect-gaps` 三档补采闭环、`host/performance/` 润色与 `docs/design/` 同步）**。

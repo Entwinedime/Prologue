@@ -3,10 +3,13 @@
 import ctypes
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any, assert_never
 
+from prologue.common.capture import JsonObject
 from prologue.common.io import write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
+from prologue.integrations.frameworks.sglang.observation.primitives import ObservationMode
 from prologue.integrations.platforms.ascend.runtime.profiling import (
     AscendHostProfile,
     AscendLightweightProfile,
@@ -17,58 +20,58 @@ from prologue.integrations.platforms.ascend.runtime.profiling import (
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
-def install(description):
+def install(description: JsonObject) -> None:
+    mode = ObservationMode(description["observation_mode"])
     device_api = f"torch.{ASCEND.device_type}"
     shard_transport = None
-
     if description["local_shards"]:
         from prologue.integrations.frameworks.sglang.observation.staging import ShardTransport
 
         shard_transport = ShardTransport
 
-    # A latency-only worker must start without the observer bridge or a device profiler.
-    if description["latency_only"]:
-        from prologue.integrations.frameworks.sglang.observation.host_timing import NativeTiming
+    match mode:
+        case ObservationMode.STRUCTURAL | ObservationMode.RESOURCE_TRACE:
+            _install_structural(description, device_api, shard_transport)
+        case ObservationMode.LATENCY_ONLY | ObservationMode.PERFORMANCE_TIMING | ObservationMode.HOST_TIMING:
+            _install_latency_or_timing(description, mode, device_api, shard_transport)
+        case _:
+            assert_never(mode)
 
 
-        if description["performance_timing"]:
-            timing = NativeTiming(description, lightweight_profile=AscendLightweightProfile,
-                                  specializations=AscendSpecializations())
-        elif description["host_timing"]:
-            timing = NativeTiming(description, host_profile=AscendHostProfile)
-        elif "attention_sites" in description:
-            from prologue.integrations.frameworks.sglang.observation.model_samples import (
-                DecodeAttentionObservation,
-            )
+def _install_latency_or_timing(
+    description: JsonObject, mode: ObservationMode, device_api: str, shard_transport: Any,
+) -> None:
+    from prologue.integrations.frameworks.sglang.observation.timing import NativeTiming
 
-            timing = NativeTiming(description, attention=DecodeAttentionObservation)
-        else:
-            if getattr(ctypes.CDLL(None), "prologue_set_runtime_enabled", None) is not None:
-                raise ValueError("latency measurement requires the native observer to be unloaded")
-            timing = NativeTiming(description, specializations=AscendSpecializations())
+    if mode == ObservationMode.HOST_TIMING:
+        timing = NativeTiming(description, host_profile=AscendHostProfile)
+    else:
+        if mode == ObservationMode.LATENCY_ONLY and getattr(ctypes.CDLL(None), "prologue_set_runtime_enabled", None):
+            raise ValueError("latency measurement requires the native observer to be unloaded")
+        profile = AscendLightweightProfile if mode == ObservationMode.PERFORMANCE_TIMING else None
+        timing = NativeTiming(description, lightweight_profile=profile, specializations=AscendSpecializations())
 
-        if shard_transport is not None:
-            auxiliary = timing.host.auxiliary if timing.host is not None else nullcontext
-            record = timing.host.local_exchange if timing.host is not None else None
-            shard_transport(description["output"], auxiliary, record).install(description)
+    if shard_transport is not None:
+        auxiliary = timing.host.auxiliary if timing.host is not None else nullcontext
+        record = timing.host.local_exchange if timing.host is not None else None
+        shard_transport(description["output"], auxiliary, record).install(description)
 
-        timing.install(device_api)
-        return
+    timing.install(device_api)
 
+
+def _install_structural(description: JsonObject, device_api: str, shard_transport: Any) -> None:
     from prologue.integrations.frameworks.sglang.observation.observers import SGLangObservation
+    from prologue.integrations.frameworks.sglang.observation.timing import RequestTiming
 
     HookTable.group(AscendProfiling.hooks()).install()
-    markers = AscendMarkers()
-    observation = SGLangObservation(description, markers)
+    observation = SGLangObservation(description, AscendMarkers())
     observation.install(device_api, shard_transport)
-
-    from prologue.integrations.frameworks.sglang.observation.host_timing import RequestTiming
 
     requests = RequestTiming(observation.content.aliases)
     requests.install()
     window = 0
 
-    def publish_timing(original, scheduler, *args, **kwargs):
+    def publish_timing(original: Any, scheduler: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal window
         result = original(scheduler, *args, **kwargs)
         if result and observation.window.drained and observation.window.phase == "source":

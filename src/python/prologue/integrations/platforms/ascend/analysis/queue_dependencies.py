@@ -79,8 +79,8 @@ class QueueDependencies:
             region = bisect_right(ordered[resource], task.begin) - 1
 
             # Closed collectives own their internal progress. Other work can start only at its actual queue post.
-            if span.kind == "collective":
-                release = ("collective", owner)
+            if span.kind == "collective" or span.primitives:
+                release = ("closed", owner)
             else:
                 _, post = self.graph.streams.posting(task)
                 release = ("driver", post.thread, post.begin)

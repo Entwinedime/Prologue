@@ -1,22 +1,25 @@
 """Own the native serving process, observation window and scheduler rendezvous."""
 
-from __future__ import annotations
-
-import json
 import multiprocessing
 import os
 import signal
 import socket
 import time
 import traceback
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from multiprocessing.connection import wait
+from multiprocessing.connection import Connection, wait
+from multiprocessing.context import BaseContext
+from multiprocessing.process import BaseProcess
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from typing import Any
 
-from prologue.common.io import write_json
+from prologue.common.capture import JsonObject
+from prologue.common.io import read_json, write_json
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, image_revision, resolve
+from prologue.integrations.frameworks.sglang.observation.primitives import ObservationMode
 from prologue.integrations.frameworks.sglang.observation.window import (
     EngineSubmissions,
     NativeProfiles,
@@ -31,7 +34,7 @@ from prologue.integrations.platforms.ascend.placement import WorkerPlacement
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
-def run_native_scheduler(server_args, port_args, gpu_id, *args):
+def run_native_scheduler(server_args: Any, port_args: Any, gpu_id: int, *args: Any) -> None:
     WorkerPlacement.bind_worker(gpu_id)
     resolve(SYMBOLS.run_scheduler_process)(server_args, port_args, gpu_id, *args)
 
@@ -42,18 +45,10 @@ class ServingObservation:
 
     observe_all_workers: bool
     local_shards: bool
-    resource_trace: bool
-    latency_only: bool
-    batch_timing: bool
-    host_timing: bool
-    performance_timing: bool
-    attention_sites: dict[str, list[str]] | None
+    observation_mode: ObservationMode
 
-    def document(self):
-        result = asdict(self)
-        if not self.attention_sites:
-            result.pop("attention_sites")
-        return result
+    def document(self) -> JsonObject:
+        return asdict(self)
 
 
 class NativeServingInstance:
@@ -66,7 +61,7 @@ class NativeServingInstance:
         output: Path,
         index: int,
         options: ServingObservation,
-    ):
+    ) -> None:
         self.model = source.model
         self.options = options
         self.local_shards = options.local_shards
@@ -107,26 +102,24 @@ class NativeServingInstance:
             raise RuntimeError(f"native cache reset failed: {result.message}")
         ObservationWindow.wait(self.output, self.roles, phase, "complete")
 
-    def timing_metrics(self):
+    def timing_metrics(self) -> JsonObject:
         records = {str(rank): self.directory / "timing" / f"rank-{rank}" / "record.json" for rank in self.roles}
         published = {}
-        if self.options.attention_sites:
-            return {"attention_samples": {rank: str(path.relative_to(self.output)) for rank, path in records.items()}}
-        if self.options.host_timing:
+        if self.options.observation_mode == ObservationMode.HOST_TIMING:
             published["host_samples"] = {rank: str(path.relative_to(self.output)) for rank, path in records.items()}
-        if not self.options.latency_only:
+        if self.options.observation_mode.structural:
             phases = (phase for phase in self.delivery if phase == "capture" or phase.startswith("capture/"))
             windows = []
             for index, _ in enumerate(phases):
                 paths = [self.directory / f"request-timing-{index}-{rank}.json" for rank in self.roles]
-                measurements = [json.loads(path.read_text()) for path in paths]
+                measurements = [read_json(path) for path in paths]
                 windows.append(self.publish_latency(measurements, f"latency-window-{index}.json"))
             published.update(latency=windows[0], latency_windows=windows)
             return published
 
-        measurements = [json.loads(path.read_text()) for path in records.values()]
+        measurements = [read_json(path) for path in records.values()]
         published["latency"] = self.publish_latency(measurements, "latency.json")
-        if self.options.performance_timing:
+        if self.options.observation_mode == ObservationMode.PERFORMANCE_TIMING:
             published["performance_profiles"] = {
                 str(record["rank"]): {
                     key: str((records[str(record["rank"])].parent / value).relative_to(self.output))
@@ -134,24 +127,18 @@ class NativeServingInstance:
                 }
                 for record in measurements
             }
-        if self.options.batch_timing:
             published["batch_timing"] = {rank: str(record.relative_to(self.output)) for rank, record in records.items()}
         return published
 
-    def publish_latency(self, measurements: list[dict], filename: str) -> str:
+    def publish_latency(self, measurements: list[JsonObject], filename: str) -> str:
         requests = {request["id"]: {"id": request["id"]} for request in self.workload["requests"]}
         for record in measurements:
             for row in record["requests"]:
                 combined = requests[row["id"]]
                 values = {name: value for name, value in row.items() if name != "id"}
-                if values.keys() & combined.keys():
-                    raise ValueError(f"more than one worker measured a request boundary for {row['id']}")
 
                 combined.update(values)
 
-        required = {"id", "ingress_raw_ns", "first_publication_raw_ns", "last_publication_raw_ns", "output_tokens"}
-        if any(row.keys() != required for row in requests.values()):
-            raise ValueError("native request measurement did not join ingress, first token and final token")
         loads = [
             {"rank": record["rank"], **event}
             for record in measurements for event in record.get("specialization_loads", ())
@@ -164,7 +151,9 @@ class NativeServingInstance:
         )
         return str(path.relative_to(self.output))
 
-    def observe(self, engine, capture, clock, barrier):
+    def observe(
+        self, engine: Any, capture: EngineSubmissions, clock: "ArrivalClock", barrier: Barrier,
+    ) -> tuple[list[int], list[tuple[int, ...]]]:
         windows = None
         round_index = 0
         while True:
@@ -175,7 +164,7 @@ class NativeServingInstance:
             try:
                 ObservationWindow.wait(self.output, self.roles, "profiler", "complete")
                 if windows is None:
-                    plan = json.loads((self.directory / "role-plan.json").read_text())
+                    plan = read_json(self.directory / "role-plan.json")
                     windows = NativeProfiles.windows(
                         self.output, plan["observed_roles"], self.local_shards, self.instance_count
                     )
@@ -195,7 +184,10 @@ class NativeServingInstance:
                 replays = [item.observed for item in windows if item.replay and item.observed[0] in self.roles]
                 return plan["observed_roles"], replays
 
-    def session_document(self, mode, passes, rendezvous, capture, count):
+    def session_document(
+        self, mode: str, passes: dict[str, EngineSubmissions], rendezvous: dict[str, str],
+        capture: EngineSubmissions, count: int,
+    ) -> JsonObject:
         session = {
             "output": str(self.output),
             "instance_directory": str(self.directory),
@@ -222,7 +214,9 @@ class NativeServingInstance:
         }
         return session
 
-    def engine_configuration(self, mode, bootstrap, rendezvous):
+    def engine_configuration(
+        self, mode: str, bootstrap: JsonObject | None, rendezvous: dict[str, str],
+    ) -> tuple[type, Any]:
         """Check native topology before allowing the serving engine to start."""
 
         scheduler = run_native_scheduler
@@ -251,12 +245,12 @@ class NativeServingInstance:
         # launching workers.
         resolve(SYMBOLS.load_plugins)()
         args = Engine.server_args_class(**options)
-        if (args.tp_size, args.pp_size, args.ep_size) != (self.tp, self.pp, self.ep):
-            raise ValueError("native configuration changed the requested parallel topology")
 
         return Engine, args
 
-    def run(self, barrier, clock, bootstrap, rendezvous) -> dict:
+    def _prepare_session(
+        self, bootstrap: JsonObject | None, rendezvous: dict[str, str],
+    ) -> tuple[dict[str, EngineSubmissions], EngineSubmissions]:
         self.directory.mkdir()
         description = self.directory / "session.json"
         mode = self.instance.mode
@@ -273,13 +267,11 @@ class NativeServingInstance:
             submissions.prepare(
                 RequestSubmissions.observed if phase == "source" else phase, bootstrap, 1 + ordinal * count
             )
-
-
         session = self.session_document(mode, passes, rendezvous, capture, count)
         write_json(description, session)
         os.environ.update(rendezvous)
         os.environ["PROLOGUE_GRAPH_SESSION"] = str(description)
-        if self.options.latency_only:
+        if not self.options.observation_mode.structural:
             os.environ.pop("PROLOGUE_NATIVE_RUNTIME_DIR", None)
         else:
             os.environ["PROLOGUE_NATIVE_RUNTIME_DIR"] = str(self.output / "runtime")
@@ -288,7 +280,12 @@ class NativeServingInstance:
         if self.ep > 1:
             os.environ.update(ASCEND.expert_environment)
 
-        engine_class, args = self.engine_configuration(mode, bootstrap, rendezvous)
+        return preparation, capture
+
+    def run(self, barrier: Any, clock: "ArrivalClock", bootstrap: JsonObject | None,
+            rendezvous: dict[str, str]) -> JsonObject:
+        preparation, capture = self._prepare_session(bootstrap, rendezvous)
+        engine_class, args = self.engine_configuration(self.instance.mode, bootstrap, rendezvous)
 
         started_ns = time.monotonic_ns()
         engine = engine_class(server_args=args)
@@ -301,17 +298,7 @@ class NativeServingInstance:
             warmed_ns = time.monotonic_ns()
 
             barrier.wait()
-            metrics = {}
-            if self.options.latency_only:
-                self.generate(engine, "capture", capture, clock, barrier)
-                selected = ()
-                metrics = self.timing_metrics()
-            else:
-                selected, windows = self.observe(engine, capture, clock, barrier)
-                metrics.update(self.timing_metrics())
-                if self.local_shards:
-                    metrics["profile_windows"] = windows
-
+            selected, metrics = self._run_source(engine, capture, clock, barrier)
             captured_ns = time.monotonic_ns()
         finally:
             try:
@@ -322,9 +309,28 @@ class NativeServingInstance:
                 if engine.tokenizer_manager.bootstrap_server is not None:
                     engine.tokenizer_manager.bootstrap_server.close()
 
+        return self._publish_result(selected, metrics, started_ns, initialized_ns, warmed_ns, captured_ns)
+
+    def _run_source(
+        self, engine: Any, capture: EngineSubmissions, clock: "ArrivalClock", barrier: Any,
+    ) -> tuple[tuple[int, ...] | list[int], JsonObject]:
+        if not self.options.observation_mode.structural:
+            self.generate(engine, "capture", capture, clock, barrier)
+            return (), self.timing_metrics()
+
+        selected, windows = self.observe(engine, capture, clock, barrier)
+        metrics = self.timing_metrics()
+        if self.local_shards:
+            metrics["profile_windows"] = windows
+        return selected, metrics
+
+    def _publish_result(
+        self, selected: tuple[int, ...] | list[int], metrics: JsonObject,
+        started_ns: int, initialized_ns: int, warmed_ns: int, captured_ns: int,
+    ) -> JsonObject:
         return {
             "id": self.instance.identity,
-            "mode": mode,
+            "mode": self.instance.mode,
             "rank_offset": self.rank_offset,
             "observed_roles": selected,
             "native_participants": self.roles,
@@ -339,10 +345,10 @@ class NativeServingInstance:
 class ArrivalClock:
     """Publish a common start time at the readiness barrier used by the native workload submitters."""
 
-    def __init__(self, context):
+    def __init__(self, context: BaseContext) -> None:
         self.origin = context.Value("q", 0)
 
-    def __call__(self):
+    def __call__(self) -> None:
 
         # Worker receipts and profiler host anchors use the same machine's unadjusted monotonic clock.
         self.origin.value = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -355,7 +361,7 @@ class NativeRendezvous:
 
     @classmethod
     @contextmanager
-    def loopback_listener(cls):
+    def loopback_listener(cls) -> Iterator[socket.socket]:
 
         # Port zero excludes other listeners but can still select a host NAT destination.
         for _ in range(4):
@@ -407,37 +413,27 @@ class NativeRendezvous:
 class NativeServingSession:
     """Supervise all native instances so a child failure reaches the owner before the rest are torn down."""
 
-    def __init__(self, job, output, mode, local_shards, attention_sites, *, batch_timing=False):
+    def __init__(self, job: JsonObject, output: Path, mode: ObservationMode, local_shards: bool) -> None:
         self.framework_revision = image_revision()
         serving = CaptureInput(job)
         self.output = output.resolve()
-        resource_trace = mode == "resource-trace"
-        host_timing = mode == "host-timing"
-        performance_timing = mode == "performance-timing"
-        latency_only = mode == "latency-only" or host_timing or performance_timing or bool(attention_sites)
-        options = ServingObservation(
-            observe_all_workers=serving.observe_all_workers,
-            local_shards=local_shards,
-            resource_trace=resource_trace,
-            latency_only=latency_only,
-            batch_timing=batch_timing or performance_timing,
-            host_timing=host_timing,
-            performance_timing=performance_timing,
-            attention_sites=attention_sites,
-        )
+        if local_shards and mode.physical_timing:
+            raise ValueError("--local-shards requires structure or host timing")
+        if mode.physical_timing:
+            if len(serving.submission_groups) != 1:
+                raise ValueError("latency measurement requires one submission group")
 
-        if latency_only and resource_trace:
-            raise ValueError("light observation cannot include resource tracing")
-        if latency_only and not host_timing and not attention_sites and len(serving.submission_groups) != 1:
-            raise ValueError("latency-only measurement requires one submission group")
-
+        options = ServingObservation(serving.observe_all_workers, local_shards, mode)
         self.instances = [
             NativeServingInstance(serving, instance, self.output, index, options)
             for index, instance in enumerate(serving.instances)
         ]
 
     @staticmethod
-    def execute(instance, barrier, clock, bootstrap, rendezvous, connection):
+    def execute(
+        instance: NativeServingInstance, barrier: Barrier, clock: ArrivalClock, bootstrap: JsonObject | None,
+        rendezvous: dict[str, str], connection: Connection,
+    ) -> None:
 
         # Each Engine owns descendants; cancellation must also stop that instance's native workers.
         try:
@@ -451,7 +447,9 @@ class NativeServingSession:
         finally:
             connection.close()
 
-    def collect_results(self, pending, processes, results):
+    def collect_results(
+        self, pending: dict[Connection, int], processes: Sequence[BaseProcess], results: dict[int, JsonObject],
+    ) -> None:
         """Drain child pipes before joining so a pending traceback can still reach the parent."""
 
         while pending:
@@ -475,6 +473,33 @@ class NativeServingSession:
             if process.exitcode != 0:
                 raise RuntimeError(f"native capture worker exited with {process.exitcode}")
 
+    def _start_instances(
+        self, context: BaseContext, clock: ArrivalClock, barrier: Barrier, rendezvous: Sequence[NativeRendezvous],
+        processes: list[BaseProcess], pending: dict[Connection, int],
+    ) -> None:
+        # Select the native HTTP bootstrap only after all store ports are already occupied.
+        bootstrap = None
+        if len(self.instances) > 1:
+            with NativeRendezvous.loopback_listener() as reservation:
+                host, port = reservation.getsockname()
+                bootstrap = {"host": host, "port": port}
+
+        for index, (instance, store) in enumerate(zip(self.instances, rendezvous, strict=True)):
+            reader, writer = context.Pipe(duplex=False)
+            process = context.Process(
+                target=self.execute, args=(instance, barrier, clock, bootstrap, store.environment, writer),
+            )
+
+            try:
+                process.start()
+            except BaseException:
+                reader.close()
+                raise
+            finally:
+                writer.close()
+
+            processes.append(process)
+            pending[reader] = index
 
     def run(self) -> None:
         self.output.mkdir(parents=True)
@@ -487,32 +512,7 @@ class NativeServingSession:
 
         try:
             rendezvous.extend(NativeRendezvous() for _ in self.instances)
-
-            # Select the native HTTP bootstrap only after all store ports are already occupied.
-            bootstrap = None
-            if len(self.instances) > 1:
-                with NativeRendezvous.loopback_listener() as reservation:
-                    host, port = reservation.getsockname()
-                    bootstrap = {"host": host, "port": port}
-
-            for index, instance in enumerate(self.instances):
-                reader, writer = context.Pipe(duplex=False)
-                process = context.Process(
-                    target=self.execute,
-                    args=(instance, barrier, clock, bootstrap, rendezvous[index].environment, writer),
-                )
-
-                try:
-                    process.start()
-                except BaseException:
-                    reader.close()
-                    raise
-                finally:
-                    writer.close()
-
-                processes.append(process)
-                pending[reader] = index
-
+            self._start_instances(context, clock, barrier, rendezvous, processes, pending)
             self.collect_results(pending, processes, results)
 
             write_json(

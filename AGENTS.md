@@ -16,6 +16,7 @@ Prologue is one cohesive system: native SGLang control + C++23 coarse-graph time
 - **English code**: All source code, identifiers, comments, logs, errors, and machine schemas are English; `docs/` may be Chinese.
 - **Single source of truth**: Shared cross-language contracts, enums, and catalogs (`src/shared/`) live in one canonical place — never duplicate and hand-sync across Python and C++.
 - **Baseline**: C++23 (GCC 13.3 / libstdc++, `.clang-format` untouched) and Python 3.11 (stdlib-first).
+- **Tests as first-class code under `tests/`**: Never scatter test files inside `src/` or commit temporary phase-named test scripts (delete one-off dev checks after running). All maintained tests live together under root `tests/` (`tests/engine/`, `tests/probes/`, `tests/python/`), named by domain, and meet the same engineering quality, typing, formatting, and anti-bloat standards as production code.
 
 ## 3. Modeling & Experiment Honesty
 

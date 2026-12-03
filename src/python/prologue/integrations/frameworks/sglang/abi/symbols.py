@@ -72,6 +72,8 @@ class NativeSymbols:
     speculative_algorithm: str = "sglang.srt.speculative.spec_info.SpeculativeAlgorithm"
     topk_ids_logical_to_physical: str = "sglang.srt.eplb.expert_location_dispatch.topk_ids_logical_to_physical"
     vocab_parallel_embedding: str = "sglang.srt.layers.vocab_parallel_embedding.VocabParallelEmbedding"
+    get_masked_input_and_mask: str = "sglang.srt.layers.vocab_parallel_embedding.get_masked_input_and_mask"
+    swiglu_quant: str = "sgl_kernel_npu.activation.swiglu_quant.swiglu_quant"
     vocab_parallel_embedding_init: str = "sglang.srt.layers.vocab_parallel_embedding.VocabParallelEmbedding.__init__"
 
     # Disaggregation
@@ -175,6 +177,14 @@ class NativeSymbols:
     load_plugins: str = "sglang.srt.plugins.load_plugins"
 
     # Model layers
+    linear_base: str = "sglang.srt.layers.linear.LinearBase"
+    unquantized_linear_method: str = "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod"
+    unquantized_fused_moe_method: str = "sglang.srt.layers.quantization.unquant.UnquantizedFusedMoEMethod"
+    rms_norm: str = "sglang.srt.layers.layernorm.RMSNorm"
+    silu_and_mul: str = "sglang.srt.layers.activation.SiluAndMul"
+    rotary_embedding: str = "sglang.srt.layers.rotary_embedding.base.RotaryEmbedding"
+    split_qkv_rmsnorm_rope: str = "sgl_kernel_npu.norm.split_qkv_rmsnorm_rope.split_qkv_rmsnorm_rope"
+    flash_attn_with_kvcache: str = "flash_attn_npu_v3.flash_attn_with_kvcache"
     llama_decoder_layer: str = "sglang.srt.models.llama.LlamaDecoderLayer"
     model_registry: str = "sglang.srt.models.registry.ModelRegistry"
     qwen2_moe_decoder_layer: str = "sglang.srt.models.qwen2_moe.Qwen2MoeDecoderLayer"

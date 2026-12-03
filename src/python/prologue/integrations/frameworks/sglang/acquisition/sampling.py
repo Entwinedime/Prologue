@@ -1,42 +1,48 @@
 """Choose targeted sampling windows from the original training graph."""
 
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from prologue.common.cost import cost_identity
-from prologue.common.io import content_id, read_json, write_json
+from prologue.common.capture import JsonObject
+from prologue.common.cost import WorkCatalog, cost_identity
+from prologue.common.io import read_json
 from prologue.host.acquisition.capture import NativeAttempt
-from prologue.host.acquisition.options import HostSampleOptions
-from prologue.host.acquisition.recording import LocalSession, PublishedCapture
-from prologue.host.acquisition.rules import EvidenceGap
-from prologue.host.libraries.release import asset_path
-from prologue.host.performance.requirements import WorkPoint
-from prologue.host.runtime.limits import AllowanceExhausted
-from prologue.integrations.frameworks.sglang.shared.lowering import AttentionCatalog
-from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.host.acquisition.options import HostSampleOptions, LocalAcquisitionOptions
+from prologue.host.acquisition.recording import PublishedCapture
+from prologue.host.performance.requirements import CostRequirements, WorkPoint
+from prologue.host.runtime.limits import OperationLimit
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
 from .host_samples import HostCostSamples
-from .recipes.attention import LocalAttention
+
+if TYPE_CHECKING:
+    from prologue.host.acquisition.costs import CostAcquisition, CostSource
+
+    from .bindings import SGLangLaunch
 
 
 class HostWindow:
     native_attempts = staticmethod(NativeAttempt.attempts)
 
-    def __init__(self, owner, name, job, points):
+    def __init__(self, owner: "SGLangSampling", name: str, job: JsonObject, points: set[WorkPoint]) -> None:
         self.owner, self.name, self.job = owner, name, job
         self.points = points
         self.ready = cost_identity(job) not in owner.measured_host
 
-    def collect(self, arguments, requested, limit, processing):
+    def collect(
+        self, arguments: LocalAcquisitionOptions, requested: set[WorkPoint], limit: OperationLimit,
+        processing: Callable[..., AbstractContextManager[float]],
+    ) -> None:
         source = self.owner.source
         launch = type(self.owner.launch)(self.job, source.deployment)
-        launch.require_recorded_placement(source.recording.inputs["deployment"])
         arguments = replace(arguments, source_image=source.recording.inputs["image"])
         launch.capture(arguments, limit, host_timing=True).run()
 
-    def samples(self, output, acquisition):
+    def samples(self, output: Path, acquisition: "CostAcquisition") -> Iterator[tuple[Path, JsonObject]]:
         source, work = self.owner.source, self.owner.source.projection / "work"
         for rank in source.ranks:
             path = source.output / f"{self.name}-{rank}-host.json"
@@ -47,63 +53,17 @@ class HostWindow:
             yield path, read_json(path)
 
 
-class SourceRuleWindow:
-    """Pass demand from an explicitly supplied training graph to the same local rule as direct queries."""
-
-    ready = True
-    @staticmethod
-    def native_attempts(directory):
-        return list(LocalSession(directory).attempts())
-
-    def __init__(self, owner, name):
-        self.owner, self.name = owner, name
-        self.points = {}
-
-    def collect(self, arguments, requested, limit, processing):
-        source = self.owner.source
-        self.owner.launch.require_recorded_placement(source.recording.inputs["deployment"])
-        queries = sorted((self.points[point] for point in requested), key=content_id)
-        acquisition = self.owner.launch.local_acquisition(None, arguments, training_sources=self.owner.sampling_sources)
-        receipt = acquisition.run(
-            arguments, queries, source.deployment, limit, processing, available_queries=self.points.values()
-        )
-
-        if receipt["status"] == "allowance_exhausted":
-            raise AllowanceExhausted(receipt["detail"])
-        if receipt["status"] == "native_failed":
-            raise EvidenceGap("capture_failed", detail=receipt["detail"], attempt=receipt["attempt"])
-        if receipt["status"] not in {"qualified", "incomplete", "untriggered"}:
-            raise EvidenceGap(
-                receipt["status"], **{key: receipt[key] for key in ("detail", "query", "attempt") if key in receipt}
-            )
-
-        self.assets = receipt["assets"]
-
-    def samples(self, output, acquisition):
-        source = self.owner.source
-        with acquisition.processing():
-            for ordinal, name in enumerate(self.assets):
-                product = read_json(asset_path(output, name))
-                origins = product["native_recordings"]
-                if source.recording.attempt_id not in origins:
-                    origins.insert(0, source.recording.attempt_id)
-                path = source.output / f"{self.name}-{ordinal}.json"
-                write_json(path, product)
-                yield path, product
-
-
 class SGLangSampling:
-    def __init__(self, launch, source):
+    def __init__(self, launch: "SGLangLaunch", source: "CostSource") -> None:
         self.launch, self.source = launch, source
-        self.host_points, self.attention = set(), {}
-        self.runner_input = AttentionCatalog.runner(launch.job)
+        self.host_points = set()
         self.single_request_host_points = set()
         self.protocol_services = set()
         self.measured_host = set()
         self.external = HostCostSamples.external_work(source.recording.source)
 
     @staticmethod
-    def cohort_widths(scopes):
+    def cohort_widths(scopes: Sequence[JsonObject]) -> list[int]:
         widths = []
         for scope in scopes:
             work = scope["work"]
@@ -115,7 +75,7 @@ class SGLangSampling:
             widths.append(width if parent is None else max(width, widths[parent]))
         return widths
 
-    def observe(self, rank, target, catalog, demand):
+    def observe(self, rank: int, target: str, catalog: WorkCatalog, demand: CostRequirements) -> None:
         widths = self.cohort_widths(catalog.graph["scopes"])
         for work, point in demand.observe_graph(target, catalog):
             definition = demand.definitions[point.definition]
@@ -124,47 +84,13 @@ class SGLangSampling:
                 self.host_points.add(point)
                 if widths[work["scope"]] <= 1:
                     self.single_request_host_points.add(point)
-            elif work["kind"] == "device" and self.runner_input and LocalAttention.matches(demand.work_query(point)):
-                self.attention.setdefault((point.domain, point.definition), len(self.attention))
 
         for identity, kind, features in self.external[rank]:
             point = demand.external(target, catalog.domain, identity, kind, features)
             self.host_points.add(point)
             self.protocol_services.add((point.domain, point.definition, point.interval, point.phase))
 
-    def sampling_sources(self):
-        source = self.source
-        stored = read_json(source.production / "result.json").get("sampling", {})
-
-        for rank in source.ranks:
-            if path := stored.get(str(rank)):
-                cut = read_json(asset_path(source.production, path))
-            else:
-                cut = AttentionCatalog.extract(source.recording.source, source.projection / "work", rank,
-                    source.identities(rank), self.runner_input, ScopedTasks.source)
-
-            yield source.recording.attempt_id, cut
-
-    def local_windows(self, demand):
-        windows = {}
-        for point in demand.points:
-            if point.phase == "decode" and (point.domain, point.definition) in self.attention:
-                lengths = LocalAttention.contexts(dict(point.axes))
-                if not LocalAttention.fits(self.launch.serving.instances[0].configuration, lengths):
-                    continue
-
-                name = f"decode-attention-{self.attention[point.domain, point.definition]}"
-                query = demand.work_query(point)
-            else:
-                continue
-
-            if name not in windows:
-                windows[name] = SourceRuleWindow(self, name)
-            windows[name].points[point] = query
-
-        return windows.values()
-
-    def windows(self, demand, samples):
+    def windows(self, demand: CostRequirements, samples: Iterable[JsonObject]) -> Iterator[HostWindow]:
         training = str(self.source.recording.directory)
         observations = (s.get("observation", {}) for s in samples)
         receipts = {Path(o["host"]) for o in observations if o.get("detailed") == training and "host" in o}
@@ -173,7 +99,6 @@ class SGLangSampling:
         self.measured_host.update(cost_identity(PublishedCapture(p).inputs["job"]) for p in receipts
                                   if (p / "result.json").is_file())
 
-        yield from self.local_windows(demand)
         job, serving = self.launch.job, self.launch.serving
         yield HostWindow(self, "observed-submission", job, self.host_points)
         if self.single_request_host_points and any(len(group) != 1 for group in serving.submission_groups):
@@ -193,7 +118,7 @@ class SGLangSampling:
 
 class BatchHostReuse:
     @staticmethod
-    def environment(domain):
+    def environment(domain: JsonObject) -> str:
         implementation = dict(domain["implementation"])
         implementation.pop("disaggregation_mode")
         if implementation["load_format"] == "dummy":
@@ -203,13 +128,15 @@ class BatchHostReuse:
                              + [implementation])
 
     @staticmethod
-    def local(definition, interval):
+    def local(definition: JsonObject, interval: int) -> bool:
         edges = ("children", "imports", "exports", "kv_accesses", "slot_accesses")
         return (definition.get("role") == "batch_transform" and definition["work"][interval]["kind"] == "host"
                 and not any(definition[field] for field in edges))
 
     @classmethod
-    def match(cls, demand, missing, sources):
+    def match(
+        cls, demand: CostRequirements, missing: Iterable[WorkPoint], sources: Mapping[Path, JsonObject],
+    ) -> list[JsonObject]:
         environments = {key: cls.environment(domain) for key, domain in demand.domains.items()
                         if domain["framework"] == "sglang"}
         needed = defaultdict(list)

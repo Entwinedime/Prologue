@@ -1,8 +1,8 @@
 # 物理性能层重构、Host 粗化、全仓闭包现代化与大范围实证 — 实时状态
 
-**更新日期**　2026-12-03
+**更新日期**　2026-12-04
 
-**进度**　**Phase 1–7A 均已通过独立审查并裁决 PASS**（重建后的 Phase 5 / Phase 6 / Phase 7A 均按四层宪法与双独立 Gemini 规划/审查协议收官：[phase7a/plan.md](phase7a/plan.md)、[phase7a/reviews/review-r2.md](phase7a/reviews/review-r2.md)）。已按用户最新指示在 **Phase 7A 结束后暂停汇报**，待用户放行后再启动 **Phase 7B（SGLang 观察层 18 原语贯通与采集配方重建）**。
+**进度**　**Phase 1–7B 均已通过独立审查并裁决 PASS**（重建后的 Phase 5 / Phase 6 / Phase 7A / Phase 7B 均按四层宪法与双独立 Gemini 规划/审查协议收官：[phase7b/plan.md](phase7b/plan.md)、[phase7b/reviews/review-r3.md](phase7b/reviews/review-r3.md)）。现正按用户指示连续推进 **Phase 8 → Phase 9（≥3 轮串行全仓代码质量优化，Impl=`gemini-4-carbon-high`）**，并于 **Phase 9 PASS 后停止汇报**（不自动启动 Phase 10）。
 
 **当前交接**　由权威 Agent（`gemini-4-neon-xhigh`）长期维护本窗口；按 [swarm-workflow.md](swarm-workflow.md) 逐 Phase 独立规划、实施、审查并显式 `commit + push`。
 
@@ -15,7 +15,7 @@
 | **Phase 5** | 验证层与公开示例彻底清场重建 | `verification/` + `example/` + `host/cli/commands/verify.py` | [phase-5](phases/phase-5-verification-examples-rebuild.md) | [phase5/plan.md](phase5/plan.md) · [review-r1.md](phase5/reviews/review-r1.md) | **已完成（PASS）** |
 | **Phase 6** | C++ 引擎、探针与共享层全量瘦身提纯 | `src/engine/` + `src/probes/` + `src/shared/` + 根 `CMakeLists.txt` | [phase-6](phases/phase-6-cpp-engine-probes-diet.md) | [phase6/plan.md](phase6/plan.md) · [review-r2.md](phase6/reviews/review-r2.md) | **已完成（PASS）** |
 | **Phase 7A** | Python 底座、平台底层与 SGLang 控制面重建 | `common` + `workers` + `integrations/{bindings,platforms,runtimes}` + `sglang/{abi,shared,control}` + `control` Dockerfile | [phase-7a](phases/phase-7a-python-core-platform-control-rebuild.md) | [phase7a/plan.md](phase7a/plan.md) · [review-r2.md](phase7a/reviews/review-r2.md) | **已完成（PASS）** |
-| **Phase 7B** | SGLang 观察层 18 原语贯通与采集配方重建 | `sglang/{observation,acquisition}` + `sglang` Dockerfile | [phase-7b](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | [phase7b/plan.md](phase7b/plan.md) · `phase7b/reviews/` | 待做（暂停待放行） |
-| **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · `phase8/reviews/` | 待做 |
+| **Phase 7B** | SGLang 观察层 18 原语贯通与采集配方重建 | `sglang/{observation,acquisition}` + `sglang` Dockerfile | [phase-7b](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | [phase7b/plan.md](phase7b/plan.md) · [review-r3.md](phase7b/reviews/review-r3.md) | **已完成（PASS）** |
+| **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · `phase8/reviews/` | **进行中（规划）** |
 | **Phase 9** | 全仓库串行代码质量优化（≥3 轮，Phase 5–8 收尾） | 全仓库（`src/` + `example/` + `docker/` + `docs/design/`；Impl=`carbon-high`） | [phase-9](phases/phase-9-repo-quality-polish.md) | [phase9/plan.md](phase9/plan.md) · `phase9/iter-{1,2,3}/` | 待做 |
 | **Phase 10** | 大范围实验验证与跨配置实证 | 全系统实证收官（*位于停止屏障之后*） | [phase-10](phases/phase-10-large-scale-validation.md) | [phase10/plan.md](phase10/plan.md) · `phase10/reviews/` | 待做 |

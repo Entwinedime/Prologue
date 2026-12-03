@@ -38,13 +38,13 @@ ENV LD_PRELOAD=/opt/prologue/lib/libprologue_ascend_observer.so:/opt/prologue/li
 
 WORKDIR /opt/prologue/collector
 COPY docker/images/sglang/pyproject.toml .
+COPY src/shared/performance_catalog.json ./share/prologue/performance_catalog.json
 COPY src/python/prologue/__init__.py ./python/prologue/
 COPY src/python/prologue/integrations/__init__.py ./python/prologue/integrations/
 COPY src/python/prologue/integrations/frameworks/__init__.py ./python/prologue/integrations/frameworks/
 COPY src/python/prologue/integrations/frameworks/sglang/__init__.py ./python/prologue/integrations/frameworks/sglang/
 COPY src/python/prologue/integrations/platforms/__init__.py ./python/prologue/integrations/platforms/
-COPY src/python/prologue/integrations/platforms/ascend/__init__.py src/python/prologue/integrations/platforms/ascend/spec.py src/python/prologue/integrations/platforms/ascend/trace_store.py src/python/prologue/integrations/platforms/ascend/clock.py ./python/prologue/integrations/platforms/ascend/
-COPY src/python/prologue/integrations/platforms/ascend/placement.py ./python/prologue/integrations/platforms/ascend/
+COPY src/python/prologue/integrations/platforms/ascend/__init__.py src/python/prologue/integrations/platforms/ascend/spec.py src/python/prologue/integrations/platforms/ascend/trace_store.py src/python/prologue/integrations/platforms/ascend/clock.py src/python/prologue/integrations/platforms/ascend/placement.py ./python/prologue/integrations/platforms/ascend/
 # The capture worker records and interprets traces.
 COPY src/python/prologue/integrations/platforms/ascend/runtime ./python/prologue/integrations/platforms/ascend/runtime/
 COPY src/python/prologue/integrations/platforms/ascend/analysis ./python/prologue/integrations/platforms/ascend/analysis/

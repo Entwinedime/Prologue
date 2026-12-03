@@ -18,3 +18,6 @@ include-package-data = false
 where = ["python"]
 include = ["prologue", "prologue.*"]
 namespaces = false
+
+[tool.setuptools.data-files]
+"share/prologue" = ["share/prologue/performance_catalog.json"]

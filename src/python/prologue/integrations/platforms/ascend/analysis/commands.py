@@ -1,30 +1,17 @@
 """Resolve stream command coordinates and scoped native sampling intervals."""
 
-import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Collection, Iterator
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from prologue.common.cost import WorkCatalog
-from prologue.common.io import write_json
 from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace, DeviceTask
-from prologue.integrations.platforms.ascend.runtime.export import AscendExport
 from prologue.integrations.platforms.ascend.trace_store import (
     ApiInterval,
-    DeviceTaskIntervals,
     Interval,
     NativeInterval,
     SdkTask,
-    SdkTrace,
     ThreadIntervals,
-    queue_marker,
-    read_host_counter,
-    read_sdk_trace,
-    task_flips,
 )
 
 
@@ -408,147 +395,3 @@ def tensor_layouts(environment: dict) -> set[str]:
     if environment["implementation"]["attention_backend"] == "ascend":
         layouts.add("packed_value")
     return layouts
-
-
-class ScopedTasks:
-    """Partition device work and profiler bookkeeping by the native scope that actually owns the interval."""
-
-    @staticmethod
-    def profile(root: Path, rank: int) -> AbstractContextManager:
-        import torch_npu.profiler as sdk
-
-        return sdk.profile(
-            activities=[sdk.ProfilerActivity.CPU, sdk.ProfilerActivity.NPU],
-            on_trace_ready=sdk.tensorboard_trace_handler(str(root / "native" / f"rank-{rank}"), analyse_flag=False),
-            experimental_config=sdk._ExperimentalConfig(profiler_level=sdk.ProfilerLevel.Level1,
-                                                        aic_metrics=sdk.AiCMetrics.AiCoreNone),
-        )
-
-    @staticmethod
-    def identity(row: SdkTask) -> tuple[str, str]:
-        return row.task_type, row.name
-
-    @classmethod
-    def source(
-        cls, capture: Path, trace: Path, rank: int, catalog: WorkCatalog, scopes: dict[int, int],
-        facts: dict,
-    ) -> dict[int, list]:
-        native = json.loads((capture / f"rank-{rank}.json").read_text(encoding="utf-8"))
-        profile, = (capture / "native" / f"rank-{rank}").glob("*_ascend_pt")
-        source = AscendTrace(profile, capture / "runtime", native, trace)
-        tasks = {(command.stream, command.begin, command.end): cls.identity(command.source.record)
-                 for command in StreamCommands(source).payload}
-        graph = catalog.graph
-
-        intervals = defaultdict(list)
-        for piece, _, interval, _ in catalog:
-            scope = piece["scope"]
-            if scope not in scopes or piece["kind"] != "device":
-                continue
-
-            lane = piece["resource"]
-            resource = graph["resources"][lane]
-            stream = int(resource["identity"].removeprefix("stream/"))
-            start, finish = (graph["evidence"]["events"][piece[side]]["order"] for side in ("start", "finish"))
-            parts = [tasks[stream, a, b] for a, b in facts["resources"][lane]["payload"] if start <= a and b <= finish]
-            intervals[scope].append((stream, start, interval, parts))
-
-        # A stream-local sampling window must identify every device interval and its complete payload.
-        partitions = {}
-        for scope, parts in intervals.items():
-            if len({part[0] for part in parts}) == 1 and all(part[3] for part in parts):
-                partitions[scope] = [(index, tasks) for _, _, index, tasks in sorted(parts)]
-
-        return partitions
-
-    @classmethod
-    def connections(cls, trace: SdkTrace, markers: dict[str, Interval[str]]) -> dict[str, set[int]]:
-        enqueues = AscendTrace.queue_index(trace.enqueue)
-        dequeues = ThreadIntervals(trace.dequeue)
-        windows = ThreadIntervals(markers.values())
-        connections = defaultdict(set)
-
-        for api in trace.apis:
-            dequeue = dequeues.enclosing(api)
-            origin = enqueues[dequeue.record.correlation_id] if dequeue else api
-            if (marker := windows.enclosing(origin)) is not None:
-                name = marker.record
-                if name.endswith("/call") or api.record.api_id == "aclrtRecordEvent":
-                    connections[name].add(api.record.connection_id)
-
-        return connections
-
-    @classmethod
-    def selected(cls, scope: str, markers: dict[str, Interval[str]], connections: dict[str, set[int]],
-                 tasks: list[SdkTask], times: DeviceTaskIntervals) -> dict:
-        start, work, stop = (f"{scope}/{name}" for name in ("begin", "call", "end"))
-        if any(name not in markers for name in (start, work, stop)):
-            return {"reason": "missing_scope_marker"}
-
-        owned = connections[work]
-        endpoints = []
-        for name in (start, stop):
-            endpoints.append([r for r in tasks if r.connection_id in connections[name]
-                              and r.task_type == "EVENT_RECORD"])
-
-        if any(len(items) != 1 for items in endpoints):
-            return {"reason": "unresolved_device_timer"}
-        begin, end = (items[0] for items in endpoints)
-        stream = begin.stream
-
-        lane = sorted((r for r in tasks if r.stream == stream), key=lambda task: task.position)
-        if end not in lane or lane.index(end) <= lane.index(begin):
-            return {"reason": "unordered_device_timers"}
-        measured = lane[lane.index(begin) + 1:lane.index(end)]
-        linked = sum(r.connection_id in owned for r in tasks)
-
-        if len(measured) != linked or any(r.connection_id not in owned for r in measured):
-            return {"reason": "scope_and_stream_disagree"}
-
-        payload = []
-        for row in measured:
-            begin_ns, end_ns = times.interval(row)
-            payload.append([*cls.identity(row), end_ns - begin_ns])
-
-        return {"tasks": payload}
-
-    @classmethod
-    def measured(cls, profile: Path, trace: Path, calls: list[dict]) -> None:
-        counter, times = read_host_counter(profile), DeviceTaskIntervals(trace.parent)
-        sdk = read_sdk_trace(trace, counter)
-        samples = defaultdict(list)
-        for interval in sdk.samples:
-            samples[interval.record].append(interval)
-
-        markers = {name: values[0] for name, values in samples.items() if len(values) == 1}
-        connections = cls.connections(sdk, markers)
-        flips = task_flips(profile)
-        tasks = [task for task in sdk.tasks if not queue_marker(task, flips)]
-
-        for call in calls:
-            call.update(cls.selected(call["scope"], markers, connections, tasks, times))
-
-    @classmethod
-    def export_calls(cls, directory: Path, rank: int, calls: list[dict]) -> None:
-        profiles = defaultdict(list)
-        for call in calls:
-            if "profile" in call:
-                profiles[call["profile"]].append(call)
-
-        for name, group in profiles.items():
-            root = directory / name
-            profile, = (root / "native" / f"rank-{rank}").glob("*_ascend_pt")
-            with TemporaryDirectory(dir=root) as temporary:
-                data = Path(temporary) / "sdk"
-                AscendExport.run(root, rank, data)
-                cls.measured(profile, data / "trace.json", group)
-
-    @classmethod
-    def publish(cls, directory: Path) -> None:
-        manifest = json.loads((directory / "capture.json").read_text(encoding="utf-8"))
-        for instance in manifest["instances"]:
-            for actor, relative in instance["attention_samples"].items():
-                path = directory / relative
-                record = json.loads(path.read_text(encoding="utf-8"))
-                cls.export_calls(directory, int(actor), record["calls"])
-                write_json(path, record)

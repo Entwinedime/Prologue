@@ -1,19 +1,18 @@
 """Open the native observation window and submit its paced request groups."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from prologue.common.capture import ProfileWindow
-from prologue.common.io import write_json
+from prologue.common.capture import JsonObject, ProfileWindow
+from prologue.common.io import read_json, write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmissions
+from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
 from prologue.integrations.platforms.ascend.placement import WorkerPlacement
 from prologue.integrations.platforms.ascend.runtime.export import AscendExport
 from prologue.integrations.platforms.ascend.runtime.profiling import npu_api
@@ -54,7 +53,7 @@ class ObservationWindow:
 
                 return
 
-    def receive(self, requests: list[str], time_ns: int, *, ingress: bool, attempt=None) -> None:
+    def receive(self, requests: list[str], time_ns: int, *, ingress: bool, attempt: JsonObject | None = None) -> None:
         observed = [request for request in requests if request in self.requests["source"]]
         if attempt is not None and (observed or (self.phase == "source" and not self.drained)):
 
@@ -105,7 +104,7 @@ class ObservationWindow:
     def ready(cls, directory: Path, ranks: Iterable[int], phase: str, state: str) -> bool:
         markers = [cls.marker(directory, rank) for rank in ranks]
         return all(
-            path.is_file() and json.loads(path.read_text()) == {"phase": phase, "state": state} for path in markers
+            path.is_file() and read_json(path) == {"phase": phase, "state": state} for path in markers
         )
 
     @classmethod
@@ -130,7 +129,7 @@ class NativeProfiles:
         )
 
     @staticmethod
-    def windows(directory, observed, single_device, instances):
+    def windows(directory: Path, observed: Sequence[int], single_device: bool, instances: int) -> list[ProfileWindow]:
         if not single_device:
             return [ProfileWindow(tuple(observed))]
         if instances > 1:
@@ -143,7 +142,7 @@ class NativeProfiles:
         return [ProfileWindow((rank,), replay=True) for rank in observed]
 
     @staticmethod
-    def wait(directory: Path, ranks, participants, protocol_directory) -> None:
+    def wait(directory: Path, ranks: Sequence[int], participants: Iterable[int], protocol_directory: Path) -> None:
         published = [directory / "native" / f"rank-{rank}" for rank in ranks]
         protocols = [protocol_directory / f"rank-{rank}.json" for rank in participants]
 
@@ -235,7 +234,7 @@ class EngineSubmissions:
                        for group in (groups if groups is not None else [list(indices)])]
         self.delivery: list[dict[str, Any]] = []
 
-    def prepare(self, prefix: str, bootstrap: dict | None, first_room: int) -> None:
+    def prepare(self, prefix: str, bootstrap: JsonObject | None, first_room: int) -> None:
         self.prefix = prefix
         self.protocol_requests = {}
 
@@ -265,7 +264,7 @@ class EngineSubmissions:
     def request_groups(self) -> list[list[str]]:
         return [[identity for payload, _ in group for identity in payload["rid"]] for group in self.submissions]
 
-    async def run(self, endpoint: Any, clock: Any, barrier: Any, directory, ranks) -> None:
+    async def run(self, endpoint: Any, clock: Any, barrier: Any, directory: Path, ranks: Sequence[int]) -> None:
         origin_ns = clock.origin.value
         phase = "source" if self.prefix == RequestSubmissions.observed else self.prefix
 
@@ -301,8 +300,8 @@ class EngineSubmissions:
             self.check_responses(self.prefix, [row for response in responses for row in response], indices)
 
     async def submit_at(
-        self, endpoint: Any, payload: dict, record: dict, started_ns: int, submission_order: asyncio.Lock,
-    ) -> list[dict]:
+        self, endpoint: Any, payload: JsonObject, record: JsonObject, started_ns: int, submission_order: asyncio.Lock,
+    ) -> list[JsonObject]:
         deadline_ns = started_ns + record["scheduled_ns"]
 
         # A FIFO lock orders the deadlines and Engine calls even when timer wakeups bunch together.
@@ -314,7 +313,7 @@ class EngineSubmissions:
 
         return [row async for row in responses if row["meta_info"]["finish_reason"] is not None]
 
-    def check_responses(self, prefix: str, rows: list[dict], indices: list[int]) -> None:
+    def check_responses(self, prefix: str, rows: list[JsonObject], indices: list[int]) -> None:
         expected = {}
         for index in indices:
             request = self.ingress.requests[index]
@@ -341,20 +340,20 @@ class EngineSubmissions:
 
 
 class LocalProbe:
-    def __init__(self, job, output):
+    def __init__(self, job: JsonObject, output: Path) -> None:
         self.job, self.output = job, output
 
     @staticmethod
-    def runner_args(native, configuration, model):
+    def runner_args(native: Any, configuration: NativeConfiguration, model: dict[str, str]) -> Any:
         args = native.ServerArgs(**configuration.runner_options(model))
         native._set_envs_and_config(args)
         return args
 
-    def publish(self, revision, starts, **evidence):
+    def publish(self, revision: str, starts: int, **evidence: object) -> None:
         publish_capture(self.output, revision, starts, **evidence)
 
 
-def activate_device(rank, world, staged):
+def activate_device(rank: int, world: int, staged: bool) -> int:
     device = 0 if staged else rank
     WorkerPlacement.bind_worker(device)
 
@@ -365,15 +364,15 @@ def activate_device(rank, world, staged):
     return device
 
 
-def publish_facts(directory, rank, raw, sdk, name):
-    from prologue.integrations.frameworks.sglang.observation.layout import observed_graph
+def publish_facts(directory: Path, rank: int, raw: JsonObject, sdk: Path, name: str) -> None:
+    from prologue.integrations.frameworks.sglang.observation.entry import observed_graph
 
     AscendExport.run(directory, rank, sdk)
     facts = observed_graph(directory, rank, raw, sdk / "trace.json", evidence=False).document()
     write_json(directory / name, facts)
 
 
-def publish_capture(directory, revision, starts, **evidence):
+def publish_capture(directory: Path, revision: str, starts: int, **evidence: object) -> None:
     write_json(directory / "capture.json", {
         "framework_revision": revision, "engine_starts": 0, "model_runner_starts": starts, **evidence,
     })

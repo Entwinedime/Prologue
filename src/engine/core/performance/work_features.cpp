@@ -194,9 +194,11 @@ const std::string * topology_link(const CommunicationGroup & group, const Domain
 std::optional<WorkDescriptor> describe_declared_primitives(const GraphWork & work, const GraphScope & scope, const DomainContext & context) {
     auto env = scope.info.parameters;
     decltype(DomainContext::attributes) local;
-    if (const auto & batch = scope.info.work) {
-        bind_batch(env, batch->admitted_members());
-        if (!batch->phase.empty()) local.emplace("phase", batch->phase);
+    const auto & batch = scope.info.work;
+    const auto members = batch ? batch->admitted_members() : std::span<const BatchMember>{};
+    if (batch) {
+        bind_batch(env, members);
+        if (!batch->phase.empty()) local.emplace("phase", batch->phase == "prefill" ? "extend" : batch->phase);
     }
     if (scope.communication) {
         local.emplace("group_size", static_cast<std::int64_t>(scope.communication->members.size()));
@@ -208,6 +210,20 @@ std::optional<WorkDescriptor> describe_declared_primitives(const GraphWork & wor
 
     WorkDescriptor descriptor;
     for (const auto & step : work.primitives) {
+        local.erase("distribution_regime");
+        if (step.primitive == PrimitiveId::PagedAttention && !members.empty()) {
+            const auto uniform = std::ranges::all_of(members, [&first = members.front()](const BatchMember & member) {
+                return member.context_tokens == first.context_tokens && member.new_tokens == first.new_tokens;
+            });
+            local.emplace("distribution_regime", std::string(uniform ? "uniform" : "skew"));
+        }
+        if (step.primitive == PrimitiveId::MoeGroupedGemm && step.features.contains("max_expert_load") && !step.partition.contains("distribution_regime")) {
+            const auto active = env.at("expert_active_count");
+            const auto maximum = env.at("expert_max_load");
+            const auto routes = env.at("expert_received_tokens");
+            local.emplace("distribution_regime", std::string(batch_mul(active, maximum) == routes ? "uniform" : "skew"));
+        }
+
         auto partition = partition_for(step.primitive, context, local, step.partition);
         if (!partition) return {};
         NamedFeatures features;
@@ -247,8 +263,16 @@ std::optional<double> payload_bytes(const TensorObservation & operand, std::stri
     return static_cast<double>(bytes / divisor);
 }
 
+std::string_view canonical_operation(std::string_view operation) {
+    if (operation == "all_gather_into_tensor") return "all_gather";
+    if (operation == "reduce_scatter_tensor") return "reduce_scatter";
+    if (operation == "all_to_all_single") return "all_to_all";
+    return operation;
+}
+
 std::optional<WorkDescriptor> describe_communication(const GraphWork & work, const GraphScope & scope, const DomainContext & context) {
     const auto & group = *scope.communication;
+    const auto operation = canonical_operation(group.operation);
     const auto size = static_cast<std::int64_t>(group.members.size());
     if (size < 2) return {};
     const auto backend = scope.info.bindings ? scope.info.bindings->collective_backend : CollectiveBackend::Unknown;
@@ -281,7 +305,7 @@ std::optional<WorkDescriptor> describe_communication(const GraphWork & work, con
 
     if (link) local.emplace("topology_link", *link);
     local.emplace("group_size", size);
-    if (group.operation == "all_to_all" && backend == CollectiveBackend::HcclAllToAll && group.peer_rows) {
+    if (operation == "all_to_all" && backend == CollectiveBackend::HcclAllToAll && group.peer_rows) {
         local.emplace("backend", std::string("hccl_a2a"));
         local.emplace("observation_scope", std::string("rank_local"));
         double total = 0, send = 0, receive = 0, own = 0;
@@ -310,7 +334,7 @@ std::optional<WorkDescriptor> describe_communication(const GraphWork & work, con
     if (backend != CollectiveBackend::Hccl) return {};
     for (std::size_t i = 0; i < std::size(kPrimitives); ++i) {
         const auto & spec = kPrimitives[i];
-        if (spec.byte_source != "input" || spec.operation != group.operation) continue;
+        if (spec.byte_source != "input" || spec.operation != operation) continue;
         const auto bytes = payload_bytes(*operand, dtype, spec.divide_by_group ? size : 1);
         if (!bytes) return {};
         return primitive_work(static_cast<PrimitiveId>(i),

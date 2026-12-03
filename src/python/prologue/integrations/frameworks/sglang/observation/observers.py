@@ -1,14 +1,16 @@
 """Observe live scheduler, model and CPU timing at the native serving boundaries."""
 
-from __future__ import annotations
-
-import json
+import threading
 import time
-from functools import partial
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial, update_wrapper
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from prologue.common.io import write_json
+from prologue.common.capture import JsonObject
+from prologue.common.io import read_json, write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, image_revision
 from prologue.integrations.frameworks.sglang.observation.call_ports import NativeModelObservation
@@ -16,32 +18,41 @@ from prologue.integrations.frameworks.sglang.observation.communications import (
     NativeCommunications,
 )
 from prologue.integrations.frameworks.sglang.observation.experts import ExpertScopes, NativeContent, NativeExpertRoutes
-from prologue.integrations.frameworks.sglang.observation.host_timing import received_requests
 from prologue.integrations.frameworks.sglang.observation.kv_scopes import NativeKvScopes
 from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
 from prologue.integrations.frameworks.sglang.observation.pipeline import PipelineScopes
-from prologue.integrations.frameworks.sglang.observation.resource_history import NativeResourceHistory
+from prologue.integrations.frameworks.sglang.observation.primitives import ObservationMode
 from prologue.integrations.frameworks.sglang.observation.serving import FlowScopes
+from prologue.integrations.frameworks.sglang.observation.timing import received_requests
 from prologue.integrations.frameworks.sglang.observation.window import NativeProfiles, ObservationWindow
 from prologue.integrations.frameworks.sglang.observation.worker_layout import NativeWorkerLayout
+from prologue.integrations.frameworks.sglang.shared.resources import PoolCoordinates
 from prologue.integrations.frameworks.sglang.shared.transport import MetadataTransfers, PipelineABI
+from prologue.integrations.platforms.ascend.runtime.profiling import AscendMarkers
+
+if TYPE_CHECKING:
+    import torch
+
+    from prologue.integrations.frameworks.sglang.observation.staging import ShardTransport
 
 
 class SGLangObservation(NativeModelObservation):
-    def __init__(self, description: dict[str, Any], markers) -> None:
+    def __init__(self, description: dict[str, Any], markers: AscendMarkers) -> None:
 
         self.description = description
         self.framework_revision = image_revision()
         self.directory = Path(description["output"])
         self.kv_pools = self.directory / "kv-pools"
         self.window = ObservationWindow(self.directory, description)
-        super().__init__(markers, description["mode"], resource_trace=description["resource_trace"])
+        resource_trace = ObservationMode(description["observation_mode"]) == ObservationMode.RESOURCE_TRACE
+        super().__init__(markers, description["mode"], resource_trace=resource_trace)
         self.content = NativeContent(description, self.tensors.auxiliary)
         self.aliases = self.content.aliases
 
-        if description["resource_trace"]:
+        if resource_trace:
 
             self.resource_history = NativeResourceHistory(self)
+        self.modules = ModelScopes(self)
         self.parallel = {}
         self.routing = None
 
@@ -54,7 +65,7 @@ class SGLangObservation(NativeModelObservation):
             )
 
     @property
-    def protocol_enabled(self):
+    def protocol_enabled(self) -> bool:
 
         # Nonrepresentative workers still supply protocol evidence until the source group drains.
         return self.window.phase == "source" and not self.window.drained
@@ -67,7 +78,6 @@ class SGLangObservation(NativeModelObservation):
         self.parallel, self.groups = self.worker.parallel, self.worker.groups
         self.implementation = self.worker.implementation
         self.tensors.namespace = f"rank/{self.parallel['rank']}/"
-        self.modules = ModelScopes(self)
         self.modules.attach_model(runner.model)
 
         if self.routing is not None:
@@ -91,21 +101,16 @@ class SGLangObservation(NativeModelObservation):
         )
         self.roles = self.worker.roles(sites, self.modules.expert_layers, conditions)
 
-        if any(worker["expert_layers"] for worker in self.roles.workers) != (self.routing is not None):
-            raise ValueError(
-                "MoE models require a declared expert topology and routes; dense models do not accept them"
-            )
-
         self.content.configure(self.roles.workers)
 
-    def plan_roles(self):
+    def plan_roles(self) -> list[int]:
         peers = None
         if self.description["mode"] != "null":
             from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import PdPeerBindings
 
             workers = {}
             for path in self.kv_pools.glob("*.json"):
-                worker = json.loads(path.read_text())
+                worker = read_json(path)
                 workers[worker["parallel"]["rank"]] = worker
 
             peers = PdPeerBindings(workers)
@@ -131,7 +136,7 @@ class SGLangObservation(NativeModelObservation):
 
         return original(scheduler, request)
 
-    def receive(self, original: Any, receiver: Any, *, ingress=False) -> Any:
+    def receive(self, original: Any, receiver: Any, *, ingress: bool = False) -> Any:
         attempt = None
         if (ingress and self.resource_history is not None and self.selected
                 and receiver.ps.pp_rank == 0 and receiver.ps.attn_tp_rank == 0 and receiver.ps.attn_cp_rank == 0):
@@ -235,7 +240,7 @@ class SGLangObservation(NativeModelObservation):
                 self.window.complete(self.parallel["rank"], scheduler.idle_sleeper is not None)
         return original(scheduler)
 
-    def install(self, device_api, shard_transport) -> None:
+    def install(self, device_api: Any, shard_transport: "ShardTransport | None") -> None:
 
         receiver = SYMBOLS.scheduler_request_receiver
         HookTable.group({
@@ -248,6 +253,7 @@ class SGLangObservation(NativeModelObservation):
             SYMBOLS.scheduler_flush_wrapper_init: self.flush_wrapper,
         }).install()
         ModelScopes.install_batch_hooks(self)
+        self.modules.install_leaves()
         self.request_state.install()
         self.calls = FlowScopes(self)
         self.communications = NativeCommunications(self)
@@ -277,3 +283,269 @@ class SGLangObservation(NativeModelObservation):
         self.content.install()
         if self.routing is not None:
             self.routing.install()
+
+
+@dataclass
+class IndexValues:
+    tensor: object
+    offset: int
+
+    def document(self) -> list[int]:
+        return [PoolCoordinates.logical(int(value), self.offset) for value in self.tensor.tolist()]
+
+
+class NativeResourceHistory:
+    def __init__(self, observation: SGLangObservation) -> None:
+        self.observation = observation
+        self.events = []
+        self.reads = []
+        self.bindings = []
+        self.initial = None
+        self.final = None
+        self.fields = {}
+        self.state_events = []
+        self.state_free = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self.observation.active and self.observation.selected
+
+    def indices(self, values: "torch.Tensor | None", offset: int) -> IndexValues | None:
+        if values is None:
+            return None
+
+        # Freeze mutable device views asynchronously; CPU materialization happens only after the window drains.
+        with self.observation.tensors.metadata():
+            return IndexValues(values.detach().clone(), offset)
+
+    @staticmethod
+    def node(value: Any) -> int | None:
+        return None if value is None else value.id
+
+    def available(self) -> dict[str, int]:
+
+        # Diagnostic snapshots call the original readers, never the hooks for real control observations.
+        return {name: int(original()) // unit for name, (original, unit) in self.capacity_readers.items()}
+
+    def begin(self) -> None:
+        self.initial = {
+            "page_size": self.page_size,
+            "page_capacity": self.allocator.size // self.page_size,
+            "free_slots": [PoolCoordinates.logical(int(slot)) for slot in self.slots.free_slots],
+            "free_pages": self.indices(self.allocator.free_pages, 1),
+            "released_pages": self.indices(self.allocator.release_pages, 1),
+            "available": self.available(),
+            "state_slots": {
+                field: {"capacity": pool.size, "free": list(pool.free_slots)} for field, pool in self.fields.items()
+            },
+        }
+
+    def wrap(self, owner: Any, method: str, hook: Callable[..., Any], *bound: object) -> Callable[..., Any]:
+        original = getattr(owner, method)
+
+        def observed(*args: Any, **kwargs: Any) -> Any:
+            if self.enabled:
+                return hook(*bound, original, *args, **kwargs)
+            return original(*args, **kwargs)
+
+        setattr(owner, method, update_wrapper(observed, original))
+        return original
+
+    def bind_field(self, field: str, allocator: Any) -> None:
+        self.fields[field] = allocator
+        operation = {"kind": "state_slots", "field": field, "operation": "available"}
+        self.wrap(allocator, "available_size", self.read_capacity, operation, 1)
+        for name, operation in (("alloc", "allocate"), ("free", "release")):
+            self.wrap(allocator, name, self.state_operation, field, operation)
+
+    def state_operation(self, field: str, operation: str, original: Callable[..., Any], *args: Any) -> Any:
+        record = {"field": field, "operation": operation}
+        if operation == "release":
+            record["slot"], = args
+        self.state_events.append(record)
+        record["begin_raw_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        result = original(*args)
+        record["end_raw_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        if operation == "allocate":
+            record["slot"] = result
+        return result
+
+    def state_binding(self, field: str, request: Any, slot: int) -> None:
+        if self.enabled:
+            self.state_events.append(
+                {
+                    "field": field,
+                    "operation": "bind",
+                    "request": self.observation.content.aliases[request.rid],
+                    "slot": slot,
+                }
+            )
+
+    def batch(self, scope: int, batch: Any) -> None:
+        if not self.enabled:
+            return
+
+        # Read the table consumed by attention, including cached prefixes, rather than replaying allocator results.
+        with self.observation.tensors.metadata():
+            for req, slot, length in zip(
+                batch.reqs, batch.req_pool_indices_cpu.tolist(), batch.seq_lens_cpu.tolist(), strict=True
+            ):
+                self.bindings.append({
+                    "scope": scope, "request": self.observation.content.aliases[req.rid],
+                    "slot": PoolCoordinates.logical(int(slot)), "begin": 0,
+                    "indices": self.indices(self.slots.req_to_token[slot, :length], self.page_size),
+                })
+
+    @staticmethod
+    def page_ranges(indices: Iterable[int], page_size: int) -> list[list[int]]:
+        ranges = []
+        for index in indices:
+            page, offset = divmod(index, page_size)
+            if ranges and ranges[-1][0] == page and ranges[-1][2] == offset:
+                ranges[-1][2] += 1
+            else:
+                ranges.append([page, offset, offset + 1])
+        return ranges
+
+    @contextmanager
+    def event(self, operation: str, *, query: bool = False) -> Iterator[JsonObject]:
+        capture = self.observation.capture
+        scope = capture.current.get()
+
+        # Resource wrappers can suspend the current segment; its invocation still encloses the whole operation.
+        if capture.scopes[scope]["role"] == "segment":
+            scope = capture.scopes[scope]["parent"]
+        record = {
+            "scope": scope, "thread": threading.get_native_id(),
+            "operation": operation, "begin_raw_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW),
+        }
+        (self.reads if query else self.events).append(record)
+        yield record
+        record["end_raw_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+        if not query:
+            record["available"] = self.available()
+
+    def read_capacity(self, operation: str, unit: int, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        with self.event(operation, query=True) as record:
+            record["control"] = not self.observation.calls.resources.in_resource.get()
+            result = original(*args, **kwargs)
+        record["result"] = int(result) // unit
+        return result
+
+    def allocate_slots(self, original: Callable[..., Any], reqs: Sequence[Any]) -> Any:
+        requests = [self.observation.content.aliases[req.rid] for req in reqs]
+        with self.event({"kind": "slots", "requests": requests}) as record:
+            result = original(reqs)
+        record["result"] = None if result is None else [PoolCoordinates.logical(int(slot)) for slot in result]
+        return result
+
+    def release_slot(self, original: Callable[..., Any], req: Any) -> Any:
+        operation = {
+            "kind": "release_request", "request": self.observation.content.aliases[req.rid],
+            "slot": PoolCoordinates.logical(int(req.req_pool_idx)),
+        }
+        with self.event(operation):
+            return original(req)
+
+    def allocate_pages(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        with self.event({"kind": "allocate", "entry": original.__name__}) as record:
+            result = original(*args, **kwargs)
+        record["indices"] = self.indices(result, self.page_size)
+        return result
+
+    def release_pages(self, original: Callable[..., Any], free_index: "torch.Tensor") -> Any:
+        operation = {
+            "kind": "release_pages", "grouped": not self.allocator.is_not_in_free_group,
+            "indices": self.indices(free_index, self.page_size),
+        }
+        with self.event(operation):
+            return original(free_index)
+
+    def match(self, original: Callable[..., Any], params: Any) -> Any:
+        operation = {"kind": "prefix", "operation": "match", "key_tokens": list(params.key.raw_token_ids())}
+        with self.event(operation) as record:
+            result = original(params)
+        record["result"] = {
+            "node": self.node(result.last_device_node),
+            "indices": self.indices(result.device_indices, self.page_size),
+        }
+        return result
+
+    def insert(self, original: Callable[..., Any], params: Any) -> Any:
+        operation = {
+            "kind": "prefix", "operation": "insert", "key_tokens": list(params.key.raw_token_ids()),
+            "indices": self.indices(params.value, self.page_size),
+        }
+        with self.event(operation) as record:
+            result = original(params)
+        record["result"] = {"node": self.node(result.last_device_node), "existing_tokens": result.prefix_len}
+        return result
+
+    def lock(self, acquire: bool, original: Callable[..., Any], node: Any, *args: Any, **kwargs: Any) -> Any:
+        with self.event({"kind": "prefix", "operation": "lock", "node": self.node(node), "acquire": acquire}) as record:
+            result = original(node, *args, **kwargs)
+        record["result"] = result.delta
+        return result
+
+    def evict(self, original: Callable[..., Any], params: Any) -> Any:
+        with self.event({"kind": "prefix", "operation": "evict", "tokens": params.num_tokens}) as record:
+            result = original(params)
+        record["result"] = result.num_tokens_evicted
+        return result
+
+    def bind(self, cache: Any, allocator: Any, slots: Any) -> None:
+        self.cache, self.allocator, self.slots = cache, allocator, slots
+        self.page_size = allocator.page_size
+        self.capacity_readers = {}
+
+        for owner, method, resource, unit in (
+            (slots, "available_size", "slots", 1),
+            (allocator, "available_size", "pages", self.page_size),
+            (cache, "evictable_size", "evictable_tokens", 1),
+            (cache, "protected_size", "protected_tokens", 1),
+        ):
+            operation = {"kind": "capacity", "resource": resource}
+            self.capacity_readers[resource] = self.wrap(owner, method, self.read_capacity, operation, unit), unit
+
+        for owner, methods in (
+            (slots, {"alloc": self.allocate_slots, "free": self.release_slot}),
+            (allocator, {"alloc": self.allocate_pages, "alloc_extend": self.allocate_pages,
+                         "alloc_decode": self.allocate_pages, "free": self.release_pages}),
+            (cache, {"match_prefix": self.match, "insert": self.insert, "inc_lock_ref": partial(self.lock, True),
+                     "dec_lock_ref": partial(self.lock, False), "evict": self.evict}),
+        ):
+            for name, hook in methods.items():
+                self.wrap(owner, name, hook)
+
+    @classmethod
+    def materialize(cls, value: Any) -> Any:
+        match value:
+            case IndexValues():
+                return value.document()
+            case dict():
+                return {key: cls.materialize(item) for key, item in value.items()}
+            case list():
+                return [cls.materialize(item) for item in value]
+            case _:
+                return value
+
+    def close(self) -> None:
+
+        # Native flush resets the pools next; preserve the end-of-serving state before it runs.
+        self.final = self.available()
+        self.state_free = {field: list(pool.free_slots) for field, pool in self.fields.items()}
+        self.initial = self.materialize(self.initial)
+        self.events = self.materialize(self.events)
+        self.bindings = self.materialize(self.bindings)
+        for binding in self.bindings:
+            binding["ranges"] = self.page_ranges(binding.pop("indices"), self.page_size)
+
+    def document(self) -> JsonObject:
+        return {
+            "rank": self.observation.parallel["rank"], "clock": "monotonic_raw_ns",
+            "initial": self.initial, "final": self.final, "events": self.events, "bindings": self.bindings,
+            "state_events": self.state_events,
+            "state_free": self.state_free,
+            "reads": self.reads,
+        }

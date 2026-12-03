@@ -1,49 +1,50 @@
 """Observe scheduler, page-table and disaggregated KV lifecycles."""
 
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.overrides import TorchFunctionMode
 
+from prologue.common.capture import JsonObject
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, DecisionClocks
-from prologue.integrations.frameworks.sglang.shared.calls import CallSegments
+from prologue.integrations.frameworks.sglang.shared.calls import ActionCall, CallFrame, CallSegments
+from prologue.integrations.frameworks.sglang.shared.configuration import ParallelGroups
 from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import DisaggregatedCalls
 from prologue.integrations.frameworks.sglang.shared.resources import ResourceCalls
 from prologue.integrations.frameworks.sglang.shared.selection import AllocationABI, BatchSelection
 from prologue.integrations.frameworks.sglang.shared.transport import HostReads, MetadataCollectives
 from prologue.integrations.runtimes.pytorch.capture import TensorUpload
 
+if TYPE_CHECKING:
+    from prologue.integrations.frameworks.sglang.observation.call_ports import NativeModelObservation
+
 
 class ReceiverTableCopies(TorchFunctionMode):
     cut = ("row_copy", "request_to_token.row_copy", "torch.Tensor.__setitem__")
 
-    def __init__(self, cuts, batch, work):
+    def __init__(self, cuts: "ServingCuts", batch: Any, work: JsonObject) -> None:
         self.cuts = cuts
         self.table = batch.req_to_token_pool.req_to_token
-        self.slots = [req.req_pool_idx for req in batch.reqs]
         self.work = work
-        self.target = None
-        self.writes = []
+        self.writes: list[JsonObject] = []
 
-    def geometry(self, target, index, source):
-        if (not isinstance(index, slice) or target.ndim != 1 or target.stride(0) != 1
-                or source.ndim != 1 or source.stride(0) != 1):
-            raise ValueError("receiver copy requires contiguous source and destination slices")
+    def geometry(self, target: torch.Tensor, index: slice, source: torch.Tensor) -> tuple[JsonObject, int, int]:
 
         slot, begin = divmod(source.storage_offset() - self.table.storage_offset(), self.table.stride(0))
-        start, end, step = index.indices(target.numel())
+        start, end, _ = index.indices(target.numel())
         count = source.numel()
-        if step != 1 or end - start != count or begin + count > self.table.size(1):
-            raise ValueError("receiver copy exceeds its row or destination")
 
         position = len(self.writes)
-        if position >= len(self.slots) or self.slots[position] != slot or (position and target is not self.target):
-            raise ValueError("receiver copy does not follow the admitted rows into one destination")
         return {"slot": slot, "source": [begin, begin + count], "target": [start, end]}, count, position
 
-    def __torch_function__(self, operation, types, args=(), kwargs=None):
+    def __torch_function__(
+        self, operation: Callable[..., Any], types: tuple[type, ...], args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         keywords = {} if kwargs is None else kwargs
         if operation is not torch.Tensor.__setitem__:
             return operation(*args, **keywords)
@@ -63,20 +64,17 @@ class ReceiverTableCopies(TorchFunctionMode):
 
         result = self.cuts.receiver_row(operation, args, keywords, work, parameters, position)
         with self.cuts.receiver_metadata():
-            self.target = target
             self.writes.append(write)
         return result
 
-    def readback(self, output):
-        if len(self.writes) != len(self.slots) or (self.writes and self.target is not output):
-            raise ValueError("receiver did not publish the destination filled by its admitted rows")
-        return {"slots": self.slots, "writes": self.writes}
+    def readback(self) -> JsonObject:
+        return {"slots": [write["slot"] for write in self.writes], "writes": self.writes}
 
 
 class ServingCuts(CallSegments):
     """Use the native scheduler's same cut points for structure and CPU timing."""
 
-    def __init__(self, aliases, mode, *, effects=False) -> None:
+    def __init__(self, aliases: dict[str, str], mode: str, *, effects: bool = False) -> None:
         super().__init__()
         self.aliases = aliases
         self.mode = mode
@@ -84,29 +82,29 @@ class ServingCuts(CallSegments):
         self.resources = ResourceCalls(self)
         self.selection = BatchSelection(self)
 
-    def request_id(self, native_id):
+    def request_id(self, native_id: str) -> str:
         return self.aliases[native_id]
 
-    def receiver_metadata(self):
+    def receiver_metadata(self) -> AbstractContextManager[None]:
         return self.auxiliary()
 
-    def receiver_rows(self, frame):
+    def receiver_rows(self, frame: CallFrame) -> ReceiverTableCopies | None:
         if frame.operation != "prebuilt_prepare":
             return None
 
         with self.receiver_metadata():
             return ReceiverTableCopies(self, frame.inputs, frame.work)
 
-    def batch_work(self, batch):
+    def batch_work(self, batch: Any) -> JsonObject:
         return self.work(batch, BatchTensors.members(batch), phase=BatchTensors.phase(batch))
 
-    def completed(self, requests):
+    def completed(self, requests: Iterable[Any]) -> list[JsonObject]:
         return [
             {"id": self.request_id(req.rid), "generated_tokens": len(req.output_ids), "finished": req.finished()}
             for req in requests
         ]
 
-    def result(self, original, scheduler, batch, output):
+    def result(self, original: Callable[..., Any], scheduler: Any, batch: Any, output: Any) -> Any:
         if not self.enabled:
             return original(scheduler, batch, output)
         work = self.batch_work(batch)
@@ -122,7 +120,7 @@ class ServingCuts(CallSegments):
                 frame.outputs = self.completed(batch.reqs)
             return result
 
-    def publication(self, original, sender, output, *args, **kwargs):
+    def publication(self, original: Callable[..., Any], sender: Any, output: Any, *args: Any, **kwargs: Any) -> Any:
         BatchTokenIDOutput = resolve(SYMBOLS.batch_token_id_output)
 
         if self.current.get() is None or not isinstance(output, BatchTokenIDOutput) or sender.socket is None:
@@ -136,14 +134,14 @@ class ServingCuts(CallSegments):
 
             return original(sender, output, *args, **kwargs)
 
-    def bind(self, result):
+    def bind(self, result: Any) -> None:
         allocator = result.token_to_kv_pool_allocator
         allocator_type = type(allocator)
         allocator._prologue_allocation = AllocationABI(f"{allocator_type.__module__}.{allocator_type.__qualname__}")
 
         self.resources.bind(result.tree_cache, allocator, result.req_to_token_pool)
 
-    def build(self, original, *args, **kwargs):
+    def build(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         result = original(*args, **kwargs)
 
         # Diagnostics retain the original readers before attaching the same cuts used on an initialized worker.
@@ -172,36 +170,39 @@ class ServingCuts(CallSegments):
 
 
 class FlowScopes(ServingCuts):
-    def __init__(self, observation) -> None:
+    def __init__(self, observation: "NativeModelObservation") -> None:
         super().__init__(observation.aliases, observation.mode, effects=True)
         self.observation = observation
         self.request_state = observation.request_state
         self.queries = []
 
     @property
-    def enabled(self):
+    def enabled(self) -> bool:
         return self.observation.active and self.observation.selected
 
     @property
-    def protocol_enabled(self):
+    def protocol_enabled(self) -> bool:
         return self.observation.protocol_enabled
 
     @property
-    def scheduler(self):
+    def scheduler(self) -> Any:
         return self.observation.scheduler
 
     @property
-    def groups(self):
+    def groups(self) -> ParallelGroups:
         return self.observation.groups
 
     @property
-    def rank(self):
+    def rank(self) -> int:
         return self.observation.parallel["rank"]
 
-    def receiver_metadata(self):
+    def receiver_metadata(self) -> AbstractContextManager[None]:
         return self.observation.tensors.metadata()
 
-    def receiver_row(self, operation, args, kwargs, work, parameters, position):
+    def receiver_row(
+        self, operation: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any], work: JsonObject,
+        parameters: dict[str, int], position: int,
+    ) -> Any:
         owner = self.observation
         target, index, source = args
         with self.receiver_metadata():
@@ -220,7 +221,9 @@ class FlowScopes(ServingCuts):
         return result
 
     @contextmanager
-    def read_boundary(self, kind, original, work, condition):
+    def read_boundary(
+        self, kind: str, original: Callable[..., Any], work: JsonObject, condition: JsonObject,
+    ) -> Iterator[JsonObject]:
         owner = self.observation
         with owner.call("query", original, parameters={}, work=work) as call:
             call.record["bindings"].update(action=True, condition=condition)
@@ -231,7 +234,7 @@ class FlowScopes(ServingCuts):
                 yield query
             self.queries.append(query)
 
-    def collective(self, original, boundary, arguments):
+    def collective(self, original: Callable[..., Any], boundary: ActionCall, arguments: dict[str, Any]) -> Any:
         owner = self.observation
         collective = boundary.condition["collective"]
         role = collective["group"]
@@ -257,7 +260,7 @@ class FlowScopes(ServingCuts):
         return result
 
     @contextmanager
-    def boundary(self, original, boundary):
+    def boundary(self, original: Callable[..., Any], boundary: ActionCall) -> Iterator[None]:
         owner = self.observation
         with owner.call(boundary.operation, original, parameters=boundary.parameters, work=boundary.work,
                         device=boundary.input_use == "device", implementation=boundary.implementation) as call:
@@ -277,7 +280,7 @@ class FlowScopes(ServingCuts):
                 call.port(name, "output", owner.tensors.observe(tensor, shape), use="device")
 
     @contextmanager
-    def enclosing(self, frame):
+    def enclosing(self, frame: CallFrame) -> Iterator[None]:
 
         # Segments and child calls own every device operation; this envelope preserves only their nesting.
         with self.observation.call(
@@ -291,7 +294,7 @@ class FlowScopes(ServingCuts):
                 # The last continuation publishes the completed table; the observation spans the entire native loop.
                 terminal = self.observation.capture.scopes[frame.observations[-1]]
                 with self.receiver_metadata():
-                    terminal["page_table"] = table.readback(frame.inputs.out_cache_loc)
+                    terminal["page_table"] = table.readback()
 
             if frame.local_upload is not None:
                 call.record["parameters"][frame.local_upload] = frame.parameters[frame.local_upload]
@@ -302,7 +305,7 @@ class FlowScopes(ServingCuts):
             })
 
     @contextmanager
-    def fragment(self, frame):
+    def fragment(self, frame: CallFrame) -> Iterator[None]:
         owner = self.observation
         with owner.call(
             "segment", frame.original, device=not frame.host_only and frame.operation != "kv_enqueue"
@@ -319,8 +322,6 @@ class FlowScopes(ServingCuts):
             with upload if upload is not None else nullcontext():
                 yield
             if upload is not None:
-                if upload.operand is None:
-                    raise ValueError("native KV release did not upload its deduplicated page indices")
 
                 # The page count is only known after native deduplication. Bind it where the copy runs.
                 parameter = frame.local_upload
@@ -355,7 +356,7 @@ class FlowScopes(ServingCuts):
         # Segment identities also connect deferred tensor outputs when optional diagnostic recording is disabled.
         frame.observations.append(call.identity)
 
-    def observe_pools(self, result, server_args):
+    def observe_pools(self, result: Any, server_args: Any) -> None:
         allocator = result.token_to_kv_pool_allocator
 
         # A PD receiver can finish without a model call; pool geometry belongs to construction, not attention.

@@ -96,14 +96,19 @@ private:
     void interval(std::size_t resource, std::optional<std::size_t> span, NativeOrder begin, NativeOrder end, std::size_t start, std::size_t finish) {
         if (span) {
             const auto & region = observation_.spans[*span];
+            const auto & native = observation_.resources[resource];
             const bool timed = region.kind != WorkKind::Wait && region.kind != WorkKind::Boundary;
-            const bool payload = region.kind == WorkKind::Host || region.supplied_operand || observation_.resources[resource].has_payload(begin, end);
+            const bool payload = region.kind == WorkKind::Host || region.supplied_operand || native.has_payload(begin, end);
             if (timed && payload) {
-
-                // Only an intact span owns its full operand and declared physical work.
                 auto & work = graph_.work.emplace_back(region.scope, resource, region.kind, start, finish);
-                if (begin == region.begin && end == region.end) {
-                    work.copy = region.copy;
+                const bool intact = begin == region.begin && end == region.end;
+                if (intact) work.copy = region.copy;
+
+                // A synchronization cut can leave an empty tail after a complete device operand.
+                if (intact
+                    || (!region.primitives.empty() && region.kind != WorkKind::Host && !region.supplied_operand
+                        && (begin == region.begin || !native.has_payload(region.begin, begin))
+                        && (end == region.end || !native.has_payload(end, region.end)))) {
                     work.primitives = region.primitives;
                 }
                 if (evidence_) evidence_->work_spans.push_back(*span);

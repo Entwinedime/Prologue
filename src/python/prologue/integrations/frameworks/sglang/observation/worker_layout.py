@@ -1,34 +1,40 @@
 """Describe the native model, storage and logical rank representatives."""
 
-from __future__ import annotations
-
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial, update_wrapper
 from inspect import signature
-from typing import Any
+from typing import TYPE_CHECKING, Any, Self
 
+from prologue.common.capture import JsonObject, ShapeRule
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.configuration import ParallelGroups
 from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
 
+if TYPE_CHECKING:
+    import torch
+
+    from prologue.integrations.frameworks.sglang.observation.call_ports import NativeModelObservation
+    from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import PdPeerBindings
+
 
 class LayerCommunication:
-    def __init__(self, native) -> None:
+    def __init__(self, native: Any) -> None:
         self.native = native
 
     @classmethod
-    def read(cls, module):
+    def read(cls, module: Any) -> Self | None:
         LayerCommunicator = resolve(SYMBOLS.layer_communicator)
 
         native = getattr(module, "layer_communicator", None)
         return cls(native) if isinstance(native, LayerCommunicator) else None
 
-    def rows(self, mode):
+    def rows(self, mode: Any) -> ShapeRule:
         context = self.native._context
 
         # Native group widths define token ownership; equal observed dimensions alone do not prove it.
         return ["floor_div", ["mul", "model_tokens", context.process_group_sizes[mode]], context.attn_tp_size]
 
-    def observe(self, owner) -> dict:
+    def observe(self, owner: "NativeModelObservation") -> dict[str, ShapeRule]:
         modes = self.native.layer_scatter_modes
         for method, mode in (("prepare_mlp", modes.attn_mode), ("postprocess_layer", modes.mlp_mode)):
             original = getattr(self.native, method)
@@ -37,7 +43,10 @@ class LayerCommunication:
         return {"input": self.rows(modes.layer_input_mode), "output": self.rows(modes.layer_output_mode)}
 
     @staticmethod
-    def observe_hidden(owner, rows, original, hidden_states, *args, **kwargs):
+    def observe_hidden(
+        owner: "NativeModelObservation", rows: ShapeRule, original: Callable[..., Any],
+        hidden_states: "torch.Tensor", *args: Any, **kwargs: Any,
+    ) -> Any:
         if owner.active and owner.selected:
             import torch
             get_attn_tp_context = resolve(SYMBOLS.get_attn_tp_context)
@@ -49,7 +58,7 @@ class LayerCommunication:
                     owner.tensors.declare_shape(hidden_states, [rows, hidden_states.shape[1]])
         return original(hidden_states, *args, **kwargs)
 
-    def document(self) -> dict:
+    def document(self) -> JsonObject:
         native = self.native
         context = native._context
         functions = {}
@@ -93,6 +102,22 @@ class ModuleStructure:
 
         if isinstance(module, PPMissingLayer):
             return None
+        fields = cls._module_fields(module, layers)
+        tensors = cls._module_tensors(module, storages)
+
+        children = []
+        for name, child in module.named_children():
+            key = cls.read(child, layers, storages)
+            if key is not None:
+                children.append((str(len(children)) if isinstance(module, torch.nn.ModuleList) else name, key))
+
+        # Placement is bound per worker; native implementation, local geometry and flags remain significant.
+        return f"{type(module).__module__}.{type(module).__qualname__}", fields, tensors, children
+
+    @staticmethod
+    def _module_fields(module: Any, layers: dict[int, int]) -> dict[str, Any]:
+        import torch
+
         fields = {}
         identities = {
             "rank",
@@ -115,27 +140,32 @@ class ModuleStructure:
             if field in identities:
                 continue
 
-            if type(value) is int and field in {"layer_id", "layer_idx", "start_layer",
-                "end_layer"} and value in layers:
+            if field in {"layer_id", "layer_idx", "start_layer", "end_layer"} and value in layers:
 
                 # A local layer reference is distinct from an unrelated literal with the same numeric value.
                 fields[name] = ("local_layer", layers[value])
                 continue
 
-            if isinstance(value, torch.device):
-                value = value.type
-            elif isinstance(value, torch.dtype):
-                value = str(value)
-
-            if isinstance(value, (str, int, float, bool, type(None))):
-                fields[name] = value
-            elif field in {"quant_method", "dispatcher"}:
-                fields[name] = f"{type(value).__module__}.{type(value).__qualname__}"
+            match value:
+                case torch.device():
+                    fields[name] = value.type
+                case torch.dtype():
+                    fields[name] = str(value)
+                case str() | int() | float() | bool() | None:
+                    fields[name] = value
+                case _ if field in {"quant_method", "dispatcher"}:
+                    fields[name] = f"{type(value).__module__}.{type(value).__qualname__}"
 
         communicator = LayerCommunication.read(module)
         if communicator is not None:
             fields["layer_communicator"] = communicator.document()
 
+        return fields
+
+    @staticmethod
+    def _module_tensors(
+        module: Any, storages: dict[int, int],
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...], int, str, str, int]]:
         tensors = []
         for name, value in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
             storage = value.untyped_storage()._cdata
@@ -152,20 +182,13 @@ class ModuleStructure:
                 )
             )
 
-        children = []
-        for name, child in module.named_children():
-            key = cls.read(child, layers, storages)
-            if key is not None:
-                children.append((str(len(children)) if isinstance(module, torch.nn.ModuleList) else name, key))
-
-        # Placement is bound per worker; native implementation, local geometry and flags remain significant.
-        return f"{type(module).__module__}.{type(module).__qualname__}", fields, tensors, children
+        return tensors
 
 
 class NativeWorkerLayout:
     """Read the same initialized worker at a serving or a local acquisition boundary."""
 
-    def __init__(self, runner, revision, rank_offset):
+    def __init__(self, runner: Any, revision: str, rank_offset: int) -> None:
         RadixAttention = resolve(SYMBOLS.radix_attention)
 
         self.model = runner.model
@@ -191,7 +214,7 @@ class NativeWorkerLayout:
             "disaggregation_mode": args.disaggregation_mode,
         }
 
-    def pools(self, pools, server_args):
+    def pools(self, pools: Any, server_args: Any) -> None:
         allocator = pools.token_to_kv_pool_allocator
         allocator_type, cache_type = type(allocator), type(pools.tree_cache)
         self.implementation.update(
@@ -201,7 +224,9 @@ class NativeWorkerLayout:
         )
         self.kv_layout = MhaKvLayout.from_pool(allocator.get_kvcache())
 
-    def roles(self, sites, expert_layers, conditions):
+    def roles(
+        self, sites: dict[str, str], expert_layers: list[JsonObject], conditions: Sequence[str],
+    ) -> "WorkerRolePlan":
         facts = {
             "parallel": self.parallel, "groups": self.groups.document(self.rank_offset),
             "kv_layout": self.kv_layout.document(), "expert_layers": expert_layers,
@@ -209,7 +234,7 @@ class NativeWorkerLayout:
         }
         return WorkerRolePlan(self.model, facts, conditions)
 
-    def environment(self, scheduler, roles, runtime):
+    def environment(self, scheduler: Any, roles: list[JsonObject], runtime: JsonObject) -> JsonObject:
         self.implementation["scheduling"] = {
             "chunked_prefill": scheduler.chunked_prefill_size is not None, "mixed_batches": scheduler.is_mixed_chunk,
         }
@@ -222,7 +247,7 @@ class NativeWorkerLayout:
 
 
 class WorkerRolePlan:
-    def __init__(self, model: Any, facts: dict[str, Any], observation_conditions) -> None:
+    def __init__(self, model: Any, facts: dict[str, Any], observation_conditions: Sequence[str]) -> None:
         import torch.distributed as distributed
         get_world_group = resolve(SYMBOLS.get_world_group)
 
@@ -254,7 +279,7 @@ class WorkerRolePlan:
         distributed.all_gather_object(self.workers, facts, group=group)
 
     @staticmethod
-    def observed_ranks(workers, bindings):
+    def observed_ranks(workers: Sequence[JsonObject], bindings: Mapping[str, JsonObject]) -> list[int]:
         selected = {worker["representative"] for worker in bindings.values()}
         for representative in sorted(selected):
             group = {worker["parallel"]["rank"]: set(worker["observation_conditions"]) for worker in workers
@@ -266,7 +291,7 @@ class WorkerRolePlan:
                 missing.difference_update(group[rank])
         return sorted(selected)
 
-    def document(self, peers) -> dict[str, Any]:
+    def document(self, peers: "PdPeerBindings | None") -> dict[str, Any]:
         representatives = []
         bindings = {}
         for initialized in self.workers:

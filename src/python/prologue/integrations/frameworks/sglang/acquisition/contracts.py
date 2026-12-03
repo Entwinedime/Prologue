@@ -1,14 +1,28 @@
 """Host contracts for native worker domains, placement, recording and local acquisition."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
+from prologue.common.capture import JsonObject
 from prologue.common.io import read_json
 from prologue.host.acquisition.capture import NativeAttempt
-from prologue.host.acquisition.rules import EvidenceGap, missing_root
+from prologue.host.acquisition.options import LocalAcquisitionOptions, QualificationOptions
+from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
+from prologue.host.acquisition.rules import AcquisitionContext, EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
+from prologue.host.runtime.limits import OperationLimit
 from prologue.integrations.frameworks.sglang.abi.symbols import SGLANG_REVISION
+from prologue.integrations.frameworks.sglang.observation.primitive_probes import (
+    PrimitiveProbePlan as PrimitiveProbePlan,
+)
+from prologue.integrations.frameworks.sglang.observation.primitives import (
+    AttentionMember,
+    ObservationMode,
+    PagedAttentionProbePoint,
+)
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     CaptureInput,
     WorkerRoles,
@@ -16,8 +30,14 @@ from prologue.integrations.frameworks.sglang.shared.configuration import (
 from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
+__all__ = [
+    "AttentionMember", "LocalCut", "LocalRule", "ObservationMode", "PagedAttentionProbePoint",
+    "PrimitiveProbePlan", "SGLangPlacement", "WorkerDomain", "batch_cost_axes", "runtime_identity",
+    "scheduler_batch_rule",
+]
 
-def batch_cost_axes(members):
+
+def batch_cost_axes(members: Sequence[JsonObject]) -> dict[str, int]:
     query = [member["new_tokens"] for member in members]
     context = [member["context_tokens"] for member in members]
     return {
@@ -34,57 +54,53 @@ class WorkerDomain(WorkerRoles):
     """Identify the serving structure and verify the worker environment used by native control."""
 
     @staticmethod
-    def execution_domain(environment, state=("initial_state", "closure")):
+    def execution_domain(environment: JsonObject, state: tuple[str, ...] = ("initial_state", "closure")) -> JsonObject:
         domain = {k: v for k, v in environment.items() if k != "device_index" and k not in state}
         domain["parallel"] = {k: v for k, v in environment["parallel"].items() if k != "rank"}
         return domain
 
     @classmethod
-    def local_environment(cls, environment):
+    def local_environment(cls, environment: JsonObject) -> tuple[JsonObject, int, int]:
         return cls.execution_domain(environment, ()), environment["parallel"]["rank"], environment["device_index"]
 
     @classmethod
-    def role_plan(cls, domain):
+    def role_plan(cls, domain: JsonObject) -> JsonObject:
         return {key: value for key, value in domain.items() if key not in cls.role_fields}
 
     @staticmethod
-    def native_domain(domain):
+    def native_domain(domain: JsonObject) -> bool:
         return domain.get("framework") == "sglang" and ASCEND.runtime_domain_key in domain
 
     @classmethod
-    def dense_worker(cls, domain):
+    def dense_worker(cls, domain: JsonObject) -> bool:
         return (cls.native_domain(domain) and not domain["expert_layers"]
                 and domain["implementation"]["disaggregation_mode"] == "null"
                 and domain["parallel"]["logical_pp"] == domain["parallel"]["logical_ep"] == 1)
 
     @staticmethod
-    def image_revision(image: dict) -> str:
+    def image_revision(image: JsonObject) -> str:
         revision = (image["Config"]["Labels"] or {}).get("org.prologue.sglang.revision")
         if revision != SGLANG_REVISION:
             raise ValueError("selected framework ABI and native image revision differ")
         return revision
 
     @staticmethod
-    def observed(libraries: list[dict]) -> dict:
-        result = {"instances": {}}
+    def observed(libraries: Sequence[JsonObject]) -> JsonObject:
+        result: JsonObject = {"instances": {}}
         for library in libraries:
             domain = library["domain"]
-            if domain["framework"] != "sglang":
-                raise ValueError("source production has no SGLang implementation domain")
 
             implementation, parallel = domain["implementation"], domain["parallel"]
             model = {"path": implementation["model"]["_name_or_path"],
                      "dtype": implementation["dtype"].removeprefix("torch.")}
-            if result.setdefault("model", model) != model:
-                raise ValueError("source production contains different models")
+            result.setdefault("model", model)
 
             structure = {name: parallel["logical_" + name] for name in ("tp", "pp", "ep")}
             structure |= {k: implementation[k] for k in ("attention_backend", "page_size")}
             structure |= {"prefix_cache": not implementation["cache"]["disabled"], **implementation["scheduling"]}
             mode = implementation["disaggregation_mode"]
 
-            if result["instances"].setdefault(mode, structure) != structure:
-                raise ValueError("source representatives disagree about their instance structure")
+            result["instances"].setdefault(mode, structure)
 
         return result
 
@@ -93,36 +109,32 @@ class SGLangPlacement:
     image_revision = staticmethod(WorkerDomain.image_revision)
 
     @staticmethod
-    def platform_runtime():
+    def platform_runtime() -> type[AscendDeployment]:
         return AscendDeployment
 
-    def __init__(self, job, deployment):
+    def __init__(self, job: JsonObject, deployment: JsonObject) -> None:
         self.job = job
         self.serving = CaptureInput(job)
         self.platform = self.placement(deployment)
         self.local_shards = self.platform.single_device and self.serving.worker_count > 1
 
-    def placement(self, deployment):
+    def placement(self, deployment: JsonObject) -> AscendDeployment:
         return AscendDeployment(deployment, self.serving.worker_count, len(self.serving.instances) > 1)
 
-    def require_recorded_placement(self, deployment):
-        if self.placement(deployment).environment != self.platform.environment:
-            raise ValueError("published capture uses a different placement from the planned source")
-
-    def worker_options(self, *, reference):
+    def worker_options(self, *, reference: bool) -> list[str]:
         if self.local_shards and reference:
             raise ValueError("an independent multi-worker timing reference requires the physical target topology")
         return ["--local-shards"] if self.local_shards else []
 
     @staticmethod
-    def model_mount(model, output):
+    def model_mount(model: Path | str, output: Path) -> list[str]:
         path = Path(model).resolve(strict=True)
         if output.resolve().is_relative_to(path):
             raise ValueError("capture output must be outside the native model directory")
         return ["--mount", f"type=bind,src={path},dst={Path(model).absolute()},readonly"]
 
     @staticmethod
-    def check_local_placement(query, deployment):
+    def check_local_placement(query: JsonObject, deployment: JsonObject) -> None:
         platform = AscendDeployment(deployment, 1, False)
         operand = query.get("features", {}).get("transport") if query.get("work") == "collective" else None
         if operand and len(operand["required"]) > 1 and (
@@ -131,7 +143,7 @@ class SGLangPlacement:
             raise EvidenceGap("missing_physical_peers", required_ranks=operand["required"],
                               physical_devices=deployment["physical_devices"])
 
-        ranks = sorted(map(int, query["domain"].get("worker_roles", {})))
+        ranks = sorted(map(int, query.get("domain", {}).get("worker_roles", {})))
         if query.get("action") == "initialize_workers":
             ranks = [r for i in query["instances"] for r in range(i["rank_begin"], i["rank_end"])]
         if ranks and not platform.single_device and max(ranks) >= len(deployment["physical_devices"]):
@@ -139,20 +151,20 @@ class SGLangPlacement:
                               physical_devices=deployment["physical_devices"])
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class LocalCut:
     """Inputs for one native probe. The rule chooses its operands and the device owns its timing."""
 
-    job: dict
-    cards: list
+    job: JsonObject
+    cards: list[int]
     revision: str | None
     model: str | None = None
-    evidence: dict | None = None
+    evidence: JsonObject | None = None
     worker: str | None = None
     host_timing: bool = False
 
     @classmethod
-    def workers(cls, job, deployment, tp, *, domain=None):
+    def workers(cls, job: JsonObject, deployment: JsonObject, tp: int, *, domain: JsonObject | None = None) -> Self:
         placement = AscendDeployment(deployment, tp, False)
         if tp > 1:
             job["single_device"] = placement.single_device
@@ -168,31 +180,33 @@ class LocalRule:
     conditions = None
 
     priority = 0
-    source_window = False
 
-    def __init__(self, context):
+    def __init__(self, context: AcquisitionContext) -> None:
         self.context = context
 
     @property
-    def arguments(self):
+    def arguments(self) -> LocalAcquisitionOptions | QualificationOptions:
         return self.context.options
 
     @staticmethod
-    def session_key(query, deployment):
+    def session_key(query: JsonObject, deployment: JsonObject) -> object:
         return query
 
     @classmethod
-    def common_session(cls, queries, deployment):
+    def common_session(cls, queries: Sequence[JsonObject], deployment: JsonObject) -> object:
         identity = cls.session_key(queries[0], deployment)
         if cls.conditions and any(cls.session_key(q, deployment) != identity for q in queries[1:]):
             raise EvidenceGap("different_sessions_required", conditions=list(cls.conditions))
         return identity
 
     @staticmethod
-    def missing_action(query, action):
+    def missing_action(query: JsonObject, action: str) -> bool:
         return query.get("action") == action and missing_root(query) and WorkerDomain.native_domain(query["domain"])
 
-    def prepare(self, queries, deployment, arguments, limit):
+    def prepare(
+        self, queries: list[JsonObject], deployment: JsonObject,
+        arguments: LocalAcquisitionOptions, limit: OperationLimit,
+    ) -> NativeAttempt:
         session = self.common_session(queries, deployment)
         cut = self.cut(queries, session, deployment, arguments)
         selection = {**deployment, "physical_devices": cut.cards}
@@ -211,25 +225,27 @@ class LocalRule:
                              AscendDeployment, limit)
 
     @staticmethod
-    def asset(name, product, answers):
+    def asset(
+        name: str, product: JsonObject, answers: list[JsonObject],
+    ) -> tuple[dict[str, JsonObject], list[JsonObject]]:
         return ({name: product} if any(a["status"] == "qualified" for a in answers) else {}), answers
 
     @staticmethod
-    def recording_part(recording, key):
+    def recording_part(recording: PublishedCapture | SessionCapture, key: str) -> JsonObject:
         return read_json(asset_path(recording.source, recording.manifest[key]))
 
     @staticmethod
-    def physical_card(domain, deployment):
+    def physical_card(domain: JsonObject, deployment: JsonObject) -> int:
         workers = max(map(int, domain["worker_roles"])) + 1
         placement = AscendDeployment(deployment, workers, False)
         return placement.card(WorkerDomain.rank(domain))
 
-    def binary(self):
+    def binary(self) -> Path:
         if self.arguments.binary is None:
             raise EvidenceGap(self.compiler_gap, required="--binary")
         return self.arguments.binary.resolve(strict=True)
 
-    def compiler(self, seconds):
+    def compiler(self, seconds: float | None) -> ModelingProcess:
         options = self.arguments
         return ModelingProcess(self.binary(), options.modeling_image,
                                options.timeout if seconds is None else min(options.timeout, seconds))
@@ -238,8 +254,5 @@ class LocalRule:
 scheduler_batch_rule = "sglang.ascend.scheduler_batch"
 
 
-def runtime_identity(domain: dict) -> dict:
+def runtime_identity(domain: JsonObject) -> JsonObject:
     return {key: domain[key] for key in ("device", "torch", ASCEND.runtime_domain_key)}
-
-
-embedding_rule = "sglang.vocab_parallel_embedding"

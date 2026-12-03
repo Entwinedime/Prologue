@@ -1,13 +1,13 @@
 """Load the canonical performance vocabulary and evaluate its model forms."""
 
-import json
-import sys
 from bisect import bisect_left
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 from typing import TypeAlias, assert_never
+
+from prologue.common.catalog import load_catalog_document
 
 
 class ShareTier(StrEnum):
@@ -82,19 +82,7 @@ class PerformanceCatalog:
 
 
 def load_catalog(path: Path | None = None) -> PerformanceCatalog:
-    if path is None:
-        module = Path(__file__).resolve()
-        asset = Path("share/prologue/performance_catalog.json")
-        candidates = (
-            module.parents[4] / "shared" / asset.name,
-            *(root / asset for root in module.parents),
-            Path(sys.prefix) / asset,
-        )
-        path = next((candidate for candidate in candidates if candidate.is_file()), None)
-        if path is None:
-            raise FileNotFoundError(asset)
-    with path.open(encoding="utf-8") as source:
-        document = json.load(source)
+    document = load_catalog_document(path)
     if (
         document["schema_version"] != 2
         or set(document["tiers"]) != set(ShareTier)

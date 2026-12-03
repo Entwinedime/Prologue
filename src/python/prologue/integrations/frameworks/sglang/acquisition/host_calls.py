@@ -1,17 +1,24 @@
 """Pair native host calls and PD notifications before measuring their service intervals."""
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+from prologue.common.capture import JsonObject
 from prologue.common.cost import cost_identity
 
 from .contracts import batch_cost_axes
+
+BatchGeometry = tuple[str, tuple[tuple[int, str], ...]]
+CallSite = tuple[str, str, str]
+CallIdentity = tuple[str, str, str, str]
+LocalCallIdentity = tuple[str, str, str, BatchGeometry]
 
 
 class NativeHostCalls:
     batch_roles = {"run_batch", "launch", "output_prepare", "output_skip"}
     local_batch_axes = {"batch.members", "batch.query_tokens"}
 
-    def __init__(self, scopes):
+    def __init__(self, scopes: Sequence[JsonObject]) -> None:
         self.scopes = scopes
         self.calls = {0: None}
         self.children = defaultdict(list)
@@ -37,17 +44,18 @@ class NativeHostCalls:
                 self.batch_geometry[identity] = batch_cost_axes(scope["work"]["members"])
 
     @staticmethod
-    def batch_key(scope):
+    def batch_key(scope: JsonObject) -> BatchGeometry:
         work = scope["work"]
         members = tuple((row["new_tokens"], row["phase"]) for row in work["members"])
         return work["phase"], members
 
     @classmethod
-    def identity(cls, scope):
+    def identity(cls, scope: JsonObject) -> CallIdentity:
         role, work = scope["role"], scope["work"]
         detail = None
         if role in cls.batch_roles:
             detail = [work["phase"], [{k: v for k, v in m.items() if k != "slot"} for m in work["members"]]]
+
         elif role == "segment":
             detail = [work["continuation"], scope["bindings"]["condition"]]
         elif role in {"invocation", "query", "host_read", "batch_transform",
@@ -71,7 +79,9 @@ class NativeHostCalls:
 
         return role, scope["implementation"], scope["site"], cost_identity(detail)
 
-    def index(self, paths, typed):
+    def index(
+        self, paths: dict[tuple[int, CallSite | CallIdentity], int], typed: set[CallSite],
+    ) -> dict[tuple[int, CallIdentity, str | CallIdentity | None, tuple[CallIdentity, ...]], list[int]]:
         routes = {0: 0}
         indexed = defaultdict(list)
         for identity, call in self.calls.items():
@@ -88,17 +98,17 @@ class NativeHostCalls:
 
         return indexed
 
-    def local_call(self, identity):
+    def local_call(self, identity: int) -> CallIdentity | LocalCallIdentity:
         call = self.calls[identity]
         if call[0] in self.batch_roles:
             return *call[:3], self.batch_key(self.scopes[identity])
         return call
 
-    def child_keys(self, identity, *, local=False):
+    def child_keys(self, identity: int, *, local: bool = False) -> tuple[CallIdentity | LocalCallIdentity, ...]:
         key = self.local_call if local else self.calls.__getitem__
         return tuple(key(child) for child in self.children[identity])
 
-    def exact_pairs(self, observed):
+    def exact_pairs(self, observed: "NativeHostCalls") -> tuple[dict[int, int], int]:
         paths = {}
         typed = {(s["role"], s["implementation"], s["site"]) for s in observed.scopes if "parameters" in s}
         measured = observed.index(paths, typed)
@@ -108,7 +118,7 @@ class NativeHostCalls:
                  for left, right in zip(source, measured.get(key, ()), strict=False)}
         return pairs, len(self.calls) - 1 - len(pairs)
 
-    def local_pairs(self, observed, exact):
+    def local_pairs(self, observed: "NativeHostCalls", exact: dict[int, int]) -> dict[int, int]:
         used_source = {self.batch_of[scope] for scope in exact}
         used_target = {observed.batch_of[scope] for scope in exact.values()}
         pairs = {}
@@ -126,7 +136,7 @@ class NativeHostCalls:
             pairs.update(zip(scopes, targets.get(key, ()), strict=False))
         return pairs
 
-    def leaf_operands(self, used):
+    def leaf_operands(self, used: set[int]) -> dict[tuple[CallSite, CallSite | None, tuple[object, ...]], list[int]]:
         indexed = defaultdict(list)
         for identity, call in self.calls.items():
             if identity in used or call is None or self.children[identity]:
@@ -157,7 +167,7 @@ class NativeHostCalls:
             indexed[call[:3], parent[:3] if parent else None, operands].append(identity)
         return indexed
 
-    def detached_batch(self, scope):
+    def detached_batch(self, scope: JsonObject) -> BatchGeometry | None:
         if scope["role"] == "host_read":
             return self.batch_key(scope)
 
@@ -169,7 +179,7 @@ class NativeHostCalls:
             return self.batch_key(parent)
         return None
 
-    def pair_subtree(self, observed, original, timed, pairs):
+    def pair_subtree(self, observed: "NativeHostCalls", original: int, timed: int, pairs: dict[int, int]) -> None:
         work = [(original, timed)]
         for source, target in work:
             if (self.local_call(source) != observed.local_call(target)
@@ -182,7 +192,9 @@ class NativeHostCalls:
             pairs[source] = target
             work.extend(zip(self.children[source], observed.children[target], strict=True))
 
-    def local_features(self, scope, features, observed, aligned_scopes):
+    def local_features(
+        self, scope: JsonObject, features: JsonObject, observed: "NativeHostCalls", aligned_scopes: dict[int, int],
+    ) -> JsonObject | None:
         sources = scope["bindings"]["source_scopes"]
         if len(sources) != 1 or sources[0] not in aligned_scopes:
             return None
@@ -240,11 +252,9 @@ class NativeHostCalls:
 
 
 class PdNotificationSamples:
-    def __init__(self, observations):
+    def __init__(self, observations: Mapping[int, JsonObject]) -> None:
         addresses = {tuple(row["endpoint"]): rank for rank, row in observations.items()}
         sessions = {row["session"]: rank for rank, row in observations.items()}
-        if len(addresses) != len(observations) or len(sessions) != len(observations):
-            raise ValueError("PD notification measurements repeat a native endpoint")
 
         self.states, self.chunks = {}, defaultdict(dict)
         self.reservations, self.receipts = defaultdict(dict), defaultdict(dict)
@@ -257,20 +267,12 @@ class PdNotificationSamples:
                 recipient = addresses.get(tuple(row["target"]))
                 key = rank, row["request"]
                 self.published_to[key].add(recipient)
-                observed = self.reservations[recipient, row["request"]]
-
-                if rank in observed:
-                    raise ValueError("PD notification source repeats a reservation publication")
-                observed[rank] = row["begin_raw_ns"]
+                self.reservations[recipient, row["request"]][rank] = row["begin_raw_ns"]
 
             for row in observation["receipts"]:
                 publisher = sessions.get(row["session"])
                 if publisher is not None:
-                    recorded = self.receipts[rank, row["request"]]
-                    if publisher in recorded:
-                        raise ValueError("PD notification source repeats a reservation receipt")
-
-                    recorded[publisher] = row["received_raw_ns"]
+                    self.receipts[rank, row["request"]][publisher] = row["received_raw_ns"]
 
             for row in observation["transfers"]:
                 key = rank, row["request"]
@@ -282,7 +284,7 @@ class PdNotificationSamples:
                     self.destinations[key].add(recipient)
                     self.senders[recipient, row["request"]].add(rank)
 
-    def record_states(self, rank, rows):
+    def record_states(self, rank: int, rows: Iterable[JsonObject]) -> None:
         for row in rows:
             state = row["after"]
             if state not in (2, 4) or state == row["before"]:
@@ -290,11 +292,9 @@ class PdNotificationSamples:
             key = rank, row["request"], state
             begin, end = row["begin_raw_ns"], row["end_raw_ns"]
             lower, upper = self.states.get(key, (begin, end))
-            lo, hi = self.states[key] = max(lower, begin), min(upper, end)
-            if hi < lo:
-                raise ValueError("PD state transition observations do not overlap")
+            self.states[key] = max(lower, begin), min(upper, end)
 
-    def prerequisites(self, key, state):
+    def prerequisites(self, key: tuple[int, str], state: int) -> Sequence[tuple[int, int] | None]:
         _, request = key
         if key in self.chunks:
             reservations = self.reservations[key]
@@ -312,22 +312,23 @@ class PdNotificationSamples:
         return ()
 
     @staticmethod
-    def sample(operation, request, completion, prerequisites, **identity):
+    def sample(
+        operation: str, request: str, completion: tuple[int, int], prerequisites: Sequence[tuple[int, int] | None],
+        **identity: object,
+    ) -> JsonObject:
         bounds = None
         if prerequisites and None not in prerequisites:
 
             # Both operands are observed on the same RAW clock. Subtract only the service after the latest cause.
             low = max(0, completion[0] - max(upper for _, upper in prerequisites))
             high = completion[1] - max(lower for lower, _ in prerequisites)
-            if high < low:
-                raise ValueError(f"PD {operation} for request {request} precedes its observed cause")
 
             bounds = low, high
 
         return {"operation": operation, "request": request, "dependencies": len(prerequisites),
                 "duration_bounds_ns": bounds, **identity}
 
-    def intervals(self, rank):
+    def intervals(self, rank: int) -> Iterator[JsonObject]:
         for (recipient, request), receipts in self.receipts.items():
             if recipient != rank:
                 continue

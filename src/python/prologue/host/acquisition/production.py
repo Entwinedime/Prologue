@@ -43,10 +43,6 @@ class CaptureProduction:
             raise ValueError("source production requires a detailed native recording")
         capture = recording.manifest
         self.ranks = CapturedWorkers(capture["instances"]).observed
-        self.sampling_input = (
-            adapter.sampling_input(recording.inputs["job"]) if arguments.product == "templates" else None
-        )
-
         if not self.ranks:
             raise ValueError("source production requires at least one profiled worker")
         images = {}
@@ -94,8 +90,6 @@ class CaptureProduction:
                 if self.arguments.product == "templates":
                     templates = [f"/production/work/{rank}-templates.json" for rank in self.ranks]
                     write_json(draft / "inputs/templates.json", templates)
-                if self.sampling_input:
-                    write_json(draft / "inputs/sampling.json", self.sampling_input)
 
                 self.state = {"inputs": self.inputs, "spent_ns": 0, "attempts": 0,
                               "completed": [], "running": {}, "error": None}
@@ -213,25 +207,8 @@ class CaptureProduction:
                 "/production/inputs/prologue", "templates", f"/production/{graph}", f"/production/{template}",
             ])
 
-        if self.sampling_input:
-            identities = f"work/{rank}-identities.json"
-            self.step(
-                f"{rank}-work",
-                identities,
-                "modeling",
-                [
-                    "/production/inputs/prologue",
-                    "work-identities",
-                    f"/production/{graph}",
-                    f"/production/{identities}",
-                ],
-            )
-            cuts = f"sampling/{rank}.json"
-            command = self.adapter.sampling_cuts(rank, f"/production/{identities}", f"/production/{cuts}")
-            self.step(f"{rank}-cuts", cuts, "source", command)
-
     def project_ranks(self, *, templates):
-        evidence = self.arguments.keep_intermediates or self.sampling_input is not None
+        evidence = self.arguments.keep_intermediates
         with ThreadPoolExecutor(max_workers=min(len(self.ranks), 8)) as pool:
             futures = []
             try:
@@ -266,8 +243,6 @@ class CaptureProduction:
             self.arguments.product: [
                 f"assets/{rank}.json" if templates else f"work/{rank}-graph.json" for rank in self.ranks
             ],
-            **({"sampling": {str(rank): f"sampling/{rank}.json" for rank in self.ranks}}
-               if self.sampling_input else {}),
             "observed_roles": self.ranks,
             "postprocessing_ns": self.state["spent_ns"],
             "qualification": "compiled_source_templates" if templates else "observed_coarse_graphs",

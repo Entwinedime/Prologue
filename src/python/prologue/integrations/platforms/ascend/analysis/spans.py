@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from prologue.integrations.platforms.ascend.analysis.commands import (
     NativeStreamCall,
@@ -39,6 +39,7 @@ class SpanDraft:
     copy: dict | None = None
     operand_bytes: int | None = None
     protocol_operand: dict | None = None
+    primitives: list[dict[str, Any]] | None = None
 
     def document(self) -> dict:
         result = {
@@ -48,6 +49,8 @@ class SpanDraft:
             result.update(copy=self.copy, operand_bytes=self.operand_bytes)
         if self.protocol_operand is not None:
             result["protocol_operand"] = self.protocol_operand
+        if self.primitives:
+            result["primitives"] = self.primitives
         return result
 
 
@@ -292,6 +295,7 @@ class ObservedSpans:
             resource = self.resource("stream", begin.stream, "execution")
             kind = "boundary" if raw.get("envelope", False) else "communication" if "communication" in raw else "device"
             span = self.span(scope, resource, self.streams.task(begin.task).end, self.streams.task(end.task).end, kind)
+            self.spans[span].primitives = raw.get("primitives")
             self.device[scope] = span
 
         # A native event may be recorded on another stream than its enclosing action's device interval.
@@ -327,6 +331,7 @@ class ObservedSpans:
                 self.span(scope, boundary.resource, boundary.end, boundary.end, "boundary")
                 self.edge(self.endpoint(transfer, "end"), self.endpoint(span, "end"), "signal")
 
+        fa3_kernels: dict[int, list[StreamCommand]] = defaultdict(list)
         for task in self.streams.payload:
             source = task.source
             kind = source.record.task_type
@@ -337,11 +342,30 @@ class ObservedSpans:
 
             stream = task.stream
             resource = self.resource("stream", stream, "execution")
-            if self.device_index.enclosing(Interval(task.begin, task.end, stream, {})) is None:
+            owner = self.device_index.enclosing(Interval(task.begin, task.end, stream, {}))
+            if owner is None:
                 raise ValueError(f"native payload has no semantic stream coverage: stream {stream} at {task.begin}")
 
             self.payload.append(task)
             self.resources[resource].payload.append((task.begin, task.end))
+
+            # Pinned FA3 prepares metadata before a host fence, then dispatches SplitFuse::FAInfer.
+            if source.record.name.startswith("_ZN9SplitFuse7FAInfer"):
+                fa3_kernels[owner.record].append(task)
+
+        for owner, tasks in fa3_kernels.items():
+            span = self.spans[owner]
+            if len(tasks) != 1 or not span.primitives or not all(
+                step["primitive"] == "paged_attention" and step["partition"]["backend"] == "fa3"
+                for step in span.primitives
+            ):
+                continue
+            task, = tasks
+            if (task.begin, task.end) != (span.begin, span.end):
+                kernel = self.span(span.scope, span.resource, task.begin, task.end, span.kind)
+                self.spans[kernel].primitives, span.primitives = span.primitives, None
+        if fa3_kernels:
+            self.device_index = self.span_index("stream")
 
     def collective_spans(self) -> None:
         groups = defaultdict(dict)

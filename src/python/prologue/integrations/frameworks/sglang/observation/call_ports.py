@@ -1,28 +1,29 @@
 """Record native call boundaries, operands and scope parameters."""
 
-from __future__ import annotations
-
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import fields, is_dataclass
 from functools import update_wrapper
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-
-from prologue.common.capture import SemanticCapture
+from prologue.common.capture import CapturedCall, JsonObject, SemanticCapture, ShapeRule
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
+from prologue.integrations.frameworks.sglang.observation.primitives import PrimitiveStep
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls
 from prologue.integrations.frameworks.sglang.shared.calls import native_implementation
 from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
 from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI
+from prologue.integrations.platforms.ascend.runtime.profiling import AscendMarkers
 from prologue.integrations.platforms.ascend.spec import ASCEND
 from prologue.integrations.runtimes.pytorch.capture import TensorBoundaries
 
+if TYPE_CHECKING:
+    import torch
+
 
 class LocalModel:
-    def __init__(self, domain, page_size, **options):
+    def __init__(self, domain: JsonObject, page_size: int, **options: object) -> None:
         impl = domain["implementation"]
         self.args = resolve(SYMBOLS.server_args)(
             model_path=impl["model"]["_name_or_path"], dtype=impl["dtype"].removeprefix("torch."),
@@ -36,8 +37,8 @@ class LocalModel:
         self.matches = self.document == impl["model"] and str(self.config.dtype) == impl["dtype"]
 
 
-def enabled_hook(observation, callback):
-    def invoke(original, *args, **kwargs):
+def enabled_hook(observation: "NativeCallObservation", callback: Callable[..., Any]) -> Callable[..., Any]:
+    def invoke(original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if observation.enabled:
             return callback(original, *args, **kwargs)
         return original(*args, **kwargs)
@@ -46,7 +47,7 @@ def enabled_hook(observation, callback):
 
 
 class NativeCallObservation:
-    def __init__(self, markers, mode, *, resource_trace=False):
+    def __init__(self, markers: AscendMarkers, mode: str, *, resource_trace: bool = False) -> None:
         self.mode = mode
         self.capture = SemanticCapture(markers)
         self.tensors = TensorBoundaries(self.capture)
@@ -55,23 +56,53 @@ class NativeCallObservation:
         self.selected = True
         self.active = False
         self.resource_history = None
+        self.pre_collective_leaf: ExitStack | None = None
 
     @property
-    def enabled(self):
+    def enabled(self) -> bool:
         return self.active
 
-    def document(self, environment, state_queries):
+    def document(self, environment: JsonObject, state_queries: list[JsonObject]) -> JsonObject:
         raw = self.capture.document(environment)
         raw.update(self.capture.runtime.timing_evidence(), state_queries=state_queries)
         return raw
 
     @property
-    def protocol_enabled(self):
+    def protocol_enabled(self) -> bool:
         return self.active
 
+    def close_pre_collective_leaf(self) -> None:
+        leaf = self.pre_collective_leaf
+        if leaf is not None:
+            self.pre_collective_leaf = None
+            leaf.close()
+
+    def symbolic_dim(self, tensor: "torch.Tensor", axis: int = 0) -> ShapeRule | None:
+        shape = self.tensors.declared_shape(tensor)
+        if shape is not None:
+            return shape[axis]
+        if axis != 0:
+            return None
+
+        scope = self.capture.scopes[self.capture.current.get()]
+        match scope["role"]:
+            case "expert_compute":
+                names = ("expert_received_tokens", "expert_input_tokens")
+            case "experts":
+                names = ("expert_input_tokens",)
+            case _:
+                names = ("model_tokens", "input_tokens")
+
+        parameters = scope["parameters"]
+        rows = tensor.shape[axis]
+        return next((name for name in names if parameters.get(name) == rows), None)
+
     @contextmanager
-    def call(self, role: str, original: Any, *, parameters=None, arguments=None, work=None, device=False,
-             stream=None, implementation=None):
+    def call(
+        self, role: str, original: Callable[..., Any], *, parameters: dict[str, int] | None = None,
+        arguments: dict[str, ShapeRule] | None = None, work: JsonObject | None = None, device: bool = False,
+        stream: Any = None, implementation: str | None = None, primitives: list[PrimitiveStep] | None = None,
+    ) -> Iterator[CapturedCall]:
         outer = self.capture.current.get() == 0
         try:
             with ExitStack() as contexts:
@@ -82,6 +113,9 @@ class NativeCallObservation:
                         name: parameters[name] for name in ("page_size", "sequence_capacity") if name in parameters
                     },
                 ))
+
+                if primitives:
+                    call.record["primitives"] = primitives
 
                 if outer:
                     contexts.enter_context(self.tensors)
@@ -110,7 +144,9 @@ class NativeModelObservation(NativeCallObservation):
         return self.calls.batch_work(batch)
 
     @contextmanager
-    def model_call(self, role, original, batch, *, stream=None):
+    def model_call(
+        self, role: str, original: Callable[..., Any], batch: Any, *, stream: Any = None,
+    ) -> Iterator[CapturedCall]:
         work = self.batch_work(batch)
         parameters = BatchTensors.parameters(batch, sum(member["new_tokens"] for member in work["members"]))
         parameters.update(BatchTensors.model_parameters(batch, parameters["input_tokens"]))
@@ -140,22 +176,22 @@ class NativeModelObservation(NativeCallObservation):
             return result
 
     def batch_ports(
-        self, call: Any, batch: Any, direction: str,
-        *, names=("request_slots", "sequence_lengths", "cache_locations"),
+        self, call: CapturedCall, batch: Any, direction: str,
+        *, names: tuple[str, ...] = ("request_slots", "sequence_lengths", "cache_locations"),
     ) -> None:
         columns = BatchTensors.boundaries(batch)
         for name in names:
             tensor, shape = columns[name]
             call.port(name, direction, self.tensors.observe(tensor, shape), use="device")
 
-    def logits_port(self, call, direction, logits):
+    def logits_port(self, call: CapturedCall, direction: str, logits: "torch.Tensor") -> None:
 
         # The runner hands the sampler one unpadded vocabulary row per admitted request.
         call.port(
             "next_token_logits", direction, self.tensors.observe(logits, ["members", logits.shape[1]]), use="device"
         )
 
-    def token_output(self, call, tokens):
+    def token_output(self, call: CapturedCall, tokens: "torch.Tensor") -> None:
         use = "host" if tokens.device.type == "cpu" else "device"
         call.port("next_token_ids", "output", self.tensors.observe(tokens, ["members"]), use=use)
 
@@ -218,6 +254,7 @@ class AttentionCachePorts:
         pool = resolve(SYMBOLS.get_attn_backend)().token_to_kv_pool
         local = self.layer - pool.start_layer
         self.layout = MhaKvLayout.from_pool(pool)
+        self.page_size = pool.page_size
 
         # The native layout gives each layer a disjoint slice even though all layers share an allocation.
         with tensors.metadata():
@@ -266,20 +303,25 @@ class AttentionCachePorts:
             call.port(name, direction, self.tensors.observe(tensor, shape, region=self.region), use="state")
 
 
-def tensor_ports(value: Any, path: str, proxy_type=None) -> Iterator[tuple[str, torch.Tensor]]:
+def tensor_ports(value: Any, path: str, proxy_type: type | None = None) -> Iterator[tuple[str, "torch.Tensor"]]:
+    import torch
+
     if isinstance(value, torch.Tensor):
         yield path, value
         return
 
-    proxy_type = proxy_type or resolve(SYMBOLS.pp_proxy_tensors)
-    if isinstance(value, proxy_type):
-        yield from tensor_ports(value.tensors, path, proxy_type)
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            yield from tensor_ports(getattr(value, field.name), f"{path}.{field.name}", proxy_type)
-    elif isinstance(value, dict):
-        for name, item in value.items():
-            yield from tensor_ports(item, f"{path}.{name}", proxy_type)
-    elif isinstance(value, (tuple, list)):
-        for index, item in enumerate(value):
-            yield from tensor_ports(item, f"{path}.{index}", proxy_type)
+    ProxyTensors = proxy_type or resolve(SYMBOLS.pp_proxy_tensors)
+    match value:
+        case ProxyTensors():
+            yield from tensor_ports(value.tensors, path, ProxyTensors)
+        case dict():
+            for name, item in value.items():
+                yield from tensor_ports(item, f"{path}.{name}", ProxyTensors)
+        case tuple() | list():
+            for index, item in enumerate(value):
+                yield from tensor_ports(item, f"{path}.{index}", ProxyTensors)
+        case type():
+            return
+        case _ if is_dataclass(value):
+            for field in fields(value):
+                yield from tensor_ports(getattr(value, field.name), f"{path}.{field.name}", ProxyTensors)

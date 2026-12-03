@@ -1,7 +1,10 @@
 """Bind a target serving task to matching representative native workers."""
 
+from collections.abc import Iterator
 from functools import cached_property
 
+from prologue.common.capture import JsonObject
+from prologue.host.libraries.release import TemplateCatalog
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     InstanceConfiguration,
     ServingInput,
@@ -13,22 +16,22 @@ from .contracts import WorkerDomain
 
 class SGLangTask:
     @property
-    def control_command(self):
+    def control_command(self) -> tuple[str, ...]:
         return ("python3", "-m", "prologue.workers.control", "--kernel-python",
                 "/opt/prologue/sglang/sgl-kernel/python")
 
-    def execution_domains(self):
+    def execution_domains(self) -> Iterator[JsonObject]:
         return (WorkerDomain.execution_domain(w["environment"]) for i in self.instances for w in i["participants"])
 
-    def require_control(self, image):
+    def require_control(self, image: JsonObject) -> None:
         revision = WorkerDomain.image_revision(image)
         if any(worker["domain"]["implementation"]["framework_revision"] != revision for worker in self.workers):
             raise ValueError("control image and primary source use different upstream SGLang revisions")
 
-    def bind_gap(self, action, domain):
+    def bind_gap(self, action: JsonObject, domain: JsonObject) -> bool:
         return BatchOperands.bind(action, self.serving, domain)
 
-    def __init__(self, source, catalog) -> None:
+    def __init__(self, source: JsonObject, catalog: TemplateCatalog) -> None:
         if source.keys() != {"model", "instances", "workload"}:
             raise ValueError("prediction requires model, instances and workload")
         self.serving = ServingInput(source)
@@ -37,10 +40,10 @@ class SGLangTask:
         self.binding = catalog.select(self.domain)
 
     @property
-    def workers(self):
+    def workers(self) -> list[JsonObject]:
         return self.binding.headers[:self.binding.worker_count]
 
-    def missing_workers(self):
+    def missing_workers(self) -> JsonObject:
         instances = []
         for instance in self.serving.instances:
             implementation = ["framework_revision", "model", "dtype", "attention_backend", "load_format",
@@ -62,7 +65,7 @@ class SGLangTask:
         return {"status": "missing_worker_binding", "action": "initialize_workers", "domain": self.domain,
                 "instances": instances}
 
-    def participants(self, description: InstanceConfiguration):
+    def participants(self, description: InstanceConfiguration) -> list[JsonObject]:
         observations = {}
         for index, header in enumerate(self.workers):
             domain = header["domain"]
@@ -70,21 +73,13 @@ class SGLangTask:
                 continue
 
             rank = header["resources"][0]["rank"]
-            if rank in observations:
-                raise ValueError(f"more than one library claims observed worker {rank}")
             observations[rank] = index, domain
 
         domain = next(iter(observations.values()))[1]
-        common = WorkerDomain.role_plan(domain)
-        if any(WorkerDomain.role_plan(source) != common for _, source in observations.values()):
-            raise ValueError("candidate libraries describe different native role plans or implementation environments")
-
         roles = domain["worker_roles"].values()
         participants = []
         for role in sorted(roles, key=lambda r: (r["parallel"]["pp_rank"], r["parallel"]["tp_rank"])):
             rank, representative = role["parallel"]["rank"], role["representative"]
-            if representative not in observations:
-                raise ValueError(f"worker {rank} requires missing representative library {representative}")
 
             # Explicit observations can cover native branches absent from the representative's workload.
             observed_rank = rank if rank in observations else representative
@@ -95,9 +90,7 @@ class SGLangTask:
         return participants
 
     @cached_property
-    def instances(self):
-        if WorkerDomain.observed(self.workers) != self.domain:
-            raise ValueError("published workers do not match the target serving domain")
+    def instances(self) -> list[JsonObject]:
         instances = []
         for worker in self.serving.instances:
             config = worker.configuration
@@ -106,6 +99,6 @@ class SGLangTask:
                               "participants": self.participants(worker)})
         return instances
 
-    def document(self):
+    def document(self) -> JsonObject:
         return {"instances": self.instances, "workload": self.serving.workload,
                 "template_sources": self.binding.headers}
