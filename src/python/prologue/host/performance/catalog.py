@@ -1,8 +1,8 @@
-"""Load the canonical performance vocabulary and evaluate its model forms."""
+"""Load the canonical performance vocabulary and serialize its model forms."""
 
-from bisect import bisect_left
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from math import isfinite
 from typing import TypeAlias, assert_never
 
@@ -29,14 +29,6 @@ Wire: TypeAlias = dict
 
 
 @dataclass(frozen=True, slots=True)
-class ByteRule:
-    source: str
-    divisor: str
-    operation: str = ""
-    traffic_factor: int = 1
-
-
-@dataclass(frozen=True, slots=True)
 class Primitive:
     name: str
     tier: ShareTier
@@ -44,7 +36,6 @@ class Primitive:
     axes: tuple[str, ...]
     partition_keys: tuple[str, ...]
     regime_axis: str | None
-    byte_rule: ByteRule | None
     phase_axes: dict[str, tuple[str, ...]]
     diagnostic_axes: tuple[str, ...]
     dynamic_axes: bool
@@ -76,13 +67,8 @@ class PerformanceCatalog:
     primitives: dict[str, Primitive]
     dtype_bytes: dict[str, int]
 
-    def payload(self, primitive: str, rank_bytes: int, group_size: int = 1) -> tuple[str, float]:
-        spec = self.primitives[primitive]
-        rule = spec.byte_rule
-        (axis,) = spec.axes
-        return axis, rank_bytes / group_size if rule and rule.divisor == "group_size" else float(rank_bytes)
 
-
+@cache
 def load_catalog() -> PerformanceCatalog:
     document = load_catalog_document()
     primitives = {}
@@ -95,7 +81,6 @@ def load_catalog() -> PerformanceCatalog:
             tuple(row["axes"]),
             tuple(row["partition_keys"]),
             row.get("regime_axis"),
-            ByteRule(**row["bytes"]) if "bytes" in row else None,
             {phase: tuple(axes) for phase, axes in row.get("phase_axes", {}).items()},
             tuple(row.get("diagnostic_axes", ())),
             row.get("dynamic_axes", False),
@@ -196,98 +181,3 @@ def service_ns(value: float) -> int | None:
     if not isfinite(value) or not 0 <= value < 2**63:
         return None
     return round(value)
-
-
-@dataclass(frozen=True, slots=True)
-class ExtrapolationPolicy:
-    controlled: bool = False
-    max_ratio: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AxisExtrapolation:
-    axis: str
-    support: SupportRange
-    value: float
-    ratio: float
-
-
-@dataclass(frozen=True, slots=True)
-class ModelEvaluation:
-    ns: int
-    axes: tuple[AxisExtrapolation, ...]
-    constant_assumption: bool
-    transition_band: bool
-
-
-def evaluate_model(
-    model: ServiceModel, axes: Axes, policy: ExtrapolationPolicy | None = None
-) -> ModelEvaluation | None:
-    if policy is None:
-        policy = ExtrapolationPolicy()
-    exceeded: dict[tuple[str, SupportRange], AxisExtrapolation] = {}
-
-    def supported(axis: str, span: SupportRange, *, bounded: bool = False) -> bool:
-        value = axes.get(axis)
-        if value is None or not isfinite(value) or value < 0:
-            return False
-        if span.lo <= value <= span.hi:
-            return True
-        if bounded or not policy.controlled:
-            return False
-        anchor = value if value < span.lo else span.hi
-        if not anchor:
-            return False
-        ratio = (span.lo if value < span.lo else value) / anchor
-        if not isfinite(ratio) or (policy.max_ratio is not None and ratio > policy.max_ratio):
-            return False
-        exceeded[axis, span] = AxisExtrapolation(axis, span, value, ratio)
-        return True
-
-    transition = False
-    match model:
-        case PiecewiseAffineModel():
-            axis = model.regime_axis
-            if axis not in axes:
-                return None
-            coordinate = axes[axis]
-            index, segment = next(
-                (i, row) for i, row in enumerate(model.segments) if row.max_value is None or coordinate <= row.max_value
-            )
-            span = segment.regime_support
-            transition = (
-                coordinate < span.lo and index > 0 and coordinate > model.segments[index - 1].regime_support.hi
-            ) or (
-                coordinate > span.hi
-                and index + 1 < len(model.segments)
-                and coordinate < model.segments[index + 1].regime_support.lo
-            )
-            if not supported(axis, span):
-                return None
-            model = segment.body
-
-    constant_assumption = False
-    match model:
-        case ConstantModel(value, support):
-            if not all(supported(axis, span) for axis, span in support):
-                return None
-            constant_assumption = bool(exceeded)
-        case AffineModel(value, terms):
-            for term in terms:
-                if not supported(term.axis, term.support):
-                    return None
-                value += axes[term.axis] * term.rate
-        case BoundedCurveModel(axis, knots):
-            if not supported(axis, SupportRange(knots[0][0], knots[-1][0]), bounded=True):
-                return None
-            x = axes[axis]
-            right = bisect_left(knots, x, key=lambda knot: knot[0])
-            x2, y2 = knots[right]
-            if x2 == x:
-                return ModelEvaluation(y2, (), False, False)
-            x1, y1 = knots[right - 1]
-            value = y1 + (y2 - y1) * (x - x1) / (x2 - x1)
-        case _:
-            assert_never(model)
-    ns = service_ns(value)
-    return None if ns is None else ModelEvaluation(ns, tuple(exceeded.values()), constant_assumption, transition)

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -224,6 +223,7 @@ std::expected<TemplateEntry, TemplateGapInfo> TemplateSelection::select(std::str
             for (const auto family : roots->second.imported) chosen.merge(selection.resolve(families_[family], parameters, members), action);
         }
     }
+
     if (!chosen.frame) {
         using Status = TemplateGapInfo::Status;
         const auto status = roots == roots_.end() ? Status::NoDeclaredCandidates

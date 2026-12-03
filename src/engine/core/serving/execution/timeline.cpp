@@ -1,10 +1,10 @@
 #include "core/serving/execution/timeline.hpp"
 
-#include "core/graph/dependency_order.hpp"
-
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+
+#include "core/graph/dependency_order.hpp"
 
 namespace prologue {
 namespace {
@@ -332,7 +332,6 @@ std::optional<EventCompletion> Timeline::advance(std::optional<std::int64_t> unt
 bool Timeline::completed(std::size_t event) const { return events_.at(event).completed_ns.has_value(); }
 
 bool Timeline::in_flight(std::size_t event) const {
-
     // Physical access histories can outlive the event records for finished work.
     const auto found = events_.find(event);
     return found && !found->completed_ns;

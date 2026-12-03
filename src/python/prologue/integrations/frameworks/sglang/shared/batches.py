@@ -116,8 +116,8 @@ class RoutedCacheKeys:
         HookTable.around(SYMBOLS.radix_key_init, self.cache_key)
 
     def cache_key(
-        self, original: Callable[..., Any], key: Any, token_ids: Sequence[int], extra_key: str | None=None,
-        is_bigram: bool=False, limit: int | None=None,
+        self, original: Callable[..., Any], key: Any, token_ids: Sequence[int], extra_key: str | None = None,
+        is_bigram: bool = False, limit: int | None = None,
     ) -> None:
         if extra_key is not None:
             token_ids = self.routing.key(extra_key, token_ids if limit is None else token_ids[:limit])
@@ -210,7 +210,7 @@ class RequestSubmissions:
     @staticmethod
     def tokenized(
         identity: str, tokens: Iterable[int], sampling: dict, vocab_size: int, mode: Any, *,
-        extra_key: str | None=None, room: int | None=None,
+        extra_key: str | None = None, room: int | None = None,
     ) -> Any:
         from array import array
 
@@ -251,7 +251,7 @@ class StateRecord:
 class RequestStateCalls:
     fields = ("output_token", "metadata")
 
-    def __init__(self, observe: bool=False) -> None:
+    def __init__(self, observe: bool = False) -> None:
         self.observe = observe
         self.batch = ContextVar("state_batch", default=None)
         self.receiving = ContextVar("metadata_receiving", default=None)

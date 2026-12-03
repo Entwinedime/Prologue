@@ -1,12 +1,12 @@
 #include "core/templates/template_io.hpp"
-#include "core/contracts/json_io.hpp"
-#include "core/graph/graph_io.hpp"
-#include "core/templates/library.hpp"
 
 #include <map>
 #include <stdexcept>
 #include <utility>
 
+#include "core/contracts/json_io.hpp"
+#include "core/graph/graph_io.hpp"
+#include "core/templates/library.hpp"
 #include "core/templates/selection.hpp"
 
 namespace prologue {
@@ -16,7 +16,6 @@ using Json = nlohmann::json;
 namespace {
 
 Json key_document(const CanonicalJson & key) { return key.empty() ? Json::object() : parse_json(key.raw); }
-} // namespace
 
 ObservedArguments read_observed_arguments(Json source) {
     ObservedArguments point;
@@ -87,8 +86,6 @@ Json template_document(const TemplateReference & record) {
     };
 }
 
-namespace {
-
 template <class Port, class Encode> Json port_document(const Port & port, Encode encode) {
     Json result{
         {      "name",                                       port.name },
@@ -113,9 +110,9 @@ const auto encode_resource = [](const auto & resource) { return graph_json(resou
 template <class Port, class ReadEvent> Port read_port(const Json & port, ReadEvent read_event) {
     using Event = decltype(read_event(port));
     Port result{ port.at("name").get<std::string>(),
-                 direction_kind(port.at("direction").get<std::string>()),
-                 port_use(port.at("use").get<std::string>()),
-                 relation_kind(port.at("relation").get<std::string>()),
+                 direction_kind(port.at("direction").get_ref<const std::string &>()),
+                 port_use(port.at("use").get_ref<const std::string &>()),
+                 relation_kind(port.at("relation").get_ref<const std::string &>()),
                  read_event(port.at("event")),
                  std::nullopt,
                  {},
@@ -128,8 +125,6 @@ template <class Port, class ReadEvent> Port read_port(const Json & port, ReadEve
     if (port.contains("rendezvous")) result.rendezvous = read_event(port.at("rendezvous"));
     return result;
 }
-
-} // namespace
 
 TemplateInterface read_interface(const Json & source) {
     TemplateInterface result{ source.at("role").get<std::string>(),
@@ -164,6 +159,8 @@ Json template_document(const TemplateInterface & record) {
     };
 }
 
+} // namespace
+
 TemplateDefinition read_template_definition(const Json & source) {
     TemplateDefinition result;
     result.role = source.at("role").get<std::string>();
@@ -175,13 +172,13 @@ TemplateDefinition read_template_definition(const Json & source) {
     for (const auto & endpoint : source.at("exports")) result.exports.push_back(read_reference(endpoint));
     for (const auto & access : source.at("slot_accesses"))
         result.slot_accesses.push_back({ access.at("field").get<std::string>(),
-                                         state_access(access.at("access").get<std::string>()),
+                                         state_access(access.at("access").get_ref<const std::string &>()),
                                          access.at("members").get<std::string>(),
                                          read_reference(access.at("start")),
                                          read_reference(access.at("finish")),
                                          access.value("publication", std::string{}) });
     for (const auto & access : source.at("kv_accesses"))
-        result.kv_accesses.push_back({ state_access(access.at("access").get<std::string>()),
+        result.kv_accesses.push_back({ state_access(access.at("access").get_ref<const std::string &>()),
                                        read_token_range_rule(access.at("rule")),
                                        read_reference(access.at("start")),
                                        read_reference(access.at("finish")) });
@@ -189,13 +186,14 @@ TemplateDefinition read_template_definition(const Json & source) {
 
     for (const auto & piece : source.at("work"))
         result.work.push_back({ piece.at("resource").get<std::size_t>(),
-                                work_kind(piece.at("kind").get<std::string>()),
+                                work_kind(piece.at("kind").get_ref<const std::string &>()),
                                 read_reference(piece.at("start")),
                                 read_reference(piece.at("finish")),
                                 read_tensor_copy(piece),
                                 read_primitives(JsonValue(piece)) });
     for (const auto & edge : source.at("edges"))
-        result.edges.push_back({ read_reference(edge.at("source")), read_reference(edge.at("target")), relation_kind(edge.at("kind").get<std::string>()) });
+        result.edges.push_back(
+            { read_reference(edge.at("source")), read_reference(edge.at("target")), relation_kind(edge.at("kind").get_ref<const std::string &>()) });
 
     for (const auto & port : source.at("ports")) result.ports.push_back(read_port<TemplatePort>(port, read_reference));
     for (const auto & child : source.at("children")) {
@@ -362,7 +360,7 @@ LocalContract read_local_contract(const Json & source) {
             result.tensors.push_back(std::nullopt);
             continue;
         }
-        const auto writer = tensor.at("writer").get<std::string>();
+        const auto & writer = tensor.at("writer").get_ref<const std::string &>();
         if (writer != "absent" && writer != "local" && writer != "outside") throw std::invalid_argument("invalid local writer");
         result.tensors.push_back(LocalContract::Tensor{ tensor.at("value").get<std::size_t>(),
                                                         tensor.at("storage").get<std::size_t>(),
@@ -598,6 +596,7 @@ Json query_template(const TemplateSelection & selection, const Json & demand) {
                                       read_nonnegative_integer(member.at("context_tokens"), "context_tokens"),
                                       read_nonnegative_integer(member.at("new_tokens"), "new_tokens") });
     }
+
     const auto result = selection.query(demand.at("action").get_ref<const std::string &>(),
                                         canonical_json(demand.at("condition")),
                                         read_parameters(demand.at("parameters")),

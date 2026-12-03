@@ -1,17 +1,16 @@
 #include "core/serving/session.hpp"
 
-#include "core/serving/execution/communication.hpp"
-#include "core/serving/service_times.hpp"
-#include "core/templates/library.hpp"
-
 #include <algorithm>
 #include <cstddef>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "core/serving/execution/communication.hpp"
+#include "core/serving/service_times.hpp"
+#include "core/templates/library.hpp"
 
 namespace prologue {
 
@@ -76,7 +75,6 @@ std::expected<ServingResult, ServingGap> ServingSession::run() {
         }
 
         if (planning) {
-
             // A consumer can retain another participant's signal or value; owners prune against all live references.
             for (const auto & [_, participant] : participants_) participant.graphs.append_retained_bindings(live_bindings);
             std::ranges::sort(live_bindings);

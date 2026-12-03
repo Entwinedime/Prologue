@@ -20,47 +20,6 @@ Json invocation_bindings_document(const InvocationBindings & bindings) {
     };
 }
 
-Json resource_reply_document(const ResourceReply & reply) {
-    return std::visit(Overloaded{ [](std::monostate) -> Json { return nullptr; },
-                                  [](const MatchedPrefix & value) -> Json {
-                                      return {
-                                          {  "node",                                                     value.match.node },
-                                          { "pages",                                                          value.pages },
-                                          { "split", { value.match.split.prefix_tokens, value.match.split.suffix_tokens } }
-                                      };
-                                  },
-                                  [](const PrefixInsertion & value) -> Json {
-                                      return {
-                                          {            "node",                                               value.node },
-                                          { "existing_tokens",                                    value.existing_tokens },
-                                          {           "split", { value.split.prefix_tokens, value.split.suffix_tokens } }
-                                      };
-                                  },
-                                  [](const AllocatedSlots & value) -> Json {
-                                      auto members = Json::array();
-                                      for (const auto & row : value.members)
-                                          members.push_back({
-                                              {      "slot",      row.slot },
-                                              { "new_pages", row.new_pages },
-                                              {   "indices",   row.indices }
-                                          });
-                                      if (value.slots_only) return members;
-                                      Json ordering;
-                                      if (value.ordering)
-                                          ordering = {
-                                              {    "ready_pages",    value.ordering->ready_pages },
-                                              { "released_pages", value.ordering->released_pages }
-                                          };
-
-                                      return {
-                                          {  "members",  std::move(members) },
-                                          { "ordering", std::move(ordering) }
-                                      };
-                                  },
-                                  [](const auto & value) -> Json { return value; } },
-                      reply);
-}
-
 Json serving_result_document(const ServingResult & result) {
     auto outputs = json_array(result.outputs, [](const auto & output) -> Json {
         return {
@@ -110,7 +69,7 @@ SemanticTiming read_semantic_timing(const Json & step) {
     if (!service.is_null()) result.service = read_nonnegative_integer(service, "execution service");
     for (const auto & row : step.at("boundaries")) {
         const auto & port = row.at("at");
-        NamedBoundary name{ port.at("port").get<std::string>(), direction_kind(port.at("direction").get<std::string>()) };
+        NamedBoundary name{ port.at("port").get<std::string>(), direction_kind(port.at("direction").get_ref<const std::string &>()) };
         result.boundaries.emplace(std::move(name), read_window(row.at("window")));
     }
     return result;
@@ -331,9 +290,9 @@ ResourceRequest read_resource_request(JsonValue source) {
         for (const auto value : values.array()) result.push_back(nonnegative(value));
         return result;
     };
-    const auto & kind = source.at("kind").text();
+    const auto kind = source.at("kind").text();
     if (kind == "declare_resources") {
-        const auto & reuse = source.at("page_reuse").text();
+        const auto reuse = source.at("page_reuse").text();
         if (reuse != "prepend" && reuse != "deferred_sorted") throw std::invalid_argument("unknown page reuse policy: " + std::string(reuse));
         auto fields = strings(source.at("fields"));
         return DeclareResources{
@@ -344,7 +303,7 @@ ResourceRequest read_resource_request(JsonValue source) {
     }
     if (kind == "state_slots") {
         const auto field = std::string(source.at("field").text());
-        const auto & op = source.at("operation").text();
+        const auto op = source.at("operation").text();
         if (op == "declare") return DeclareSlots{ field, nonnegative(source.at("capacity")) };
         if (op == "available") return AvailableSlots{ field };
         if (op == "allocate") return ReserveSlot{ field };
@@ -355,7 +314,7 @@ ResourceRequest read_resource_request(JsonValue source) {
 
     if (kind == "free_slots") return FreeSlotsQuery{};
     if (kind == "capacity") {
-        const auto & resource = source.at("resource").text();
+        const auto resource = source.at("resource").text();
         if (resource == "slots") return CapacityQuery::Slots;
         if (resource == "pages") return CapacityQuery::Pages;
         if (resource == "evictable_tokens") return CapacityQuery::EvictableTokens;
@@ -363,13 +322,14 @@ ResourceRequest read_resource_request(JsonValue source) {
         throw std::invalid_argument("unknown capacity resource: " + std::string(resource));
     }
     if (kind == "prefix") {
-        const auto & op = source.at("operation").text();
+        const auto op = source.at("operation").text();
         if (op == "match") return MatchPrefix{ integers(source.at("tokens")) };
         if (op == "insert") return InsertPrefix{ integers(source.at("tokens")), pages(source.at("pages")) };
         if (op == "lock") return LockPrefix{ nonnegative(source.at("node")), source.at("acquire").boolean() };
         if (op == "evict") return EvictPrefix{ source.at("tokens").integer() };
         throw std::invalid_argument("unknown prefix operation: " + std::string(op));
     }
+
     const auto prefix = [](std::size_t id, JsonValue binding) { return BindPrefix{ id, nonnegative(binding.at("node")), binding.at("tokens").integer() }; };
     if (kind == "slots" || kind == "allocate") {
         AllocateSlots result{ {}, {}, kind == "slots" };
@@ -487,6 +447,48 @@ Json requests_document(std::span<const Request> requests) {
         if (request.prefix_id) document["prefix_id"] = *request.prefix_id;
         return document;
     });
+}
+
+Json resource_reply_document(const ResourceReply & reply) {
+    return std::visit(Overloaded{ [](std::monostate) -> Json { return nullptr; },
+                                  [](const MatchedPrefix & value) -> Json {
+                                      return {
+                                          {  "node",                                                     value.match.node },
+                                          { "pages",                                                          value.pages },
+                                          { "split", { value.match.split.prefix_tokens, value.match.split.suffix_tokens } }
+                                      };
+                                  },
+                                  [](const PrefixInsertion & value) -> Json {
+                                      return {
+                                          {            "node",                                               value.node },
+                                          { "existing_tokens",                                    value.existing_tokens },
+                                          {           "split", { value.split.prefix_tokens, value.split.suffix_tokens } }
+                                      };
+                                  },
+
+                                  [](const AllocatedSlots & value) -> Json {
+                                      auto members = Json::array();
+                                      for (const auto & row : value.members)
+                                          members.push_back({
+                                              {      "slot",      row.slot },
+                                              { "new_pages", row.new_pages },
+                                              {   "indices",   row.indices }
+                                          });
+                                      if (value.slots_only) return members;
+                                      Json ordering;
+                                      if (value.ordering)
+                                          ordering = {
+                                              {    "ready_pages",    value.ordering->ready_pages },
+                                              { "released_pages", value.ordering->released_pages }
+                                          };
+
+                                      return {
+                                          {  "members",  std::move(members) },
+                                          { "ordering", std::move(ordering) }
+                                      };
+                                  },
+                                  [](const auto & value) -> Json { return value; } },
+                      reply);
 }
 
 Json peer_reply_document(const PeerReply & reply) {

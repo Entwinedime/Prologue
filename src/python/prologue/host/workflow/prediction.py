@@ -16,10 +16,11 @@ from typing import Protocol, Self
 from uuid import uuid4
 
 from prologue.common.io import content_id, read_json, write_json
+from prologue.common.workload import is_nonnegative_int64
 from prologue.host.libraries.release import BoundTemplates, LibraryRelease, TemplateCatalog
 from prologue.host.runtime.docker import DockerImage, OwnedContainers
 from prologue.host.runtime.limits import OperationLimit
-from prologue.host.workflow.options import PredictionOptions, valid_ns
+from prologue.host.workflow.options import PredictionOptions
 
 
 class ServingTask(Protocol):
@@ -55,7 +56,9 @@ class PredictionProcess:
 
         self.given_work_ns = source.get("given_work_ns")
         if "given_work_ns" in source and (
-            not valid_ns(self.given_work_ns) or arguments.execution_inputs is not None or arguments.collect_gaps
+            not is_nonnegative_int64(self.given_work_ns)
+            or arguments.execution_inputs is not None
+            or arguments.collect_gaps
         ):
             raise ValueError("given_work_ns requires nonnegative nanoseconds and no gap scan or measured input")
 

@@ -11,7 +11,6 @@ namespace {
 std::pair<std::size_t, std::size_t> interval(const CoarseGraph & graph, std::size_t scope, std::size_t resource) {
     const auto & owner = graph.scopes.at(scope);
     if (owner.communication) {
-
         // Payload ownership follows the declared rendezvous and completion, which may be on different resources.
         const auto & completion = *std::ranges::find_if(owner.ports, [](const auto & port) { return port.rendezvous.has_value(); });
         if (graph.events[*completion.rendezvous].resource == resource || graph.events[completion.event].resource == resource)
@@ -36,7 +35,6 @@ void GraphDependencies::Contents::prune(const Timeline & timeline) {
 }
 
 bool GraphDependencies::Contents::release(const Timeline & timeline) {
-
     // Logical return clears initialization immediately. Outstanding accesses still gate physical reuse.
     initialized.clear();
     prune(timeline);
@@ -111,7 +109,6 @@ void GraphDependencies::bind_data_ports(Invocation & binding, const CoarseGraph 
         auto & contents = tensors_[tensor.storage];
         const auto resource = graph.events[port.event].resource;
         if (port.direction == Direction::Input) {
-
             // The declared input boundary locates consumption, including a host read completed by return.
             const auto finish = interval(graph, scope, resource).second;
             binding.accesses[&contents].insert({ 0, 1, false, port.event, finish });
@@ -143,11 +140,9 @@ void GraphDependencies::bind_state_accesses(Invocation & binding, const GraphSco
         }
     }
     for (const auto & access : node.kv_accesses) {
-
         // One-sided transfers update the destination owner's contents without inventing a receive invocation.
         auto & owner = *pools.at(access.value.pool);
         for (const auto & region : access.value.regions) {
-
             // Every layer in this invocation uses the same physical mapping for a request range.
             const auto [mapping, added] = binding.page_bindings.try_emplace({ access.value.pool, region.request, region.begin, region.end });
             if (added) mapping->second = owner.pool_.ranges(owner.requests_.at(region.request), region.begin, region.end);
@@ -172,7 +167,6 @@ void GraphDependencies::check_uninitialized_reads(const Invocation & binding, co
     for (const auto & work : graph.work) predecessors[work.finish].push_back(work.start);
 
     for (const auto & [start, reads] : binding.uninitialized) {
-
         // Only causally completed local writes can initialize a read; source numbering implies no order.
         std::vector<bool> preceding(graph.events.size());
         std::vector<std::size_t> pending{ start };
@@ -258,7 +252,6 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
         contents->prune(timeline);
         for (const auto & access : current) {
             for (const auto & previous : contents->active) {
-
                 // Equal publications carry the same value; readers and physical reuse still join every pending write.
                 if (access.write && previous.write && access.publication && access.publication == previous.publication) continue;
                 if ((access.write || previous.write) && access.begin < previous.end && previous.begin < access.end)

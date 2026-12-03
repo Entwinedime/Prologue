@@ -172,10 +172,10 @@ class NativeScheduler:
         work: dict,
         outputs: Sequence[dict] = (),
         *,
-        condition: dict | None=None,
-        tensor_inputs: dict | None=None,
-        tensor_outputs: dict | None=None,
-        allocations: dict | None=None,
+        condition: dict | None = None,
+        tensor_inputs: dict | None = None,
+        tensor_outputs: dict | None = None,
+        allocations: dict | None = None,
     ) -> dict:
         condition = {
             "phase": work.get("phase", "idle"),

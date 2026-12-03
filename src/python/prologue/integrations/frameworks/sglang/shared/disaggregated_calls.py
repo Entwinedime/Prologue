@@ -165,7 +165,7 @@ class DisaggregatedCalls:
         return result
 
     def queue(
-        self, operation: str, original: Callable[..., Any], owner: Any, *args: Any, host_only: bool=False,
+        self, operation: str, original: Callable[..., Any], owner: Any, *args: Any, host_only: bool = False,
         **kwargs: Any,
     ) -> Any:
         if not self.calls.enabled:
@@ -204,8 +204,8 @@ class DisaggregatedCalls:
             return original(queue, *args, **kwargs)
 
     def preallocate(
-        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None=None,
-        prefix_len: int | None=None, total_prefix_len: int | None=None,
+        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None = None,
+        prefix_len: int | None = None, total_prefix_len: int | None = None,
     ) -> Any:
         if not self.calls.enabled:
             return original(queue, req, prefix_indices, prefix_len, total_prefix_len)
@@ -283,7 +283,7 @@ class DisaggregatedCalls:
     def batch(
         self, operation: str, original: Callable[..., Any], batch: Any,
         arguments: tuple[Any, ...], keywords: dict[str, Any], *,
-        host_only: bool=False, device_tail: bool=False,
+        host_only: bool = False, device_tail: bool = False,
     ) -> Any:
         if not self.calls.enabled:
             return original(*arguments, **keywords)
@@ -308,8 +308,8 @@ class DisaggregatedCalls:
         return self.batch("prebuilt_result", original, batch, (processor, batch), {}, host_only=True)
 
     def send(
-        self, original: Callable[..., Any], scheduler: Any, req: Any, last_chunk: bool=False,
-        end_idx: int | None=None,
+        self, original: Callable[..., Any], scheduler: Any, req: Any, last_chunk: bool = False,
+        end_idx: int | None = None,
     ) -> Any:
         if not self.calls.enabled:
             return original(scheduler, req, last_chunk, end_idx)

@@ -16,14 +16,6 @@ from prologue.host.libraries.release import asset_path
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
 from prologue.host.runtime.limits import OperationLimit
 from prologue.integrations.frameworks.sglang.abi.symbols import SGLANG_REVISION
-from prologue.integrations.frameworks.sglang.observation.primitive_probes import (
-    PrimitiveProbePlan as PrimitiveProbePlan,
-)
-from prologue.integrations.frameworks.sglang.observation.primitives import (
-    AttentionMember,
-    ObservationMode,
-    PagedAttentionProbePoint,
-)
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     CaptureInput,
     WorkerRoles,
@@ -32,9 +24,13 @@ from prologue.integrations.platforms.ascend.host.deployment import AscendDeploym
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
 __all__ = [
-    "AttentionMember", "LocalCut", "LocalRule", "ObservationMode", "PagedAttentionProbePoint",
-    "PrimitiveProbePlan", "SGLangPlacement", "WorkerDomain", "batch_cost_axes", "is_physical_primitive",
-    "runtime_identity", "scheduler_batch_rule",
+    "LocalCut",
+    "LocalRule",
+    "SGLangPlacement",
+    "WorkerDomain",
+    "batch_cost_axes",
+    "is_physical_primitive",
+    "scheduler_batch_rule",
 ]
 
 
@@ -113,10 +109,6 @@ class WorkerDomain(WorkerRoles):
 
 class SGLangPlacement:
     image_revision = staticmethod(WorkerDomain.image_revision)
-
-    @staticmethod
-    def platform_runtime() -> type[AscendDeployment]:
-        return AscendDeployment
 
     def __init__(self, job: JsonObject, deployment: JsonObject) -> None:
         self.job = job
@@ -267,7 +259,3 @@ class LocalRule:
 
 
 scheduler_batch_rule = "sglang.ascend.scheduler_batch"
-
-
-def runtime_identity(domain: JsonObject) -> JsonObject:
-    return {key: domain[key] for key in ("device", "torch", ASCEND.runtime_domain_key)}

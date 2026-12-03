@@ -1,7 +1,4 @@
 #include "adapters/sglang/templates_io.hpp"
-#include "core/graph/graph_io.hpp"
-
-#include "core/contracts/json_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/contracts/json_io.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/templates/production.hpp"
 
 namespace prologue::sglang {
@@ -27,7 +26,7 @@ void declare_payload_agreements(GraphScope & scope) {
     auto & group = *scope.communication;
     constexpr std::array<std::string_view, 7> uniform{ "all_reduce",     "quant_all_reduce",     "broadcast", "all_gather", "all_gather_into_tensor",
                                                        "reduce_scatter", "reduce_scatter_tensor" };
-    const bool fixed_shape = std::ranges::find(uniform, group.operation) != uniform.end();
+    const bool fixed_shape = std::ranges::contains(uniform, group.operation);
     const bool expert = group.operation == "dispatch" || group.operation == "combine";
     if (!fixed_shape && !expert && group.operation != "all_to_all_single") return;
 
@@ -145,7 +144,7 @@ public:
     std::set<std::string> bind_state(std::size_t scope, ScopeInfo & info) const {
         std::set<std::string> accesses;
         std::vector<std::size_t> pending{ scope };
-        std::shared_ptr<nlohmann::json> updated;
+        std::optional<nlohmann::json> updated;
 
         // An action owns only its subtree; unrelated later actions cannot contribute request-state bindings.
         for (std::size_t position = 0; position < pending.size(); ++position) {
@@ -156,10 +155,15 @@ public:
                 accesses.insert(value.field + "/" + std::string(state_access_name(value.access)));
 
                 // Background work must use the action's member binding, not a captured source request ID.
-                const auto & work = updated ? *updated : graph_json(*info.work);
-                if (const auto member = work.find(value.members); member != work.end()) { continue; }
-                if (!updated) updated = std::make_shared<nlohmann::json>(work);
-                (*updated)[value.members] = value.requests;
+                if (updated) {
+                    if (!updated->contains(value.members)) (*updated)[value.members] = value.requests;
+                    continue;
+                }
+                auto work = graph_json(*info.work);
+                if (!work.contains(value.members)) {
+                    work[value.members] = value.requests;
+                    updated = std::move(work);
+                }
             }
         }
         if (updated) info.work = read_scope_work(*updated);

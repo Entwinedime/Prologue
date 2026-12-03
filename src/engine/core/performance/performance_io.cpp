@@ -1,19 +1,21 @@
 #include "core/performance/performance_io.hpp"
-#include "core/serving/service_times.hpp"
-#include "core/templates/template_io.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <ranges>
-#include <set>
+#include <stdexcept>
 #include <utility>
+
+#include <nlohmann/json.hpp>
 
 #include "core/contracts/json_io.hpp"
 #include "core/contracts/serving.hpp"
 #include "core/graph/graph_io.hpp"
 #include "core/graph/types.hpp"
+#include "core/serving/service_times.hpp"
 #include "core/templates/library.hpp"
+#include "core/templates/template_io.hpp"
 
 namespace prologue {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CollectiveOperand, dtype, dimensions, elements_axis)
@@ -44,7 +46,7 @@ Json partition_document(PrimitiveId primitive, const ScopePartition & partition)
     return result;
 }
 
-PrimitiveId primitive_id(const Json & source) { return read_primitive_id(source.at("primitive").get<std::string>()); }
+PrimitiveId primitive_id(const Json & source) { return read_primitive_id(source.at("primitive").get_ref<const std::string &>()); }
 
 ModelForm model_form(const Json & source) {
     const auto & name = source.at("form").get_ref<const std::string &>();
@@ -90,6 +92,7 @@ ServiceModel decode_model(AxisTable & axes, const Json & source) {
         }
         return model;
     }
+
     case ModelForm::BoundedCurve: {
         BoundedCurveModel model{ axes.intern(source.at("axis").get_ref<const std::string &>()), {} };
         for (const auto & row : source.at("knots")) {
@@ -192,7 +195,6 @@ Json sample_bounds(const CostLibrary & library, const StepGap & gap, const Named
 }
 
 std::string_view gap_status(const StepGap & gap) { return gap.model ? "outside_sample_ranges" : "unseen_work"; }
-} // namespace
 
 TransportIdentity transport_identity(Json value) {
     if (value.is_null()) return {};
@@ -233,8 +235,6 @@ TransportIdentity transport_identity(Json value) {
     return canonical_json(value);
 }
 
-namespace {
-
 Json external_service_document(const ExternalService & identity) {
     Json result{
         { "operation", identity.operation }
@@ -254,7 +254,7 @@ Json external_service_document(const ExternalService & identity) {
 Json transport_document(const TransportIdentity & transport) {
     return std::visit(Overloaded{
                           [](std::monostate) -> Json { return nullptr; },
-                          [](const CanonicalJson & value) { return Json::parse(value.raw); },
+                          [](const CanonicalJson & value) { return parse_json(value.raw); },
                           [](const ExternalService & value) { return external_service_document(value); },
                           [](const LocalCopyTransport & copy) {
                               Json identity = copy;
@@ -271,7 +271,7 @@ Json transport_document(const TransportIdentity & transport) {
                                   {          "ports",          collective.ports }
                               };
 
-                              if (!collective.local_implementation.empty()) identity["local_implementation"] = Json::parse(collective.local_implementation.raw);
+                              if (!collective.local_implementation.empty()) identity["local_implementation"] = parse_json(collective.local_implementation.raw);
                               if (collective.row_axes) identity["row_axes"] = *collective.row_axes;
                               return identity;
                           },
@@ -310,7 +310,7 @@ CostLibrary decode_cost_library(const Json & asset) {
             const auto & definition = definitions[i];
             table.definitions.emplace(definition.dump(), i);
             if (const auto external = definition.find("external"); external != definition.end()) {
-                const auto kind = work_kind(definition.at("work").at(0).at("kind").get<std::string>());
+                const auto kind = work_kind(definition.at("work").at(0).at("kind").get_ref<const std::string &>());
                 table.external.emplace(CostLibrary::Domain::ExternalSite{ transport_identity(*external), kind }, i);
             }
         }
@@ -378,19 +378,6 @@ Json feature_document(const WorkFeatures & features, const std::optional<WorkDes
     return result;
 }
 
-Json bindings_document(const ModelBindings & bindings) {
-    return std::visit(Overloaded{
-                          [](std::monostate) -> Json { return nullptr; },
-                          [](ModelRef ref) -> Json { return ref.index; },
-                          [](const std::vector<ModelRef> & refs) {
-                              auto result = Json::array();
-                              for (const auto ref : refs) result.push_back(ref.index);
-                              return result;
-                          },
-                      },
-                      bindings);
-}
-
 Json ledger_document(const CostLibrary & library, const ExtrapolationLedger & ledger) {
     auto details = Json::array();
     for (const auto & [identity, summary] : ledger.axes) {
@@ -450,21 +437,34 @@ Json invocation_document(const GapInvocationSummary & invocation) {
     return call;
 }
 
-} // namespace
+Json bindings_document(const ModelBindings & bindings) {
+    return std::visit(Overloaded{
+                          [](std::monostate) -> Json { return nullptr; },
+                          [](ModelRef ref) -> Json { return ref.index; },
+                          [](const std::vector<ModelRef> & refs) {
+                              auto result = Json::array();
+                              for (const auto ref : refs) result.push_back(ref.index);
+                              return result;
+                          },
+                      },
+                      bindings);
+}
 
 Json gap_document(const CostLibrary & library, std::string_view domain, const CostGapInfo & gap) {
     auto result = gap_fields(library, gap, gap.failure, feature_document(gap.features, gap.descriptor));
-    result["definition"] = Json::parse(gap.definition);
-    result["domain"] = Json::parse(domain);
+    result["definition"] = parse_json(gap.definition);
+    result["domain"] = parse_json(domain);
     return result;
 }
 
+} // namespace
+
 Json gap_report_document(const CostLibrary & library, const GapCollector & collector, ExtrapolationPolicy policy, bool truncated) {
     auto domains = Json::array();
-    for (const auto domain : collector.domains()) domains.push_back(Json::parse(domain));
+    for (const auto domain : collector.domains()) domains.push_back(parse_json(domain));
     auto definitions = Json::array();
     for (const auto & definition : collector.definitions()) {
-        auto body = Json::parse(definition.identity);
+        auto body = parse_json(definition.identity);
         if (definition.external)
             body = {
                 { "external",                                     std::move(body) },
@@ -493,6 +493,7 @@ Json gap_report_document(const CostLibrary & library, const GapCollector & colle
 
     auto tiers = Json::object();
     for (std::size_t i = 0; i < kShareTierNames.size(); ++i) tiers[kShareTierNames[i]] = collector.by_tier()[i];
+
     Json result{
         { "schema_version", 1 },
         { "status",
@@ -535,7 +536,7 @@ Json serving_cost_gap_document(const CostLibrary & library, const ExternalGapInf
         { "site", gap.identity.operation },
         { "work", work_name(gap.kind) },
         { "status", gap_status(gap.failure) },
-        { "domain", Json::parse(gap.domain) },
+        { "domain", parse_json(gap.domain) },
         { "definition", { { "external", external_service_document(gap.identity) }, { "work", { { { "kind", work_name(gap.kind) } } } } } },
         { "interval", 0 },
         { "features", feature_document(gap.features) },
@@ -560,10 +561,11 @@ Json evaluate_points(const Json & input, const CostLibrary & library, Extrapolat
                 const auto definition = static_cast<std::size_t>(read_nonnegative_integer(point[0], "point definition"));
                 const auto interval = static_cast<std::size_t>(read_nonnegative_integer(point[1], "point interval"));
                 const auto & declared = definitions.at(definition);
-                const auto kind = work_kind(declared.at("work").at(interval).at("kind").get<std::string>());
+                const auto kind = work_kind(declared.at("work").at(interval).at("kind").get_ref<const std::string &>());
                 const auto & value = point[2];
                 if (const auto steps = value.find("steps"); steps != value.end())
                     return costs.evaluate_descriptor(read_descriptor(*steps), policy, ledger, bindings, true);
+
                 WorkFeatures features;
                 features.phase = value.at("phase").get<std::string>();
                 features.axes = read_axes(value.at("axes"));
@@ -586,6 +588,7 @@ Json evaluate_points(const Json & input, const CostLibrary & library, Extrapolat
                 });
                 continue;
             }
+
             Json row{
                 {     "status", result->extrapolated ? "extrapolated" : "covered" },
                 { "service_ns",                                        result->ns }

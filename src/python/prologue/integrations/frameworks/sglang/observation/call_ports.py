@@ -165,7 +165,6 @@ class NativeModelObservation(NativeCallObservation):
             parent = self.capture.scopes[call.record["parent"]]
 
             if parent["role"] == "launch":
-
                 # PP launch and its run_batch child share the same declared batch ABI.
                 call.record["arguments"] = {
                     name: name for name in call.record["parameters"] if name not in call.record["constants"]
@@ -185,7 +184,6 @@ class NativeModelObservation(NativeCallObservation):
             call.port(name, direction, self.tensors.observe(tensor, shape), use="device")
 
     def logits_port(self, call: CapturedCall, direction: str, logits: "torch.Tensor") -> None:
-
         # The runner hands the sampler one unpadded vocabulary row per admitted request.
         call.port(
             "next_token_logits", direction, self.tensors.observe(logits, ["members", logits.shape[1]]), use="device"
@@ -228,7 +226,6 @@ class NativeModelObservation(NativeCallObservation):
         return result
 
     def model_geometry(self, dimensions: dict[str, int]) -> None:
-
         # Check actual model tensors against the shared native padding contract, without replacing predicted features.
         parameters = self.capture.scopes[self.capture.current.get()]["parameters"]
         if any(parameters[name] != actual for name, actual in dimensions.items()):

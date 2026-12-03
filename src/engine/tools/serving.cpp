@@ -307,7 +307,7 @@ void serve_batch(const std::filesystem::path & templates, const std::filesystem:
 
     std::string line;
     while (std::getline(std::cin, line)) {
-        const auto identity = read_nonnegative_integer(Json::parse(line), "batch workload identity");
+        const auto identity = read_nonnegative_integer(parse_json(line), "batch workload identity");
         auto receipt = run_job(program, peer, jobs / std::to_string(identity), options.collection);
         receipt["run"] = identity;
         std::cout << receipt.dump() << '\n' << std::flush;

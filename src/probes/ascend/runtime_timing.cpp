@@ -1,19 +1,18 @@
 #include "runtime_timing.hpp"
 
-#include "fd.hpp"
-
 #include <array>
 #include <cstdio>
 #include <ctime>
 #include <list>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
 #include <fcntl.h>
 #include <sys/syscall.h>
+
+#include "fd.hpp"
 
 namespace prologue::ascend {
 

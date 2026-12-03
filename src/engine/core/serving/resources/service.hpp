@@ -68,6 +68,7 @@ struct BindPrefix {
     std::size_t node;
     std::int64_t tokens;
 };
+
 struct AllocateSlots {
     std::vector<KvDemand> demands;
     std::vector<BindPrefix> prefixes;

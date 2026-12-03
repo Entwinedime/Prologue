@@ -1,11 +1,11 @@
-#include "core/graph/dependency_order.hpp"
 #include "core/templates/library.hpp"
 
-#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include "core/graph/dependency_order.hpp"
 
 namespace prologue {
 namespace {
@@ -212,8 +212,8 @@ private:
                     if (full_) tensor.bind_rows(packing, members, info.parameters);
                     else packing->bind(members, info.parameters, tensor.shape);
                 }
-                if (!binding.external) {
 
+                if (!binding.external) {
                     // The invocation owns fresh storage unless a nested call declares its allocation.
                     const auto owner = allocations_.find(binding.storage);
                     tensor.allocation = owner == allocations_.end() ? 0 : owner->second;

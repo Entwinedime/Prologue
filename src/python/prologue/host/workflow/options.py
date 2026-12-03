@@ -4,15 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 
-
-def valid_ns(value: object) -> bool:
-    match value:
-        case bool():
-            return False
-        case int():
-            return 0 <= value < 2**63
-        case _:
-            return False
+from prologue.common.workload import is_nonnegative_int64
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -35,7 +27,9 @@ class PredictionOptions:
             raise ValueError("prediction timeout must be positive")
         if self.collect_gaps and (self.execution_trace or self.execution_inputs is not None):
             raise ValueError("--collect-gaps is incompatible with execution traces or inputs")
-        if self.gap_fallback_ns is not None and (not self.collect_gaps or not valid_ns(self.gap_fallback_ns)):
+        if self.gap_fallback_ns is not None and (
+            not self.collect_gaps or not is_nonnegative_int64(self.gap_fallback_ns)
+        ):
             raise ValueError("--gap-fallback-ns requires --collect-gaps and nonnegative signed 64-bit nanoseconds")
 
 

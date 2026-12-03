@@ -15,6 +15,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Generic, Literal, TypeVar
 
+from prologue.common.io import read_json
+
 from .clock import AscendClock, HostCounter
 
 
@@ -67,32 +69,37 @@ def clock_values(path: Path) -> dict[str, int]:
             if ":" in line for key, value in [line.split(":", 1)]}
 
 
+def _host_clock(
+    start_path: Path, info_path: Path, host_path: Path
+) -> tuple[dict, dict[str, int], Decimal, int, Decimal]:
+    start = read_json(start_path)
+    info = read_json(info_path)
+    anchor = clock_values(host_path)
+    frequency = Decimal(info["CPU"][0]["Frequency"]) * 1_000_000
+    cann = anchor["clock_monotonic_raw"] + round(Decimal(anchor["cntvct_diff"]) * 1_000_000_000 / frequency)
+    offset = Decimal(str(start["collectionTimeBegin"])) * 1000 - int(start["clockMonotonicRaw"])
+    return info, anchor, frequency, cann, offset
+
+
 def read_ascend_clock(device: Path, samples: list[dict]) -> AscendClock:
     physical = device.name.removeprefix("device_")
-    start = json.loads((device / f"start_info.{physical}").read_text(encoding="utf-8"))
-    offset_ns = Decimal(str(start["collectionTimeBegin"])) * 1000 - int(start["clockMonotonicRaw"])
-    info = json.loads((device / f"info.json.{physical}").read_text(encoding="utf-8"))
+    info, _, _, host_anchor, offset_ns = _host_clock(
+        device / f"start_info.{physical}",
+        device / f"info.json.{physical}",
+        device / f"host_start.log.{physical}",
+    )
     frequency = Decimal(info["DeviceInfo"][0]["hwts_frequency"]) * 1_000_000
-    host = clock_values(device / f"host_start.log.{physical}")
     native = clock_values(device / f"dev_start.log.{physical}")
-    host_frequency = Decimal(info["CPU"][0]["Frequency"]) * 1_000_000
-    host_anchor = host["clock_monotonic_raw"] + round(Decimal(host["cntvct_diff"]) * 1_000_000_000 / host_frequency)
     return AscendClock(samples, int(physical), offset_ns, frequency, host_anchor, native["cntvct"])
 
 
 def read_host_counter(profile: Path) -> HostCounter:
-    start, = profile.glob("PROF_*/host/start_info")
-    host, = profile.glob("PROF_*/host/host_start.log")
-    device, = profile.glob("PROF_*/device_*")
+    (start,) = profile.glob("PROF_*/host/start_info")
+    (host,) = profile.glob("PROF_*/host/host_start.log")
+    (device,) = profile.glob("PROF_*/device_*")
     info = device / f"info.json.{device.name.removeprefix('device_')}"
-    start_info = json.loads(start.read_text(encoding="utf-8"))
-    anchor = clock_values(host)
-    info_fields = json.loads(info.read_text(encoding="utf-8"))
-    frequency = Decimal(info_fields["CPU"][0]["Frequency"]) * 1_000_000
-    framework = anchor["clock_monotonic_raw"]
-    cann = framework + round(Decimal(anchor["cntvct_diff"]) * 1_000_000_000 / frequency)
-    offset = Decimal(start_info["collectionTimeBegin"]) * 1000 - int(start_info["clockMonotonicRaw"])
-    return HostCounter(frequency, anchor["cntvct"], framework, cann, offset)
+    _, anchor, frequency, cann, offset = _host_clock(start, info, host)
+    return HostCounter(frequency, anchor["cntvct"], anchor["clock_monotonic_raw"], cann, offset)
 
 
 HOST_WAITS = frozenset({

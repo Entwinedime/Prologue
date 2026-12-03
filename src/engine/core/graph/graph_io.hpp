@@ -38,12 +38,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(PeerRows, send, receive)
 
 TokenRangeRule read_token_range_rule(const nlohmann::json & source);
 nlohmann::json graph_json(const TokenRangeRule & record);
-RowPacking read_row_packing(const nlohmann::json & source);
-nlohmann::json graph_json(const RowPacking & record, const std::map<std::string, Expression> & arguments = {});
-KvAccess read_kv_access(const nlohmann::json & source);
-nlohmann::json graph_json(const KvAccess & record);
-SlotAccess read_slot_access(const nlohmann::json & source);
-nlohmann::json graph_json(const SlotAccess & record);
 std::span<const nlohmann::json> admitted_members(const nlohmann::json & work);
 std::shared_ptr<const ScopeWork> read_scope_work(JsonValue source, bool full = true);
 std::shared_ptr<const ScopeBindings> read_scope_bindings(const nlohmann::json & source);
@@ -57,10 +51,6 @@ TensorRule read_tensor_rule(const nlohmann::json & source);
 nlohmann::json graph_json(const TensorRule & record, const std::map<std::string, Expression> & arguments = {});
 std::shared_ptr<const TensorCopy> read_tensor_copy(const nlohmann::json & work);
 nlohmann::json graph_json(const TensorCopy & record);
-TensorObservation read_tensor_observation(const nlohmann::json & source, const ScopeInfo & scope);
-nlohmann::json graph_json(const TensorObservation & record);
-ScopeInfo read_scope_info(nlohmann::json source);
-nlohmann::json graph_json(const ScopeInfo & record);
 CommunicationGroup read_communication_group(const nlohmann::json & source);
 nlohmann::json graph_json(const CommunicationGroup & record);
 

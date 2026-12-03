@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
+from prologue.common.io import read_json
+
 
 def _identity_value(value: Any) -> Any:
     match value:
@@ -51,8 +53,8 @@ class RendezvousService:
 
 class WorkCatalog:
     def __init__(self, graph_path: Path, identities_path: Path) -> None:
-        self.graph = json.loads(graph_path.read_text(encoding="utf-8"))
-        identities = json.loads(identities_path.read_text(encoding="utf-8"))
+        self.graph = read_json(graph_path)
+        identities = read_json(identities_path)
         self.domain, self.definitions = identities["domain"], identities["definitions"]
         self.features = identities["features"]
         self.window = self.graph["evidence"]["window_ns"]

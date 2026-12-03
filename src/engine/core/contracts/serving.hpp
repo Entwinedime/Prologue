@@ -9,7 +9,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <variant>
 #include <vector>
 
 #include "core/contracts/expression.hpp"

@@ -9,6 +9,7 @@ from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.docker import DockerImage
 from prologue.host.runtime.limits import OperationLimit
 from prologue.integrations.frameworks.sglang.shared.lowering import SourceLayout
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 from prologue.integrations.platforms.ascend.runtime.export import AscendExport
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
@@ -62,7 +63,7 @@ class SGLangLaunch(SGLangPlacement):
         runtime = self.platform.options(latency_only=latency_only,
                                         host_timing=host_timing, performance_timing=performance_timing)
         worker.extend("--" + key.replace("_", "-") for key, active in flags.items() if active)
-        return NativeAttempt(arguments, inputs, runtime, worker, mounts, self.platform_runtime(), limit)
+        return NativeAttempt(arguments, inputs, runtime, worker, mounts, AscendDeployment, limit)
 
 
 class HostAdapter:

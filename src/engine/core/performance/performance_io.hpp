@@ -1,17 +1,15 @@
 #pragma once
 
 #include <filesystem>
-#include <memory>
-#include <span>
-#include <stdexcept>
+#include <optional>
+#include <string_view>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "core/performance/work_costs.hpp"
 
 namespace prologue {
 
-class TemplateDefinition;
 struct ExternalGapInfo;
 
 CostLibrary read_cost_library(const std::filesystem::path & path);
@@ -19,11 +17,8 @@ CostLibrary decode_cost_library(const nlohmann::json & asset);
 DomainContext read_domain_context(const std::filesystem::path & path);
 ExtrapolationPolicy extrapolation_policy(std::string_view mode, std::string_view ratio, ExtrapolationMode default_mode);
 
-TransportIdentity transport_identity(nlohmann::json value);
 nlohmann::json feature_document(const WorkFeatures & features, const std::optional<WorkDescriptor> & descriptor = {});
-nlohmann::json bindings_document(const ModelBindings & bindings);
 nlohmann::json ledger_document(const CostLibrary & library, const ExtrapolationLedger & ledger);
-nlohmann::json gap_document(const CostLibrary & library, std::string_view domain, const CostGapInfo & gap);
 nlohmann::json gap_report_document(const CostLibrary & library, const GapCollector & collector, ExtrapolationPolicy policy, bool truncated);
 nlohmann::json serving_cost_gap_document(const CostLibrary & library, const CostGapInfo & gap);
 nlohmann::json serving_cost_gap_document(const CostLibrary & library, const ExternalGapInfo & gap);

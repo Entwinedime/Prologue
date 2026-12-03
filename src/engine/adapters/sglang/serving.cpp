@@ -35,6 +35,7 @@ std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, S
     std::map<std::string, std::unique_ptr<Participant>> participants;
     std::map<std::string, ServingParticipant> execution;
     std::vector<NativeInstance> instances;
+
     for (auto & config : task.instances) {
         auto & instance = instances.emplace_back(NativeInstance{ config.id,
                                                                  config.capacity,
@@ -76,6 +77,7 @@ std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, S
             execution.emplace(group, ServingParticipant{ participant.graphs, participant.dependencies });
         }
     }
+
     peer.send(PeerSource{ std::move(task.sources) });
     Timeline timeline(std::move(resources), execution_observer);
     NativeController control(std::move(task.requests), instances, peer, std::move(task.prefixes), timeline, times, control_observer);

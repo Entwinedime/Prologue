@@ -37,7 +37,6 @@ class LayerWeights:
     def move(self, to_device: bool) -> None:
         with self.auxiliary():
             if not to_device:
-
                 # Kernels on other native streams can still be reading this layer after forward returns.
                 npu_api().synchronize()
             for tensor, backing in self.storage:
@@ -170,7 +169,6 @@ class ShardTransport:
 
     def release(self) -> None:
         with self.auxiliary():
-
             # All streams from this segment finish before a different worker can use the card.
             npu_api().synchronize()
             fcntl.flock(self.lease, fcntl.LOCK_UN)

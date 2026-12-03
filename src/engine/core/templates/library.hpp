@@ -4,14 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -229,7 +227,6 @@ struct ObservedArguments {
 };
 
 struct TemplateFrame {
-
     // Implementation selection belongs to this call; the shared caller only specifies its interface.
     std::size_t definition = 0;
     TemplateGuard guard;

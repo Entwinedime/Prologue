@@ -87,7 +87,6 @@ class ModelScopes:
         experts = {name: module for name, module in modules.items() if isinstance(module, FusedMoE)}
         layers = []
         for path, module in experts.items():
-
             # The enclosing MoE block pairs its routing module with the expert executor; executor top_k is optional.
             router, = [child for child in modules[path.rpartition(".")[0]].children() if isinstance(child, TopK)]
             layers.append({
@@ -344,7 +343,6 @@ class ModelScopes:
         if not output and name.split(".", 2)[1] not in self.token_arguments:
             return self.observation.tensors.declared_shape(tensor)
         if output and spec.role == "model_body":
-
             # The model wrapper forwards layer/logits results; it cannot replace their producer geometry.
             declared = self.observation.tensors.declared_shape(tensor)
             if declared is not None:

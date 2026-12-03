@@ -137,7 +137,6 @@ class ModuleAliases:
         self.refresh(original)
         binding = self.bindings.get(id(original))
         if binding is None:
-
             # Native resolution may produce a target that static lookup cannot see.
             self.modules = ()
             return self.original_lookup(original, wrapper, source)

@@ -108,14 +108,12 @@ class NativeRequestReceiver:
         inbox.poll_deadline_ns = None
 
         if first_slot:
-
             # Native on_idle can precede round-tail work; park only after that work reaches the next receive.
             idle = self.idle_reported and scheduler.is_fully_idle() and not PipelineABI.pending_model_sends(scheduler)
             self.idle_reported = False
             if idle:
                 if scheduler.ps.pp_rank == 0 and scheduler.ps.tp_rank == 0:
                     if scheduler.calls.started:
-
                         # Between arrivals the native loop still polls. The read owns its return and wake conditions.
                         inbox.waiting = True
                         inbox.poll_deadline_ns = self.poll_deadline_ns
@@ -149,7 +147,6 @@ class PublishedRequests:
         if not self.enabled or self.calls.current.get() is None:
             return
         with self.calls.call("publication", self.send_output) as frame:
-
             # Prefill's response acknowledges its transfer; only Decode publishes the serving output.
             if self.calls.scheduler.server_args.disaggregation_mode == "prefill":
                 return
@@ -217,7 +214,7 @@ class FlowExecution(CallSegments):
     def request_id(self, native_id: Any) -> str:
         return self.scheduler.request_input.request_id(native_id)
 
-    def work(self, batch: Any, members: Sequence[dict] | None=None, *, phase: str="prefill") -> dict:
+    def work(self, batch: Any, members: Sequence[dict] | None = None, *, phase: str = "prefill") -> dict:
         work = self.scheduler.batch_names.describe(batch) | super().work(batch, members, phase=phase)
         if preparation := self.selection.preparation(batch):
             work["preparation"] = preparation

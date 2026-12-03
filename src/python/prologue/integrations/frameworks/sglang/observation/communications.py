@@ -77,7 +77,6 @@ class DeviceCollectiveCuts:
         self, signature: inspect.Signature, original: Callable[..., Any], group: Any, args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> CollectiveExchange | None:
-
         # The native all_reduce hot path has one positional tensor and no optional arguments to bind.
         if original.__name__ == "all_reduce" and len(args) == 1 and not kwargs:
             arguments = {"input_": args[0]}
@@ -348,7 +347,6 @@ class NativeCommunications:
         if operand.peer_rows is not None:
             return source, target
         if parent["role"] == "layer":
-
             # TP scatter and gather exchange the same hidden width across whole or sharded batch rows.
             full = parent["parameters"]["model_tokens"]
             local = full // peers
@@ -383,7 +381,6 @@ class NativeCommunications:
             result = run()
             output = operand.tensor if operand.coordinator is None else result
             with tensors.metadata():
-
                 # A native reduction can write its aliased result below PyTorch dispatch. Publish that change exactly
                 # once.
                 if tensors.storage(output) is storage and storage.version == source["version"]:

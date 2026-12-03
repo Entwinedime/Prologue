@@ -38,7 +38,7 @@ class NativeCalls:
 
     def __init__(
         self, peer: "ControlPeer", connections: Sequence[Connection], context: ProcessContext,
-        groups: Sequence[dict], *, observe: bool=False,
+        groups: Sequence[dict], *, observe: bool = False,
     ) -> None:
         self.peer = peer
         self.connections = connections
@@ -48,7 +48,6 @@ class NativeCalls:
         self.collectives = CollectiveCalls()
         self.transfers = PointToPointCalls()
         self.messages = {rank: [] for rank in range(len(connections))}
-        self.closing = False
         self.stopped = set()
         self.startup = set()
         self.ready = deque()
@@ -65,8 +64,8 @@ class NativeCalls:
             self.enqueue("observe", {"kind": "protocol", "group": self.membership[0]["id"], "record": record})
 
     def enqueue(
-        self, operation: str, message: dict, participants: tuple[Connection, ...]=(),
-        deliveries: Sequence[dict]=(),
+        self, operation: str, message: dict, participants: tuple[Connection, ...] = (),
+        deliveries: Sequence[dict] = (),
     ) -> None:
         self.ready.append(WorkerCall(operation, message, participants, deliveries))
 
@@ -77,7 +76,6 @@ class NativeCalls:
             case "messages":
                 deliveries = tuple({"source": rank, **delivery} for delivery in message["deliveries"])
                 if message["completion"] is not None:
-
                     # Keep the caller free to run; only publication waits for the core's actual completion events.
                     notice = {**message["completion"], "kind": "completion_notice", "group": group["id"]}
                     self.enqueue("delivery", notice, deliveries=deliveries)
@@ -128,7 +126,7 @@ class NativeCalls:
             self.enqueue("send", {"kind": "ready"}, tuple(self.connections))
             self.startup.clear()
 
-    def deliver(self, deliveries: Sequence[dict], completion: int | None=None) -> None:
+    def deliver(self, deliveries: Sequence[dict], completion: int | None = None) -> None:
         if not deliveries:
             return
         for packet in deliveries:
@@ -172,8 +170,6 @@ class NativeCalls:
         return bool(self.awaiting or self.startup or self.ready or self.collectives.pending or self.transfers.pending)
 
     def shutdown(self) -> None:
-        self.closing = True
-
         # The core drained serving and its execution graph; cancel private CPU waits without injecting PP messages.
         self.awaiting.clear()
         self.collectives.pending.clear()
@@ -198,7 +194,6 @@ class NativeCalls:
             if not self.initialized:
                 call = self.ready.popleft()
             else:
-
                 # Read-only replies and observations must not consume a native scheduling turn.
                 call = next((item for item in self.ready if item.message["kind"] in {
                     "capacity", "free_slots", "describe", "completed", "completion_notice", "observed_completion",

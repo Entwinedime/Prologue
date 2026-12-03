@@ -1,12 +1,12 @@
+#include <sstream>
+#include <stdexcept>
+
 #include "core/graph/graph_io.hpp"
 #include "core/graph/projection.hpp"
 #include "core/performance/work_features.hpp"
 #include "core/serving/execution/timeline.hpp"
 #include "core/templates/entries.hpp"
 #include "test_support.hpp"
-
-#include <sstream>
-#include <stdexcept>
 
 namespace {
 

@@ -52,10 +52,8 @@ class NativeSymbols:
     get_parallel: str = "sglang.srt.runtime_context.get_parallel"
     initialize_dp_attention: str = "sglang.srt.layers.dp_attention.initialize_dp_attention"
     layer_communicator: str = "sglang.srt.layers.communicator.LayerCommunicator"
-    load_config: str = "sglang.srt.configs.load_config.LoadConfig"
     logits_processor: str = "sglang.srt.layers.logits_processor.LogitsProcessor"
     logits_processor_output: str = "sglang.srt.layers.logits_processor.LogitsProcessorOutput"
-    maybe_tbo_deep_ep_dispatcher: str = "sglang.srt.batch_overlap.two_batch_overlap.MaybeTboDeepEPDispatcher"
     model_config: str = "sglang.srt.configs.model_config.ModelConfig"
 
     # Runtime configuration (continued)
@@ -74,7 +72,6 @@ class NativeSymbols:
     vocab_parallel_embedding: str = "sglang.srt.layers.vocab_parallel_embedding.VocabParallelEmbedding"
     get_masked_input_and_mask: str = "sglang.srt.layers.vocab_parallel_embedding.get_masked_input_and_mask"
     swiglu_quant: str = "sgl_kernel_npu.activation.swiglu_quant.swiglu_quant"
-    vocab_parallel_embedding_init: str = "sglang.srt.layers.vocab_parallel_embedding.VocabParallelEmbedding.__init__"
 
     # Disaggregation
     base_kv_manager: str = f"{_PD}.base.BaseKVManager"
@@ -130,13 +127,11 @@ class NativeSymbols:
     # Experts
     deep_ep_dispatcher: str = "sglang.srt.layers.moe.token_dispatcher.deepep.DeepEPDispatcher"
     fused_mo_e: str = "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE"
-    standard_dispatcher: str = "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher"
     top_k: str = "sglang.srt.layers.moe.topk.TopK"
 
     # Model loading
     default_model_loader_load_model: str = "sglang.srt.model_loader.loader.DefaultModelLoader.load_model"
     dummy_model_loader_load_model: str = "sglang.srt.model_loader.loader.DummyModelLoader.load_model"
-    loader: str = "sglang.srt.model_loader.loader"
 
     # Scheduler support
     future_map_stash: str = "sglang.srt.managers.overlap_utils.FutureMap.stash"
@@ -177,7 +172,6 @@ class NativeSymbols:
     load_plugins: str = "sglang.srt.plugins.load_plugins"
 
     # Model layers
-    linear_base: str = "sglang.srt.layers.linear.LinearBase"
     unquantized_linear_method: str = "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod"
     unquantized_fused_moe_method: str = "sglang.srt.layers.quantization.unquant.UnquantizedFusedMoEMethod"
     rms_norm: str = "sglang.srt.layers.layernorm.RMSNorm"

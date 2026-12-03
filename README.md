@@ -15,7 +15,7 @@ mkdir -p build/coarse-graph
 docker run --rm --runtime runc --network none \
   -v "$PWD:/repo:ro" -v "$PWD/build/coarse-graph:/build" \
   prologue-modeling:ubuntu24.04 bash -c \
-  'cmake -S /repo -B /build -DCMAKE_BUILD_TYPE=Release && cmake --build /build --parallel 8'
+  'cmake -S /repo -B /build -DCMAKE_BUILD_TYPE=Release && cmake --build /build --parallel 8 && ctest --test-dir /build --output-on-failure'
 ```
 
 You can reuse the base image if it is already available under the specified tag. For a build proxy listening on the host loopback interface, run `PROLOGUE_BUILD_NETWORK=host ./docker/build_inference.sh`.

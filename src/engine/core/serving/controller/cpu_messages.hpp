@@ -30,7 +30,6 @@ class CpuMessages {
 public:
     CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer);
     void add_actor(const std::string & group, Resource control);
-    void prime();
     std::expected<void, ExternalGapInfo> call(std::size_t call, const std::string & group, const CpuCall & message);
     void notify(std::size_t event);
     std::vector<std::pair<std::size_t, CpuMessageKey>> take_replies();
@@ -95,7 +94,6 @@ private:
     std::map<CpuMessageKey, Message> messages_;
     std::map<std::size_t, std::vector<Completion>> completions_;
     std::vector<std::pair<std::size_t, CpuMessageKey>> replies_;
-    bool priming_ = true;
     std::size_t service_count_ = 0;
     std::size_t ready_count_ = 0;
     std::size_t consumed_count_ = 0;

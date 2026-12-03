@@ -1,5 +1,4 @@
 #include "core/serving/controller/native.hpp"
-#include "core/contracts/serving.hpp"
 
 #include <algorithm>
 #include <map>
@@ -8,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include "core/contracts/serving.hpp"
 #include "core/performance/work_features.hpp"
 #include "core/serving/service_times.hpp"
 
@@ -49,7 +49,6 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
     while (idle_.size() != groups_.size()) {
         auto message = receive_call();
         if (std::holds_alternative<PeerWaiting>(message)) {
-
             // Pipeline peers can wait for their next metadata round while each ingress is already parked at idle.
             if (initialized && ingress_groups.size() == inputs_.size() && std::ranges::all_of(ingress_groups, [&](const auto & entry) {
                     const auto idle = idle_.find(entry.second);
@@ -62,6 +61,7 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
             initialized = true;
             continue;
         }
+
         const auto & call = std::get<PeerCall>(message);
         const auto & name = call.group;
         const auto identity = call.id;
@@ -80,7 +80,6 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
         }
         else { reply(identity, resource_call(name, std::get<ResourceCall>(call.payload))); }
     }
-    cpu_.prime();
 }
 
 std::expected<void, ExternalGapInfo> NativeController::cpu_call(std::size_t call, const std::string & group, const CpuCall & message) {
@@ -119,7 +118,6 @@ void NativeController::reply(std::size_t call, PeerReply result) {
 }
 
 void NativeController::reach_idle(const std::string & group, std::size_t call, bool waiting) {
-
     // Native ingress sleeps on its own idle boundary; peers finish their current turns independently.
     idle_.insert_or_assign(group, waiting ? std::optional(call) : std::nullopt);
 }
@@ -200,7 +198,6 @@ bool NativeController::try_shutdown() {
         return false;
 
     if (idle_.size() != groups_.size()) {
-
         // Native peers can need another empty control turn before their final idle housekeeping.
         std::set<std::string> draining;
         for (const auto & [group, _] : groups_) {
@@ -251,7 +248,6 @@ void NativeController::receive_input(std::size_t identity, const std::string & n
         if (*input.return_ns > condition->end_ns) throw std::invalid_argument("native input entered after its supplied return window");
     }
     else if (message.deadline) {
-
         // An ordinary timed socket poll can wake early when a request or a peer becomes ready.
         input.poll_deadline_ns = message.deadline;
     }
@@ -435,7 +431,6 @@ std::size_t NativeController::notification_event(const NotificationKey & identit
 }
 
 void NativeController::release_notifications(std::size_t request) {
-
     // A sender may finish before its receivers register; retirement waits for every participant's native cleanup.
     if (!std::ranges::all_of(completed_, [&](const auto & entry) { return entry.second.contains(request); })) return;
     std::erase_if(notices_, [&](const auto & entry) {
@@ -527,7 +522,6 @@ void NativeController::finish(const ServingAction & action, std::size_t returned
 std::optional<std::int64_t> NativeController::next_wakeup_ns(std::int64_t now_ns) const {
     std::optional<std::int64_t> next;
     for (const auto & [_, input] : inputs_) {
-
         // Arrivals and measured read returns wake control independently; elapsed boundaries cannot stall the clock.
         for (const auto boundary : { input.delivery.next_ns(), input.return_ns, input.poll_deadline_ns }) {
             if (boundary && *boundary > now_ns && (!next || *boundary < *next)) next = boundary;

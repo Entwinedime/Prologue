@@ -1,11 +1,15 @@
 #pragma once
+
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace prologue::test {
-inline void require(bool ok, std::string_view message) { ok ? void() : throw std::runtime_error(std::string(message)); }
+
+inline void require(bool ok, std::string_view message) {
+    if (!ok) throw std::runtime_error(std::string(message));
+}
 
 template <class Exception = std::invalid_argument, class Run> void expect_throw(Run && run, std::string_view expected = {}) {
     try {
@@ -17,6 +21,7 @@ template <class Exception = std::invalid_argument, class Run> void expect_throw(
     }
     throw std::runtime_error("expected exception was not thrown");
 }
+
 template <class Run> int run_tests(Run && run) {
     try {
         run();
@@ -27,4 +32,5 @@ template <class Run> int run_tests(Run && run) {
         return 1;
     }
 }
+
 } // namespace prologue::test

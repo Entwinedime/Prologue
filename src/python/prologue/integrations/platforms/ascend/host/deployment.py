@@ -81,7 +81,6 @@ class AscendDeployment:
         if not self.single_device:
             arguments.append("--privileged")
         else:
-
             # Docker's default seccomp profile allows NUMA memory policy with SYS_NICE.
             arguments.extend(["--cap-add", "SYS_NICE"])
             if host_timing:
@@ -93,7 +92,6 @@ class AscendDeployment:
             arguments.extend(["--mount", f"type=bind,src={mounted},dst={path},readonly"])
 
         if self.compiler_cache:
-
             # Persist compiler outputs across fresh runtime processes and their normal warmup.
             destination = "/opt/prologue/compiler-cache"
             arguments.extend(["--mount", f"type=bind,src={self.compiler_cache},dst={destination}",

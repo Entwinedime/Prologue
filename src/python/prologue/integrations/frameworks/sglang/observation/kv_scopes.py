@@ -33,7 +33,6 @@ class ObservedExecutor:
         self.executor = executor
 
     def submit(self, operation: Callable[..., T], *args: Any, **kwargs: Any) -> Future[T]:
-
         # Native workers remain native; only the observed caller identity follows each submitted job.
         return self.executor.submit(copy_context().run, operation, *args, **kwargs)
 
@@ -90,7 +89,6 @@ class NativeKvScopes:
         owner = self.observation
         request = owner.description["protocol_requests"].get(str(result.room))
         if owner.selected and request is not None:
-
             # The receiver inserts the parsed contribution before reading the next reservation.
             self.receipts.append({"request": request, "session": result.mooncake_session_id,
                                   "received_raw_ns": clock_gettime_ns(CLOCK_MONOTONIC_RAW)})

@@ -263,7 +263,6 @@ class FlowScopes(ServingCuts):
         owner = self.observation
         with owner.call(boundary.operation, original, parameters=boundary.parameters, work=boundary.work,
                         device=boundary.input_use == "device", implementation=boundary.implementation) as call:
-
             # Snapshot mutation epochs before native work; an early return may later discard unused ports.
             inputs = {name: owner.tensors.observe(tensor, shape, materializer=boundary.materializer)
                       for name, (tensor, shape) in boundary.inputs.items()}
@@ -280,7 +279,6 @@ class FlowScopes(ServingCuts):
 
     @contextmanager
     def enclosing(self, frame: CallFrame) -> Iterator[None]:
-
         # Segments and child calls own every device operation; this envelope preserves only their nesting.
         with self.observation.call(
             "invocation", frame.original, parameters=frame.parameters, work=frame.work,
@@ -321,7 +319,6 @@ class FlowScopes(ServingCuts):
             with upload if upload is not None else nullcontext():
                 yield
             if upload is not None:
-
                 # The page count is only known after native deduplication. Bind it where the copy runs.
                 parameter = frame.local_upload
                 extent, = upload.operand["shape"]

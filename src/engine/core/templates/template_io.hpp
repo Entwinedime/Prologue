@@ -1,7 +1,8 @@
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <stdexcept>
-#include <string>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -23,7 +24,6 @@ private:
 using DefinitionLoader = std::function<SharedTemplateDefinition(const nlohmann::json &)>;
 TemplateLibrary read_template_library(JsonValue source, const nlohmann::json * header = nullptr, const DefinitionLoader & loader = {});
 TemplateDefinition read_template_definition(const nlohmann::json & source);
-StateBindings read_state_bindings(const nlohmann::json & source);
 nlohmann::json template_document(const TemplateDefinition & definition);
 nlohmann::json template_document(const TemplateLibrary & library);
 nlohmann::json template_document(const TemplateGapInfo & gap);

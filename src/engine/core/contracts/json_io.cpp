@@ -43,7 +43,7 @@ Json tree(yyjson_val * value, Omit omit = {}) {
         auto fields = yyjson_obj_iter_with(value);
         while (auto * key = yyjson_obj_iter_next(&fields)) {
             const auto name = text(key);
-            if (std::ranges::find(omit, name) == omit.end()) result.insert_or_assign(std::string(name), tree(yyjson_obj_iter_get_val(key)));
+            if (!std::ranges::contains(omit, name)) result.insert_or_assign(std::string(name), tree(yyjson_obj_iter_get_val(key)));
         }
         return result;
     }
@@ -151,7 +151,7 @@ Json JsonValue::materialize(Omit omit) const {
     if (omit.size() == 0) return *tree_;
     Json result = Json::object();
     for (const auto & [name, value] : tree_->items()) {
-        if (std::ranges::find(omit, name) == omit.end()) result[name] = value;
+        if (!std::ranges::contains(omit, name)) result[name] = value;
     }
     return result;
 }
@@ -194,7 +194,7 @@ std::vector<Request> read_requests(const nlohmann::json & source) {
     std::vector<Request> requests;
     for (const auto & request : source) {
         for (const auto & [name, _] : request.items()) {
-            if (std::ranges::find(fields, name) == fields.end()) throw std::invalid_argument("request has unsupported field: " + name);
+            if (!std::ranges::contains(fields, name)) throw std::invalid_argument("request has unsupported field: " + name);
         }
         requests.push_back({ request.at("id").get<std::string>(),
                              read_integer(request.at("arrival_ns"), "arrival_ns"),
@@ -204,7 +204,7 @@ std::vector<Request> read_requests(const nlohmann::json & source) {
     }
 
     // Stable arrival order gives both simulation and recorded batches the same request identities.
-    std::stable_sort(requests.begin(), requests.end(), [](const Request & left, const Request & right) { return left.arrival_ns < right.arrival_ns; });
+    std::ranges::stable_sort(requests, {}, &Request::arrival_ns);
     std::set<std::string> identities;
     for (const auto & request : requests) {
         if (request.id.empty() || !identities.insert(request.id).second) throw std::invalid_argument("request IDs must be nonempty and unique");
@@ -337,6 +337,7 @@ void JsonValue::append_comparison_key(std::string & output) const {
         output += ']';
     }
     else if (is_string()) append_key_string(output, text());
+
     else if (tree_) {
         if (tree_->is_number_unsigned()) append_number(output, tree_->get<std::uint64_t>());
         else if (tree_->is_number_integer()) append_number(output, tree_->get<std::int64_t>());
@@ -388,12 +389,6 @@ void Publication::append(const nlohmann::json & record) { stream_ << record << '
 
 void Publication::write(const nlohmann::json & last) {
     append(last);
-    publish();
-}
-
-void Publication::encode(const std::function<void(std::ostream &)> & output) {
-    output(stream_);
-    stream_ << '\n';
     publish();
 }
 

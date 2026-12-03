@@ -98,10 +98,10 @@ class StreamCommands:
     def task(self, task: DeviceTask) -> StreamCommand:
         return self.physical[task.stream, task.begin]
 
-    def order_commands(self) -> None:
+    def _collect_stream_calls(self) -> tuple[dict[int, list[NativeStreamCall]], set[int]]:
         trace = self.trace
         calls: dict[int, list[NativeStreamCall]] = defaultdict(list)
-        connections = set()
+        connections: set[int] = set()
 
         for native in trace.runtime:
             name = native.record.api
@@ -113,10 +113,8 @@ class StreamCommands:
 
             api = trace.native_api(native)
             connection = api.record.connection_id
-
-            origin = trace.origin(api)
-            owner = trace.owner(origin)
-            if owner is None or owner in trace.closed_scopes or trace.excluded_ranges.enclosing(origin) is not None:
+            owner = trace.active_owner(trace.origin(api))
+            if owner is None:
                 continue
             if native.record.stream_status != 0:
                 raise ValueError("native stream operation has no observed stream identity")
@@ -137,73 +135,79 @@ class StreamCommands:
             calls[call.stream].append(call)
             connections.add(connection)
 
+        return calls, connections
+
+    def _order_stream_commands(self, stream: int, tasks: list[DeviceTask], calls: list[NativeStreamCall]) -> None:
+        trace = self.trace
+        positions = [task.begin for task in tasks]
+        command_positions = None
+        gaps: dict[int, list[NativeStreamCall]] = defaultdict(list)
+
+        for call in calls:
+            observed = trace.tasks.get(call.api.record.connection_id, [])
+            if observed:
+                (task,) = observed
+                if task.stream != stream or task.record.task_type != "EVENT_WAIT":
+                    raise ValueError("stream wait differs from its SDK device task")
+
+                position = bisect_left(positions, task.begin)
+            else:
+                # A missing SDK task is a logical wait only when the native API submitted no physical queue work.
+                # Submission order bounds the missing command; concurrent commands cannot be guessed past.
+                if command_positions is None:
+                    command_positions = CommandPositions(trace, tasks)
+                lower, upper = command_positions.bounds(call.api)
+                has_submission = any(post.record.tasks for post in trace.queues.inside(call.native, stream))
+                if lower != upper or has_submission:
+                    raise ValueError(
+                        f"stream {stream} operation in scope {call.scope} has no unique "
+                        f"command position: bounds {lower}..{upper}, unaccounted submission={has_submission}"
+                    )
+
+                position = lower
+
+            gaps[position].append(call)
+
+        ordered: list[DeviceTask | NativeStreamCall] = []
+        for position in range(len(tasks) + 1):
+            local = gaps[position]
+            if all(trace.tasks.get(call.api.record.connection_id) for call in local):
+                local.sort(key=lambda call: trace.tasks[call.api.record.connection_id][0].begin)
+            else:
+                local.sort(key=lambda call: call.api.begin)
+                if any(left.api.end > right.api.begin for left, right in zip(local, local[1:], strict=False)):
+                    raise ValueError(
+                        f"concurrent native stream operations have no established order on stream {stream}"
+                    )
+
+            ordered.extend(local)
+            if position < len(tasks):
+                ordered.append(tasks[position])
+
+        # Derived ordinals never overwrite SDK task positions or independently measured timestamps.
+        for index, source in enumerate(ordered):
+            command = StreamCommand(source, 2 * index, 2 * index + 1)
+            self.commands.append(command)
+            match source:
+                case DeviceTask():
+                    self.payload.append(command)
+                    self.physical[source.stream, source.begin] = command
+                case NativeStreamCall(api=api):
+                    connection = api.record.connection_id
+                    self.stream_calls[connection] = command
+                    for task in trace.tasks.get(connection, ()):
+                        self.physical[task.stream, task.begin] = command
+
+    def order_commands(self) -> None:
+        calls, connections = self._collect_stream_calls()
         streams: dict[int, list[DeviceTask]] = defaultdict(list)
-        for task in trace.device_tasks:
+        for task in self.trace.device_tasks:
             if task.record.connection_id not in connections:
                 streams[task.stream].append(task)
 
         for stream in sorted(streams.keys() | calls.keys()):
             tasks = sorted(streams[stream], key=lambda task: task.begin)
-            positions = [task.begin for task in tasks]
-            command_positions = None
-            gaps: dict[int, list[NativeStreamCall]] = defaultdict(list)
-
-            for call in calls[stream]:
-                observed = trace.tasks.get(call.api.record.connection_id, [])
-                if observed:
-                    task, = observed
-                    if task.stream != stream or task.record.task_type != "EVENT_WAIT":
-                        raise ValueError("stream wait differs from its SDK device task")
-
-                    position = bisect_left(positions, task.begin)
-                else:
-
-                    # A missing SDK task is a logical wait only when the native API submitted no physical queue work.
-
-                    # Submission order bounds the missing command; concurrent commands cannot be guessed past.
-                    if command_positions is None:
-                        command_positions = CommandPositions(trace, tasks)
-                    lower, upper = command_positions.bounds(call.api)
-                    has_submission = any(post.record.tasks for post in trace.queues.inside(call.native, stream))
-                    if lower != upper or has_submission:
-                        raise ValueError(
-                            f"stream {stream} operation in scope {call.scope} has no unique "
-                            f"command position: bounds {lower}..{upper}, unaccounted submission={has_submission}"
-                        )
-
-                    position = lower
-
-                gaps[position].append(call)
-
-            ordered = []
-            for position in range(len(tasks) + 1):
-                local = gaps[position]
-                if all(trace.tasks.get(call.api.record.connection_id) for call in local):
-                    local.sort(key=lambda call: trace.tasks[call.api.record.connection_id][0].begin)
-                else:
-                    local.sort(key=lambda call: call.api.begin)
-                    if any(left.api.end > right.api.begin for left, right in zip(local, local[1:], strict=False)):
-                        raise ValueError(
-                            f"concurrent native stream operations have no established order on stream {stream}"
-                        )
-
-                ordered.extend(local)
-                if position < len(tasks):
-                    ordered.append(tasks[position])
-
-            # Derived ordinals never overwrite SDK task positions or independently measured timestamps.
-            for index, source in enumerate(ordered):
-                command = StreamCommand(source, 2 * index, 2 * index + 1)
-                self.commands.append(command)
-                match source:
-                    case DeviceTask():
-                        self.payload.append(command)
-                        self.physical[source.stream, source.begin] = command
-                    case NativeStreamCall(api=api):
-                        connection = api.record.connection_id
-                        self.stream_calls[connection] = command
-                        for task in trace.tasks.get(connection, ()):
-                            self.physical[task.stream, task.begin] = command
+            self._order_stream_commands(stream, tasks, calls[stream])
 
     def copy_completion(self, source: NativeStreamCall) -> NativeInterval:
         row = source.native.record
@@ -296,7 +300,6 @@ class StreamCommands:
     def submitted(self, before: int, stream: int | None) -> list[StreamCommand]:
         result = []
         if stream is not None and stream not in self.frontiers:
-
             # Marker-only streams contain no business work after the drained warmup.
             return result
 
@@ -347,7 +350,6 @@ class StreamCommands:
         coordinates, device_services = [], []
         for resource, orders in enumerate(positions):
             if resource in external:
-
                 # Staging proves the protocol boundaries. Only physical transport can measure its service.
                 coordinates.extend({"resource": resource, "order": order, "time_ns": None} for order in sorted(orders))
                 continue
@@ -355,7 +357,6 @@ class StreamCommands:
             descriptor = resources[resource]
             stream = int(descriptor["identity"].split("/")[1]) if descriptor["kind"] == "stream" else None
             for order in sorted(orders):
-
                 # Every retained host cut names an observed native or SDK endpoint; missing handoff is an error.
                 measured = (
                     clocks[stream, order] if stream is not None else trace.host_time(descriptor["identity"], order)
@@ -371,7 +372,6 @@ class StreamCommands:
                 coordinates.append({"resource": resource, "order": order, "time_ns": measured})
 
             if stream is not None:
-
                 # Only physical payload contributes service time. Gaps between commands remain timeline evidence.
                 for begin, end in descriptor["payload"]:
                     start, finish = clocks[stream, begin], clocks[stream, end]

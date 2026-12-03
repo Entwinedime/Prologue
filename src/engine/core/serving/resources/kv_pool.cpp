@@ -8,8 +8,7 @@
 namespace prologue {
 
 KvPool::KvPool(std::size_t request_count, const ServingSettings & settings)
-    : request_capacity_(settings.max_running_requests),
-      page_size_(settings.page_size),
+    : page_size_(settings.page_size),
       capacity_{ static_cast<std::size_t>(settings.max_running_requests), static_cast<std::size_t>(settings.max_total_tokens / settings.page_size) },
       residences_(request_count),
       free_slots_(capacity_.slots),
@@ -131,7 +130,6 @@ void KvPool::release(std::size_t request) {
 }
 
 bool KvPool::return_pages(std::span<const std::size_t> pages) {
-
     // Control returns logical ownership here; execution dependencies separately protect outstanding accesses.
     const auto reuse = reuse_.value();
     const bool deferred = reuse == PageReuse::DeferredSorted;

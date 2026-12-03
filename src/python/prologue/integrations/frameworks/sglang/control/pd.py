@@ -52,7 +52,6 @@ class PdTopology:
                     self.peers[peer]["publishers"] = [members[index]["group"] for index in targets]
 
         if local in bindings.sources:
-
             # Use the native bootstrap order: TP order, then higher PP stages first.
             self.peers = {peer: self.peers[peer] for peer in bindings.sources[local]}
 
@@ -85,7 +84,7 @@ class NativePdBackend:
         self.sequence = 0
         self.failures = {}
 
-    def exchange(self, deliveries: Sequence[dict]=(), *, completion: dict | None=None) -> None:
+    def exchange(self, deliveries: Sequence[dict] = (), *, completion: dict | None = None) -> None:
         for packet in self.scheduler.peer.exchange(
             "messages", {"deliveries": list(deliveries), "completion": completion}
         ):
@@ -115,8 +114,8 @@ class NativePdBackend:
                     self.failures[value["room"]] = value["reason"]
 
     def publish(
-        self, deliveries: Sequence[dict], req: Any, notice: dict, *, signals: Sequence[str]=(),
-        after: Sequence[dict]=(),
+        self, deliveries: Sequence[dict], req: Any, notice: dict, *, signals: Sequence[str] = (),
+        after: Sequence[dict] = (),
     ) -> None:
         self.exchange(deliveries, completion={
             "request": RequestSubmissions.index(req.rid), "notification": notice,
@@ -196,7 +195,7 @@ class NativePdBackend:
 
 class NativeKvManager:
     def __init__(
-        self, args: Any, disaggregation_mode: Any, server_args: Any, is_mla_backend: bool=False, *,
+        self, args: Any, disaggregation_mode: Any, server_args: Any, is_mla_backend: bool = False, *,
         backend: Any,
     ) -> None:
         if is_mla_backend or args.state_types:
@@ -286,7 +285,7 @@ class NativeKvSender(NativeKvPolling):
         # Native poll owns terminal states and bootstrap timeout; only transport visibility is adapted.
         return super(NativeKvPolling, self).poll()
 
-    def send(self, kv_indices: Any, state_indices: Sequence[Any] | None=None) -> None:
+    def send(self, kv_indices: Any, state_indices: Sequence[Any] | None = None) -> None:
         kv_indices, _, last, _ = self._prepare_send_indices(kv_indices, state_indices)
         self._record_transfer_indices(kv_indices, state_indices)
         backend, scheduler = self.backend, self.backend.scheduler
@@ -351,7 +350,7 @@ class NativeKvSender(NativeKvPolling):
 
 
 class NativeKvReceiver(NativeKvPolling):
-    def __init__(self, mgr: NativeKvManager, bootstrap_addr: str, bootstrap_room: int | None=None) -> None:
+    def __init__(self, mgr: NativeKvManager, bootstrap_addr: str, bootstrap_room: int | None = None) -> None:
         resolve(SYMBOLS.common_kv_receiver).__init__(self, mgr, bootstrap_addr, bootstrap_room)
         self.backend = mgr.backend
         self.poll_state = None
@@ -368,8 +367,8 @@ class NativeKvReceiver(NativeKvPolling):
         self.kv_mgr.update_status(self.bootstrap_room, self.backend.poll_states.WaitingForInput)
 
     def send_metadata(
-        self, kv_indices: Any, aux_index: int | None=None, state_indices: Sequence[Any] | None=None,
-        decode_prefix_len: int | None=None,
+        self, kv_indices: Any, aux_index: int | None = None, state_indices: Sequence[Any] | None = None,
+        decode_prefix_len: int | None = None,
     ) -> None:
         backend = self.backend
         scheduler, req = backend.scheduler, self._prologue_request
@@ -420,7 +419,6 @@ class NativeKvReceiver(NativeKvPolling):
         ):
             acknowledgements = []
             for source, packet in self.pending.items():
-
                 # Delivery crossed core completion; the receiver joins native producers and writes their metadata once.
                 self.metadata = packet["metadata"]
                 self.finished.add(source)

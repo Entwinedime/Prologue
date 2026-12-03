@@ -45,8 +45,8 @@ class AllocationDemand:
             return original(batch, token_per_req)
 
     def preallocate(
-        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None=None,
-        prefix_len: int | None=None, total_prefix_len: int | None=None,
+        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None = None,
+        prefix_len: int | None = None, total_prefix_len: int | None = None,
     ) -> Any:
         prefix_len = 0 if prefix_len is None else prefix_len
         total_prefix_len = prefix_len if total_prefix_len is None else total_prefix_len
@@ -204,7 +204,7 @@ class PageAllocator:
 
     def alloc_extend(
         self, prefix_lens: torch.Tensor, prefix_lens_cpu: Any, seq_lens: torch.Tensor, seq_lens_cpu: Any,
-        last_loc: torch.Tensor, extend_num_tokens: int, num_new_pages: int | None=None,
+        last_loc: torch.Tensor, extend_num_tokens: int, num_new_pages: int | None = None,
     ) -> torch.Tensor:
         alloc_extend_naive = resolve(SYMBOLS.alloc_extend_naive)
 
@@ -213,7 +213,6 @@ class PageAllocator:
         result = self.indices(bindings, torch.int32)
         pages = [PoolCoordinates.native(page) for binding in bindings for page in binding["new_pages"]]
         if self._prologue_allocation.extend_branch(len(pages)) == "extend_naive":
-
             # Replay only index computation over core-owned pages; the helper never allocates or frees them.
             free_pages = torch.tensor(pages, dtype=torch.int64)
             alloc_extend_naive(prefix_lens, seq_lens, last_loc, free_pages, result, self.page_size, "cpu")
@@ -291,7 +290,7 @@ class PrefixCache:
         delta = 0 if self.disable else self.peer.call("prefix", operation="lock", node=node, acquire=True)
         return resolve(SYMBOLS.inc_lock_ref_result)(delta=delta)
 
-    def dec_lock_ref(self, node: int, params: Any=None) -> Any:
+    def dec_lock_ref(self, node: int, params: Any = None) -> Any:
         delta = 0 if self.disable else self.peer.call("prefix", operation="lock", node=node, acquire=False)
         return resolve(SYMBOLS.dec_lock_ref_result)(delta=delta)
 
@@ -301,14 +300,13 @@ class PrefixCache:
             return result_type()
         evicted = 0
         for pages in self.peer.call("prefix", operation="evict", tokens=params.num_tokens):
-
             # Keep each native leaf release separate so allocator ordering remains native-visible.
             indices = self.token_to_kv_pool_allocator.page_indices(pages)
             self.token_to_kv_pool_allocator.free(indices)
             evicted += indices.numel()
         return result_type(num_tokens_evicted=evicted)
 
-    def cache_unfinished_req(self, req: Any, chunked: bool=False) -> None:
+    def cache_unfinished_req(self, req: Any, chunked: bool = False) -> None:
         super().cache_unfinished_req(req, chunked=chunked)
         if not self.disable:
             self.peer.call(
@@ -326,7 +324,7 @@ class PrefixCache:
 
 
 class UnexecutedModel(torch.nn.Module):
-    def forward(self, *args: Any, pp_proxy_tensors: Any=None, **kwargs: Any) -> NoReturn:
+    def forward(self, *args: Any, pp_proxy_tensors: Any = None, **kwargs: Any) -> NoReturn:
         raise RuntimeError("Model execution belongs to the core graph")
 
 
@@ -411,7 +409,7 @@ class MetadataRunner:
         self.prefill_attention_backend_str = "torch_native"
         self.decode_attention_backend_str = "torch_native"
 
-    def init_cuda_graphs(self, capture_decode_cuda_graph: bool=True) -> None:
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True) -> None:
         self.eager_runner = None
         self.prefill_cuda_graph_runner = None
         self.decode_cuda_graph_runner = None

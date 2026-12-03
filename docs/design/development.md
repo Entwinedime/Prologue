@@ -18,7 +18,7 @@ docker compose -f docker/compose/inference.yml build modeling
 mkdir -p build/coarse-graph
 docker run --rm --runtime runc --network none \
   -v "$PWD:/repo:ro" -v "$PWD/build/coarse-graph:/build" \
-  prologue-modeling:ubuntu24.04 bash -lc \
+  prologue-modeling:ubuntu24.04 bash -c \
   'cmake -S /repo -B /build -DCMAKE_BUILD_TYPE=Release && cmake --build /build --parallel 8 && ctest --test-dir /build --output-on-failure'
 ```
 

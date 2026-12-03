@@ -83,7 +83,7 @@ class ResourceCalls:
             query["result"] = int(result) // unit
         return result
 
-    def bind_reader(self, owner: Any, method: str, description: dict, unit: int=1) -> None:
+    def bind_reader(self, owner: Any, method: str, description: dict, unit: int = 1) -> None:
         original = getattr(owner, method)
         setattr(owner, method, update_wrapper(partial(self.read, description, unit, original), original))
 
@@ -103,7 +103,6 @@ class ResourceCalls:
         result = self.internal(original, *args, **kwargs)
         frame = self.calls.current.get()
         if frame is not None and frame.operation == "allocation":
-
             # The allocator has executed on this continuation. Prefix construction and eviction return independently.
             frame.segment_facts["allocation"] = allocator._prologue_allocation.branch(
                 frame.work["members"], allocator.page_size, decode
@@ -191,7 +190,6 @@ class ResourceCalls:
                 release_tokens=sum(int(indices.numel()) for indices in owner.free_group),
             )
         elif operation == "pages.sort":
-
             # Native calls expose array lengths; the control view receives the core's actual ordering result.
             ordering = (
                 args[0] if args else {"ready_pages": len(owner.free_pages), "released_pages": len(owner.release_pages)}
@@ -261,7 +259,7 @@ class ResourceCalls:
 
         return result
 
-    def bind(self, cache: Any, allocator: Any, slots: Any, *, native: bool=True) -> None:
+    def bind(self, cache: Any, allocator: Any, slots: Any, *, native: bool = True) -> None:
         operations = {"match_prefix": "cache_match"}
         if not cache.disable:
             operations["insert"] = "cache_insert"
@@ -317,7 +315,7 @@ class PoolCoordinates:
     """SGLang reserves native slot and page zero. Core coordinates start at the first usable item."""
 
     @staticmethod
-    def logical(native: Any, reserved: int=1) -> Any:
+    def logical(native: Any, reserved: int = 1) -> Any:
         return native - reserved
 
     @staticmethod

@@ -68,6 +68,7 @@ private:
             add(entry, frame.children[child], space + std::to_string(child) + "/", frame.definition, position);
             position.pop_back();
         }
+
         Site local{ frame.site,
                     frame.bindings->comparison_key,
                     frame.constants,
@@ -104,7 +105,6 @@ private:
         const auto available = contract ? implementations_.find(*contract) : implementations_.end();
         if (available != implementations_.end()) {
             for (const auto * implementation : available->second) {
-
                 // Rebind only the observed body and its guard; the recipient retains all caller and rank identities.
                 auto replacement = frame;
                 replacement.definition = implementation->definition;

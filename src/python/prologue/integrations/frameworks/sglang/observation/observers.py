@@ -64,7 +64,6 @@ class SGLangObservation(NativeModelObservation):
 
     @property
     def protocol_enabled(self) -> bool:
-
         # Nonrepresentative workers still supply protocol evidence until the source group drains.
         return self.window.phase == "source" and not self.window.drained
 
@@ -86,7 +85,6 @@ class SGLangObservation(NativeModelObservation):
         return result
 
     def prepare_roles(self) -> None:
-
         # All model stages are initialized together; a later scheduler request cannot run a world collective.
         sites = set(self.modules.bindings)
         if self.routing is not None:
@@ -136,7 +134,6 @@ class SGLangObservation(NativeModelObservation):
         attempt = None
         if (ingress and self.resource_history is not None and self.selected
                 and receiver.ps.pp_rank == 0 and receiver.ps.attn_tp_rank == 0 and receiver.ps.attn_cp_rank == 0):
-
             # The first source pull precedes profiler activation; warmup requests have no source identities.
             context = self.calls.scheduler_work()["context"] if self.window.phase in (None, "source") else None
             attempt = {"context": context, "begin_raw_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)}
@@ -190,7 +187,6 @@ class SGLangObservation(NativeModelObservation):
         if result and self.window.drained:
             registration = self.kv_transfers.registration()
             if registration is not None:
-
                 # Every endpoint supplies layout evidence even when its computation is represented by another worker.
                 write_json(self.kv_pools / f"{self.parallel['rank']}.json", {
                     "mode": self.description["mode"], "parallel": self.parallel, "layout": self.kv_layout.document(),
@@ -254,7 +250,6 @@ class SGLangObservation(NativeModelObservation):
         self.communications = NativeCommunications(self)
 
         if shard_transport is not None:
-
             # CPU protocol observers must see the original device operand, before staging changes its device.
             shard_transport(self.directory, self.tensors.auxiliary, self.communications.local_exchange).install(
                 self.description
@@ -317,7 +312,6 @@ class NativeResourceHistory:
         return None if value is None else value.id
 
     def available(self) -> dict[str, int]:
-
         # Diagnostic snapshots call the original readers, never the hooks for real control observations.
         return {name: int(original()) // unit for name, (original, unit) in self.capacity_readers.items()}
 
@@ -527,7 +521,6 @@ class NativeResourceHistory:
                 return value
 
     def close(self) -> None:
-
         # Native flush resets the pools next; preserve the end-of-serving state before it runs.
         self.final = self.available()
         self.state_free = {field: list(pool.free_slots) for field, pool in self.fields.items()}

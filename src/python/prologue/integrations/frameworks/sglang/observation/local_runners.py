@@ -1,6 +1,5 @@
 """Run isolated native scheduler, batch or PD receiver cuts."""
 
-import json
 import os
 import subprocess
 import sys
@@ -238,7 +237,6 @@ class SchedulerBatch:
         free = allocator.available_size(), slots.available_size()
 
         if self.model_cut:
-
             # Specializations depend on the selected batch, including its membership after native priming.
             ingress, tokens = self.prepare(inputs, receiver)
             batch = self.select(inputs["phase"], ingress)
@@ -573,8 +571,9 @@ class SchedulerRunner(LocalProbe):
         # Every rank receives the same native group and ports, including peers that only supply operands.
         spawn(self.worker, args=inputs, nprocs=world, join=True)
         paths = {str(rank): f"workers/{rank}" for rank in range(world)}
-        workers = {rank: path for rank, path in paths.items()
-                   if json.loads((self.output / path / "capture.json").read_bytes())["observed"]}
+        workers = {
+            rank: path for rank, path in paths.items() if read_json(self.output / path / "capture.json")["observed"]
+        }
         self.publish(
             revision, world,
             workers=workers,

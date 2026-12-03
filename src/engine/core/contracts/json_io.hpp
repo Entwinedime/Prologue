@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -139,7 +138,12 @@ public:
 
     void append(const nlohmann::json & record);
     void write(const nlohmann::json & last);
-    void encode(const std::function<void(std::ostream &)> & output);
+
+    template <class Output> void encode(Output && output) {
+        output(stream_);
+        stream_ << '\n';
+        publish();
+    }
 
 private:
     void publish();

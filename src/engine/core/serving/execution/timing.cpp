@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <ranges>
 #include <stdexcept>
-#include <string>
 #include <utility>
 
 #include "core/graph/dependency_order.hpp"

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Protocol, TypeVar
 
 from prologue.common.cost import WorkCatalog, cost_features, cost_identity
-from prologue.common.io import write_json
+from prologue.common.io import read_json, write_json
 
 from .catalog import ModelForm, PerformanceCatalog, ShareTier, Wire, load_catalog
 from .fitting import FittedCosts, normalize_features, residual_kind
@@ -292,7 +292,7 @@ class CostRequirements:
             model.run_model("cost-points", result_path, points_path, asset_path, options=options)
 
             with accounting():
-                estimates = json.loads(result_path.read_text(encoding="utf-8"))["groups"]
+                estimates = read_json(result_path)["groups"]
                 return {
                     point: PointEstimate(estimate["status"], estimate["service_ns"])
                     for points, results in zip(groups.values(), estimates, strict=True)

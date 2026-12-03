@@ -1,12 +1,12 @@
 """Derive transport service from physical notification and peer evidence."""
 
-import json
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from prologue.common.cost import RendezvousService
+from prologue.common.io import read_json
 from prologue.common.timing import DeviceCalibration
 
 
@@ -167,7 +167,7 @@ class CollectiveServices:
             for channel, posts in self.posts(document):
                 channels[channel][actor] = posts
 
-            native = json.loads((worker_sources[actor] / f"rank-{actor}.json").read_bytes())
+            native = read_json(worker_sources[actor] / f"rank-{actor}.json")
             measurements[actor] = self.intervals(document, DeviceCalibration(native["device_clock"]))
 
         self.samples = {rank: {} for rank in ranks}

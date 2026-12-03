@@ -241,7 +241,7 @@ class BatchTransform(ActionCall):
         # Native filter_batch returns before accessing tensors when its input batch is empty.
         return operation == "filter" and members == 0
 
-    def __init__(self, calls: CallSegments, operation: str, batch: Any, other: Any=None) -> None:
+    def __init__(self, calls: CallSegments, operation: str, batch: Any, other: Any = None) -> None:
         super().__init__(
             "batch_transform",
             {
@@ -318,7 +318,7 @@ class BatchAllocation(ActionCall):
 
 
 class BatchSelection:
-    def __init__(self, calls: CallSegments, *, retain_preparation: bool=False) -> None:
+    def __init__(self, calls: CallSegments, *, retain_preparation: bool = False) -> None:
         self.calls = calls
         self.retain_preparation = retain_preparation
         self.prepared = None
@@ -333,7 +333,6 @@ class BatchSelection:
         queues = work["context"]
         preparation = None
         if self.retain_preparation:
-
             # Selection can mutate the previous ScheduleBatch in place. Start a new preparation lifetime.
             self.prepared = None
             for request in queues["waiting"]:
@@ -370,7 +369,6 @@ class BatchSelection:
             boundary.operation, original, parameters=boundary.parameters, work=boundary.work,
             tensor_inputs=boundary.inputs,
         ) as frame:
-
             # Allocation and resource calls own their work; preparation resumes with their published tensors.
             result = original(batch)
             boundary.complete()
@@ -378,7 +376,7 @@ class BatchSelection:
 
         return result
 
-    def allocate(self, original: Callable[..., Any], batch: Any, token_per_req: int | None=None) -> Any:
+    def allocate(self, original: Callable[..., Any], batch: Any, token_per_req: int | None = None) -> Any:
         decode = token_per_req is not None
         arguments = (batch, token_per_req) if decode else (batch,)
         if not self.calls.enabled or self.calls.current.get() is None:
@@ -389,7 +387,6 @@ class BatchSelection:
             boundary.operation, original, parameters=boundary.parameters, work=boundary.work,
             tensor_inputs=boundary.inputs, tensor_outputs=boundary.outputs,
         ) as frame:
-
             # Eviction remains an independent resource action inside the allocation lifecycle.
             result = original(*arguments)
             boundary.complete(result, decode)
@@ -408,7 +405,6 @@ class BatchSelection:
 
         boundary = BatchTransform(self.calls, operation, batch, other)
         with self.calls.separate(boundary.operation, boundary.work), self.calls.boundary(original, boundary):
-
             # mix owns its nested merge; independently submitting it would count the same work twice.
             result = original(batch, *arguments, **keywords)
             boundary.complete()

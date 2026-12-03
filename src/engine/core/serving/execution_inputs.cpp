@@ -1,14 +1,14 @@
 #include "core/serving/execution_inputs.hpp"
-#include "core/contracts/serving.hpp"
-#include "core/graph/graph.hpp"
-#include "core/serving/observer.hpp"
 
 #include <algorithm>
-#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "core/contracts/serving.hpp"
+#include "core/graph/graph.hpp"
+#include "core/serving/observer.hpp"
 
 namespace prologue {
 

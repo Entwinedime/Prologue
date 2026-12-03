@@ -39,7 +39,7 @@ class PipelineSignals:
         finally:
             self.enclosing -= 1
 
-    def record(self, original: Callable[..., Any], event: Any, stream: Any=None) -> Any:
+    def record(self, original: Callable[..., Any], event: Any, stream: Any = None) -> Any:
         result = original(event, stream)
         if not self.scheduler.calls.enabled:
             return result
@@ -161,8 +161,8 @@ class PipelineTransfers(CpuPointToPoint):
         return handle
 
     def gather(
-        self, original: Callable[..., Any], group: Any, input_: torch.Tensor, dim: int=-1,
-        output_tensor_list: list[torch.Tensor] | None=None,
+        self, original: Callable[..., Any], group: Any, input_: torch.Tensor, dim: int = -1,
+        output_tensor_list: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if not input_.is_meta or group.world_size == 1:
             return original(group, input_, dim, output_tensor_list)

@@ -191,7 +191,6 @@ class ObservedPorts:
         if use in {"host", "device"}:
             use = "data" if tensor is not None else "control"
         elif use == "state":
-
             # Persistent buffer ports describe layout; state_accesses owns the actual read/write intervals.
             use = "metadata"
 

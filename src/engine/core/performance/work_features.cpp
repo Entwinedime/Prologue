@@ -11,6 +11,8 @@ namespace prologue {
 
 namespace {
 
+constexpr auto work_kinds = static_cast<std::size_t>(WorkKind::Boundary) + 1;
+
 TransportIdentity transport_operand(const GraphScope & scope, NamedFeatures & axes) {
     if (!scope.communication) return {};
     const bool missing_rule = scope.cost_spec ? !scope.cost_spec->all_tensors_have_shape_rule
@@ -109,10 +111,6 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
         axes["batch.attention_pairs"] += query * (context + (query + 1) / 2);
     }
 }
-
-namespace {
-constexpr auto work_kinds = static_cast<std::size_t>(WorkKind::Boundary) + 1;
-} // namespace
 
 WorkCoordinates::WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size() * work_kinds) {}
 

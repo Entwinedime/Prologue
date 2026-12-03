@@ -15,7 +15,7 @@ from .calls import ActionCall, CallSegments
 
 
 class PipelineMessages:
-    def __init__(self, calls: CallSegments, *, wire_device: str | None=None) -> None:
+    def __init__(self, calls: CallSegments, *, wire_device: str | None = None) -> None:
         self.calls = calls
         self.wire_device = wire_device
         self.message = ContextVar("pipeline_message", default=None)
@@ -33,7 +33,7 @@ class PipelineMessages:
         work["context"]["record_stream"] = PipelineABI.stream_role(self.calls.scheduler, stream)
         return work
 
-    def wait_work(self, producer: dict, *, device: bool, stream: Any=None) -> dict:
+    def wait_work(self, producer: dict, *, device: bool, stream: Any = None) -> dict:
         work = self.work()
 
         # Waiting consumes the recorded producer; the current scheduler state locates this occurrence.
@@ -84,7 +84,6 @@ class PipelineMessages:
         translated = []
         for name, value in metadata:
             if isinstance(value, TensorMetadata) and value.device == source:
-
                 # Native device.type gives each descriptor its own string for pickle's memo table.
                 value = value._replace(device=target.encode().decode())
             translated.append((name, value))
@@ -272,7 +271,7 @@ class MetadataWork:
 
 
 class MetadataTransfers:
-    def __init__(self, calls: CallSegments, protocol: Any=None) -> None:
+    def __init__(self, calls: CallSegments, protocol: Any = None) -> None:
         self.calls = calls
         self.protocol = protocol
         self.transfer = CpuTransfer()

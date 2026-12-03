@@ -127,7 +127,6 @@ class SourceLayout:
         direction = self.relay_ports.get(scope["role"])
         if direction and any(access["field"] == "output_token" and access["access"] == "write"
                              for access in scope.get("state_accesses", ())):
-
             # FutureMap writes these values through Python indexed assignment, which strips leading unit axes.
             return "next_token_ids", direction
         if (scope["implementation"] == SYMBOLS.alloc_for_decode
@@ -142,7 +141,6 @@ class SourceLayout:
         if role == "attention":
             layer = scopes[scope["parent"]]["implementation"]
             if "packed_value" in self.layouts and phase in self.packed_value_layouts.get(layer, ()):
-
                 # The native packed value slice materializes its row gap only for a multirow cache write.
                 return "argument.v", "input"
 
@@ -208,7 +206,6 @@ class BatchOperands:
         for request in progress:
             end = request["committed_tokens"]
             if request["generated_tokens"]:
-
                 # Decode advances the native KV position by one without updating the previous extend range.
                 phase, begin = "decode", end - 1
             else:

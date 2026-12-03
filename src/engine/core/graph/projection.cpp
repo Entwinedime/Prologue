@@ -252,7 +252,8 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
 
     for (auto & resource : observation.resources) graph.resources.push_back(std::move(resource.descriptor));
     std::ranges::sort(graph.edges);
-    graph.edges.erase(std::unique(graph.edges.begin(), graph.edges.end()), graph.edges.end());
+    const auto duplicates = std::ranges::unique(graph.edges);
+    graph.edges.erase(duplicates.begin(), duplicates.end());
     coarsen_host_bursts(graph, evidence);
     graph.validate();
     return result;

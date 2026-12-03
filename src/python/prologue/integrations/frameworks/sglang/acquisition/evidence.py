@@ -128,7 +128,6 @@ class CostSamples:
     def worker_services(
         cls, worker: "WorkerCapture", model: ModelingProcess, workspace: Path,
     ) -> tuple[JsonObject, str]:
-
         # Timing and the graph have one source. A staged rank cannot measure service between peers.
         facts, catalog = worker.measure(model, workspace)
         asset = BatchReadback.observed_asset(worker.read("boundary"))

@@ -137,12 +137,12 @@ def _curve(points: list[Point], axis: str) -> BoundedCurveModel:
     return BoundedCurveModel(axis, tuple(knots))
 
 
-def _predict(model: ServiceModel, axes: Axes) -> float:
+def predict(model: ServiceModel, axes: Axes) -> float:
     match model:
         case PiecewiseAffineModel(axis, segments):
             x = axes[axis]
             body = next(row.body for row in segments if row.max_value is None or x <= row.max_value)
-            return _predict(body, axes)
+            return predict(body, axes)
         case BoundedCurveModel(axis, knots):
             x = axes[axis]
             if x <= knots[0][0]:
@@ -172,7 +172,7 @@ def _body_fitter(model: SegmentBody) -> Callable[[list[Point], tuple[str, ...]],
 
 
 def _relative_error(model: ServiceModel, point: Point) -> float:
-    return (_predict(model, point.axes) - point.ns) / max(point.ns, 1)
+    return (predict(model, point.axes) - point.ns) / max(point.ns, 1)
 
 
 def _loss(model: ServiceModel, points: list[Point]) -> float:

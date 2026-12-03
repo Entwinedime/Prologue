@@ -202,8 +202,8 @@ class AscendTrace:
 
     def __init__(self, profile: Path, runtime: Path, raw: dict, trace: Path, *, evidence: bool = False) -> None:
         flips = task_flips(profile)
-        self.cann, = profile.glob("PROF_*")
-        device, = self.cann.glob("device_*")
+        (self.cann,) = profile.glob("PROF_*")
+        (device,) = self.cann.glob("device_*")
         self.clock = read_ascend_clock(device, raw["device_clock"])
         self.task_times = DeviceTaskIntervals(trace.parent)
         self._host_times = defaultdict(dict)
@@ -223,6 +223,12 @@ class AscendTrace:
         self.dequeue_ranges = ThreadIntervals(self.sdk_trace.dequeue)
         self.api_ranges = ThreadIntervals(self.sdk_trace.apis)
 
+        markers = self._index_markers(raw)
+        self._load_runtime(runtime / f"{markers['process']}.jsonl", flips)
+        self.notifications = HcclNotifications(self.sdk_trace.notifications) if evidence else None
+        self._bind_device_tasks(raw["scopes"], flips)
+
+    def _index_markers(self, raw: dict) -> dict:
         # Native samples override the SDK clock conversion at their own counter coordinates.
         markers, windows = raw["host_observation"], []
         self.signals = {i for i, point in enumerate(raw["points"]) if point["side"] == "signal"}
@@ -236,32 +242,36 @@ class AscendTrace:
                 prefix, number = name.split("/")
                 identity = int(number)
                 index = self.scopes if prefix == "prologue.scope" else self.points
-
                 index[identity] = interval
                 if index is self.points and identity not in self.signals:
                     self.excluded.append(interval)
             elif name in {"prologue.observer", "prologue.auxiliary"}:
                 self.excluded.append(interval)
 
-        self.window, = windows
+        (self.window,) = windows
 
         # A closed service contributes its own host interval, outside the physical marker owner index.
         self.closed_scopes = set()
         for scope in raw["scopes"]:
             identity = scope["id"]
             if "service" in scope:
-                self.scopes[identity] = self.native_interval({
-                    **scope["host_interval"], "thread": scope["thread"], "name": f"prologue.scope/{identity}",
-                })
-
+                self.scopes[identity] = self.native_interval(
+                    {
+                        **scope["host_interval"],
+                        "thread": scope["thread"],
+                        "name": f"prologue.scope/{identity}",
+                    }
+                )
             if "service" in scope or scope["parent"] in self.closed_scopes:
                 self.closed_scopes.add(identity)
 
         self.scope_ranges = ThreadIntervals(list(self.scopes.values()))
         self.excluded_ranges = ThreadIntervals(self.excluded)
+        return markers
 
+    def _load_runtime(self, path: Path, flips: dict) -> None:
         self.runtime: list[NativeInterval] = []
-        for row in read_jsonl(runtime / f"{markers['process']}.jsonl"):
+        for row in read_jsonl(path):
             call = NativeCall.read(row)
             if call.result != 0:
                 raise RuntimeError(f"native runtime call failed: {call.api} ({call.result})")
@@ -272,7 +282,7 @@ class AscendTrace:
         self.runtime_ranges = ThreadIntervals(self.runtime)
         self.queues = QueueSlots(self.runtime, self.apis, self.sdk_trace.tasks, flips)
 
-        self.notifications = HcclNotifications(self.sdk_trace.notifications) if evidence else None
+    def _bind_device_tasks(self, scopes: list[dict], flips: dict) -> None:
         self.tasks: dict[int, list[DeviceTask]] = defaultdict(list)
         self.device_tasks = []
 
@@ -283,7 +293,7 @@ class AscendTrace:
                 self.tasks[task.record.connection_id].append(task)
                 self.device_tasks.append(task)
 
-        services = [scope for scope in raw["scopes"] if "service" in scope]
+        services = [scope for scope in scopes if "service" in scope]
         self.services = ServiceExecutions(services, self.queues)
         for native in self.runtime:
             row = native.record
@@ -293,7 +303,6 @@ class AscendTrace:
                 )
 
         self.services.assign(self.device_tasks)
-
         self.synchronizations = list(event_records(self.runtime, HOST_WAITS | self.stream_waits))
         self.device_points = {identity: self.device_point(identity) for identity in self.points}
         self.observer_connections = {
@@ -335,6 +344,12 @@ class AscendTrace:
     def owner(self, interval: Interval) -> int | None:
         scope = self.scope_ranges.enclosing(interval)
         return None if scope is None else int(scope.record.name.split("/")[1])
+
+    def active_owner(self, interval: Interval) -> int | None:
+        if self.excluded_ranges.enclosing(interval) is not None:
+            return None
+        owner = self.owner(interval)
+        return None if owner is None or owner in self.closed_scopes else owner
 
     def device_point(self, identity: int) -> DevicePoint:
         marker = self.points[identity]

@@ -83,7 +83,6 @@ private:
     KvAllocation plan(std::span<const KvDemand> demands) const;
     void reserve(const KvAllocation & allocation);
 
-    std::int64_t request_capacity_;
     std::int64_t page_size_;
     KvCapacity capacity_;
     std::vector<KvResidence> residences_;

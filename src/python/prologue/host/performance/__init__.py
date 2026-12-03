@@ -1,6 +1,6 @@
-"""Service cost fitting, evaluation, and qualification."""
+"""Service cost fitting and qualification."""
 
-from .catalog import ExtrapolationPolicy, ModelEvaluation, ModelForm, ShareTier, evaluate_model, load_catalog
+from .catalog import ModelForm, ShareTier, load_catalog
 from .fitting import FittedCosts, cost_asset, merge_fitted_costs
 from .requirements import (
     CostRequirements,
@@ -17,10 +17,8 @@ from .requirements import (
 
 __all__ = [
     "CostRequirements",
-    "ExtrapolationPolicy",
     "FittedCosts",
     "MeasuredWork",
-    "ModelEvaluation",
     "ModelForm",
     "ShareTier",
     "PrimitiveGap",
@@ -29,7 +27,6 @@ __all__ = [
     "UnplannedGap",
     "WorkPoint",
     "cost_asset",
-    "evaluate_model",
     "iter_gap_records",
     "load_catalog",
     "merge_fitted_costs",

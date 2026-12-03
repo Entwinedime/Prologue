@@ -12,7 +12,6 @@ namespace prologue {
 CpuMessages::CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer) : timeline_(timeline), times_(times), observer_(observer) {}
 
 void CpuMessages::add_actor(const std::string & group, Resource control) { actors_.emplace(group, std::move(control)); }
-void CpuMessages::prime() { priming_ = false; }
 
 std::vector<std::size_t> CpuMessages::Message::posts() const {
     std::vector<std::size_t> result;
@@ -68,6 +67,7 @@ std::expected<CpuMessages::Service, ExternalGapInfo> CpuMessages::service(const 
                     execution.work,
                     observer_ ? cpu_binding(key, endpoint.descriptor, execution) : std::make_shared<const ScopeBindings>(),
                     {} };
+
     CoarseGraph graph;
     static const auto environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     graph.environment = environment;
@@ -123,7 +123,6 @@ std::expected<void, ExternalGapInfo> CpuMessages::resolve(const CpuMessageKey & 
 
     const auto prerequisites = message.posts();
     if (prerequisites.empty()) {
-
         // Untimed native traffic establishes broker state outside the modeled serving flow.
         for (auto & endpoint : message.endpoints) {
             endpoint->readiness = { 0, {} };

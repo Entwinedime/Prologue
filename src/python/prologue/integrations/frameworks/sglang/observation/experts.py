@@ -135,7 +135,6 @@ class NativeExpertRoutes:
             module.register_forward_pre_hook(self.expert, with_kwargs=True)
 
     def run_batch(self, original: Any, scheduler: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
-
         # Representative warmup and capture share the supplied logical choices.
         if not batch.reqs or batch.reqs[0].rid not in self.aliases:
             return original(scheduler, batch, *args, **kwargs)
@@ -210,7 +209,6 @@ class NativeContent(RoutedCacheKeys):
 
     def configure(self, workers: Sequence[JsonObject]) -> None:
         if self.route_assignments is not None:
-
             # Cache identity covers the whole model, including expert layers on other PP stages.
             layers = {layer["layer"] for worker in workers for layer in worker["expert_layers"]}
             self.routing = RoutedContent(self.content, self.route_assignments, layers)

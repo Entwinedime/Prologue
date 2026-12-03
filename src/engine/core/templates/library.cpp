@@ -1,8 +1,5 @@
 #include "core/templates/library.hpp"
 
-#include "core/graph/dependency_order.hpp"
-#include "core/templates/selection.hpp"
-
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -10,6 +7,9 @@
 #include <ranges>
 #include <stdexcept>
 #include <utility>
+
+#include "core/graph/dependency_order.hpp"
+#include "core/templates/selection.hpp"
 
 namespace prologue {
 namespace {

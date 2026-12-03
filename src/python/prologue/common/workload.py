@@ -20,6 +20,10 @@ def is_integer(value: object) -> bool:
             return False
 
 
+def is_nonnegative_int64(value: object) -> bool:
+    return is_integer(value) and 0 <= value < 2**63
+
+
 class Prefix(TypedDict):
     id: str
     tokens: int

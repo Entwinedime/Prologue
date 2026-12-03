@@ -34,6 +34,7 @@ from prologue.integrations.platforms.ascend.analysis.commands import NativeStrea
 from prologue.integrations.platforms.ascend.analysis.observation import trim_device_boundaries
 from prologue.integrations.platforms.ascend.analysis.queue_dependencies import QueueDependencies
 from prologue.integrations.platforms.ascend.analysis.spans import ObservedSpans
+from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace
 from prologue.integrations.platforms.ascend.trace_store import Interval, NativeCall, SdkApi, ThreadIntervals
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -406,7 +407,7 @@ class PrimitiveObservationTests(TestCase):
             modeling = Mock(spec=ModelingProcess)
             modeling.run_model.side_effect = model
             worker = WorkerCapture(recording, 0)
-            products, answers = rule.select([query], worker, facts, "scheduler", "host.json", modeling)
+            products, answers = rule.select([query], worker, facts, "host.json", modeling)
             self.assertEqual(products, {"host.json": facts})
             self.assertEqual(answers, [{"status": "qualified", "asset": "host.json"}])
             self.assertEqual(
@@ -631,6 +632,7 @@ class EngineRoundtripTests(TestCase):
             synchronizations=[(sync, None)],
             native_api=lambda _: Interval(48, 49, 7, SdkApi(2, "aclrtSynchronizeStream")),
         )
+        trace.active_owner = lambda interval: AscendTrace.active_owner(trace, interval)
 
         streams = SimpleNamespace(
             task=lambda task: task,

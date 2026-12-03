@@ -30,7 +30,6 @@ struct PeerDecode {
 };
 PeerMessage read_peer_message(std::string_view frame, const PeerDecode & decode);
 std::string encode_peer_command(const PeerCommand & command);
-nlohmann::json resource_reply_document(const ResourceReply & reply);
 nlohmann::json serving_result_document(const ServingResult & result);
 
 } // namespace prologue

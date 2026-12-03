@@ -66,7 +66,6 @@ public:
             for (const auto & port : source.scopes[scope].ports) {
                 event_ids_.try_emplace(port.event, 0);
                 if (port.direction == Direction::Input) {
-
                     // Only retained ports can replace an incoming edge; a discarded caller's declaration cannot bind this cut.
                     if (port.use == PortUse::Data) inputs_[port.event].emplace(port.tensor->storage, port.tensor->version);
                     if (port.use == PortUse::Signal) signal_inputs_[port.event].insert(port.signal);
@@ -152,7 +151,8 @@ public:
             ++slot;
         }
         std::ranges::sort(graph_.edges);
-        graph_.edges.erase(std::unique(graph_.edges.begin(), graph_.edges.end()), graph_.edges.end());
+        const auto duplicates = std::ranges::unique(graph_.edges);
+        graph_.edges.erase(duplicates.begin(), duplicates.end());
         return std::move(graph_);
     }
 
@@ -163,7 +163,6 @@ private:
     }
 
     void connect(const GraphEdge & edge) {
-
         // The cut rebuilds serial order once; retaining source copies only duplicates that same resource chain.
         const auto resource = source_.events[edge.target].resource;
         if (edge.kind == Relation::Order && source_.events[edge.source].resource == resource && source_.resources[resource].serial) return;
@@ -225,7 +224,6 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source)
       retained_(source.events.size()),
       incoming_(source.events.size()),
       event_order_(source.events.size()) {
-
     // Every cut shares one immutable source order and boundary index; only local bindings are rebuilt.
     for (const auto & scope : source.scopes) {
         for (const auto & port : scope.ports) {

@@ -1,7 +1,6 @@
 #include "core/serving/resources/prefix_index.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 #include <utility>
 
 namespace prologue {

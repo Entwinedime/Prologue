@@ -84,7 +84,6 @@ class NativeServingInstance:
         try:
             engine.loop.run_until_complete(submissions.run(engine, clock, barrier, self.output, self.roles))
         finally:
-
             # Delivery records explain actual ingress delay; declared arrival_ns is never rewritten.
             self.delivery[phase] = submissions.delivery
             write_json(self.directory / "request-delivery.json", self.delivery)
@@ -94,7 +93,6 @@ class NativeServingInstance:
         self.reset(engine, "source" if measured else phase)
 
     def reset(self, engine: Any, phase: str) -> None:
-
         # End observed serving at native idle before sending the driver's administrative reset.
         ObservationWindow.wait(self.output, self.roles, phase, "drained")
         result = engine.loop.run_until_complete(engine.tokenizer_manager.flush_cache(timeout_s=30))
@@ -304,7 +302,6 @@ class NativeServingInstance:
             try:
                 engine.shutdown()
             finally:
-
                 # Engine stops its workers but leaves the Prefill bootstrap thread to its owner.
                 if engine.tokenizer_manager.bootstrap_server is not None:
                     engine.tokenizer_manager.bootstrap_server.close()
@@ -349,7 +346,6 @@ class ArrivalClock:
         self.origin = context.Value("q", 0)
 
     def __call__(self) -> None:
-
         # Worker receipts and profiler host anchors use the same machine's unadjusted monotonic clock.
         self.origin.value = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
 
@@ -362,7 +358,6 @@ class NativeRendezvous:
     @classmethod
     @contextmanager
     def loopback_listener(cls) -> Iterator[socket.socket]:
-
         # Port zero excludes other listeners but can still select a host NAT destination.
         for _ in range(4):
             with socket.socket() as listener:
@@ -434,13 +429,11 @@ class NativeServingSession:
         instance: NativeServingInstance, barrier: Barrier, clock: ArrivalClock, bootstrap: JsonObject | None,
         rendezvous: dict[str, str], connection: Connection,
     ) -> None:
-
         # Each Engine owns descendants; cancellation must also stop that instance's native workers.
         try:
             os.setsid()
             connection.send((True, instance.run(barrier, clock, bootstrap, rendezvous)))
         except BaseException:
-
             # Keep the traceback available before EOF lets the owner cancel this process group.
             connection.send((False, traceback.format_exc()))
             raise

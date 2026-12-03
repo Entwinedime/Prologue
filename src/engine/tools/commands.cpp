@@ -4,7 +4,6 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <iostream>
@@ -117,7 +116,10 @@ Result templates_command(const Arguments & args) {
     return template_document(sglang::NativeTemplates::compile(source.declarations));
 }
 
-std::filesystem::path option_path(const Arguments & arguments, Flag name);
+std::filesystem::path option_path(const Arguments & arguments, Flag name) {
+    const auto found = arguments.options.find(name);
+    return found == arguments.options.end() ? std::filesystem::path{} : std::filesystem::path(found->second);
+}
 
 ExtrapolationPolicy policy_option(const Arguments & args, ExtrapolationMode mode) {
     const auto read = [&](Flag name) -> std::string_view {
@@ -172,7 +174,6 @@ Result link_templates(const Arguments & args) {
             Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(template_document(library));
     }
     catch (...) {
-
         // This invocation created the directory; a failed set must not leave apparently complete assets behind.
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
@@ -195,11 +196,6 @@ Result join_observation(const Arguments & args) {
             { "resource",  graph_json(joined.error()) }
         });
     return template_document(worker);
-}
-
-std::filesystem::path option_path(const Arguments & arguments, Flag name) {
-    const auto found = arguments.options.find(name);
-    return found == arguments.options.end() ? std::filesystem::path{} : std::filesystem::path(found->second);
 }
 
 std::optional<GapCollectionConfig> gap_options(const Arguments & args) {
@@ -225,14 +221,14 @@ Result serve_command(const Arguments & args) {
     return serve_one(args.files[0],
                      args.files[1],
                      args.files[2],
-                     { option_path(args, Inputs),
-                       option_path(args, Costs),
-                       option_path(args, Trace),
-                       option_path(args, Socket),
-                       policy_option(args, ExtrapolationMode::Controlled),
-                       option_path(args, Topology),
-                       option_path(args, Collect),
-                       gap_options(args) });
+                     { .timing = option_path(args, Inputs),
+                       .costs = option_path(args, Costs),
+                       .trace = option_path(args, Trace),
+                       .socket = option_path(args, Socket),
+                       .policy = policy_option(args, ExtrapolationMode::Controlled),
+                       .topology_context = option_path(args, Topology),
+                       .collect_gaps = option_path(args, Collect),
+                       .collection = gap_options(args) });
 }
 
 Result serve_batch_command(const Arguments & args) {
@@ -274,6 +270,7 @@ constexpr std::array<Command, 10> commands{
      { "link-templates", "<source-libraries.json> <output-directory>", 2, link_templates },
      { "query-template", "<templates.json> <query.json> <answer.json>", 3, query_template },
      { "join-observation", "<worker.json> <observed.json> <candidate.json>", 3, join_observation },
+
      { "serve",
           "<templates-directory> <task.json> <result.json> [--trace <execution.jsonl>] [--execution-inputs <conditions.json> | --costs <costs.json>] "
           "[--collect-gaps <gaps.json>] [--gap-fallback-ns <ns>] [--control-socket <path>] [--topology-context <path>] [--extrapolation strict|controlled] "

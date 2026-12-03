@@ -280,18 +280,17 @@ class ObservedSpans:
 
         return samples
 
-    def device_spans(self) -> None:
+    def _declare_device_boundaries(self) -> None:
         points = self.trace.device_points
 
         for scope, raw in enumerate(self.raw["scopes"]):
             if "device_entry" not in raw:
                 continue
             first, last = raw["device_entry"], raw["device_return"]
-
             begin, end = points[first], points[last]
-
             if begin.stream != end.stream:
                 raise ValueError(f"scope {scope} changes its boundary stream; explicit stream ports are required")
+
             resource = self.resource("stream", begin.stream, "execution")
             kind = "boundary" if raw.get("envelope", False) else "communication" if "communication" in raw else "device"
             span = self.span(scope, resource, self.streams.task(begin.task).end, self.streams.task(end.task).end, kind)
@@ -309,17 +308,16 @@ class ObservedSpans:
 
         self.device_index = self.span_index("stream")
         self.auxiliary_stream_spans()
-
         self.device_index = self.span_index("stream")
+
+    def _join_host_transfers(self) -> None:
         for source in self.streams.native_calls:
             if source.completion is None:
                 continue
-
             # A successful driver transfer is caller work, not a queued device command.
             self.host_transfer(source.scope, source.completion, source.native.record.direction)
 
         for scope, transfer, _, _ in self.host_copies:
-
             # An observation envelope cannot promote synchronous caller work into a device-stream fence.
             while scope != 0 and (scope not in self.device or self.raw["scopes"][scope].get("envelope", False)):
                 scope = self.scopes[scope]["parent"]
@@ -331,6 +329,7 @@ class ObservedSpans:
                 self.span(scope, boundary.resource, boundary.end, boundary.end, "boundary")
                 self.edge(self.endpoint(transfer, "end"), self.endpoint(span, "end"), "signal")
 
+    def _assign_device_payload(self) -> None:
         fa3_kernels: dict[int, list[StreamCommand]] = defaultdict(list)
         for task in self.streams.payload:
             source = task.source
@@ -355,17 +354,27 @@ class ObservedSpans:
 
         for owner, tasks in fa3_kernels.items():
             span = self.spans[owner]
-            if len(tasks) != 1 or not span.primitives or not all(
-                step["primitive"] == "paged_attention" and step["partition"]["backend"] == "fa3"
-                for step in span.primitives
+            if (
+                len(tasks) != 1
+                or not span.primitives
+                or not all(
+                    step["primitive"] == "paged_attention" and step["partition"]["backend"] == "fa3"
+                    for step in span.primitives
+                )
             ):
                 continue
-            task, = tasks
+            (task,) = tasks
             if (task.begin, task.end) != (span.begin, span.end):
                 kernel = self.span(span.scope, span.resource, task.begin, task.end, span.kind)
                 self.spans[kernel].primitives, span.primitives = span.primitives, None
+
         if fa3_kernels:
             self.device_index = self.span_index("stream")
+
+    def device_spans(self) -> None:
+        self._declare_device_boundaries()
+        self._join_host_transfers()
+        self._assign_device_payload()
 
     def collective_spans(self) -> None:
         groups = defaultdict(dict)
@@ -457,14 +466,12 @@ class ObservedSpans:
                 posted = self.host_anchor(first.host)
                 command = None
                 if asynchronous:
-
                     # Post and wait identify the handle's lifetime. A target service can finish independently of the
                     # caller.
                     peer = self.resource("service", "peer", "peer_transport", serial=False)
                     service = self.span(scope, peer, call["begin"], first_wait[scope], kind)
                     self.peer_services[scope] = service
                 elif kind == "collective":
-
                     # HCCL uses the process group's queue for synchronous peer services, including exchanges with
                     # unequal splits.
                     lane = raw["communication"]["channel"]
@@ -530,7 +537,6 @@ class ObservedSpans:
 
         # Other streams belong to the submitting scope; their actual event/wait records supply completion dependencies.
         for scope, span in communications:
-
             # Native tensor collectives publish usable output on their caller stream, even with internal communication
             # streams.
             caller = self.device[scope]
@@ -595,11 +601,8 @@ class ObservedSpans:
         self.host_index = self.span_index("thread")
         for dequeue in sorted(self.trace.dequeue.values(), key=lambda value: (value.thread, value.begin)):
             enqueue = self.trace.enqueue[dequeue.record.correlation_id]
-            if self.trace.excluded_ranges.enclosing(enqueue) is not None:
-                continue
-
-            scope = self.trace.owner(enqueue)
-            if scope is None or scope in self.trace.closed_scopes:
+            scope = self.trace.active_owner(enqueue)
+            if scope is None:
                 continue
 
             # Handle maintenance remains lifecycle evidence, not an extra submission segment between business tasks.
@@ -625,14 +628,8 @@ class ObservedSpans:
             # The observation window covers every worker thread, not only its opening caller.
             if native.begin < self.trace.window.begin or self.trace.window.end < native.end:
                 continue
-            origin = self.trace.origin(self.trace.native_api(native))
-            owner = self.trace.owner(origin)
-
-            if (
-                owner is not None
-                and owner not in self.trace.closed_scopes
-                and self.trace.excluded_ranges.enclosing(origin) is None
-            ):
+            owner = self.trace.active_owner(self.trace.origin(self.trace.native_api(native)))
+            if owner is not None:
                 operand = SynchronousCopy.operand(native.record, self.raw["scopes"][owner])
                 self.host_transfer(owner, native, native.record.direction, operand)
 

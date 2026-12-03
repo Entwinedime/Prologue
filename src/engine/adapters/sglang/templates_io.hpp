@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <map>
 #include <string_view>
-#include <vector>
 
 #include <nlohmann/json.hpp>
 

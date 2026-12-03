@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "core/contracts/json_io.hpp"
 #include "core/graph/graph_io.hpp"
 #include "core/performance/performance_io.hpp"
@@ -5,8 +7,6 @@
 #include "core/templates/production.hpp"
 #include "core/templates/template_io.hpp"
 #include "test_support.hpp"
-
-#include <limits>
 
 namespace {
 

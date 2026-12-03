@@ -2,16 +2,29 @@
 
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 
 from prologue.integrations.platforms.ascend.analysis.commands import (
     NativeStreamCall,
     StreamCommand,
     span_references,
 )
-from prologue.integrations.platforms.ascend.trace_store import HOST_WAITS, Interval
+from prologue.integrations.platforms.ascend.trace_store import HOST_WAITS, Interval, NativeInterval
 
 from .spans import AnchorRef, ObservedSpans, ResourceSlot, SpanDraft
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedWait:
+    owner: int
+    native: NativeInterval
+    stream_wait: bool
+    event_wait: bool
+    stream: int | None
+    signal: int | None
+    completion: dict
+    tasks: list[StreamCommand]
 
 
 def resource_positions(
@@ -51,7 +64,6 @@ class QueueDependencies:
         # Queue entry follows any CPU preparation inside the API; its outer entry is not a launch witness.
         launched = self.graph.host_anchor(Interval(post.begin, post.begin, post.thread, {}))
         if origin is not api:
-
             # A separate enqueue is visible before the worker submits. A direct call enters the queue at the driver
             # boundary.
             self.graph.edge(self.graph.host_anchor(origin), launched, "submission")
@@ -97,6 +109,59 @@ class QueueDependencies:
         if last is not None:
             self.submission_tail(last)
 
+    def _resolve_waits(self, regions: dict[int, list[int]]) -> Iterator[_ResolvedWait]:
+        waits = self.graph.trace.stream_waits
+        previous_wait = None
+
+        for native, recorded in self.graph.trace.synchronizations:
+            row = native.record
+            stream_wait = row.api in waits
+            api = self.graph.trace.native_api(native)
+            origin = self.graph.trace.origin(api)
+            owner = self.graph.trace.active_owner(origin)
+            if owner is None:
+                continue
+
+            if stream_wait:
+                waiting = self.graph.streams.stream_calls[api.record.connection_id]
+                completion = self.graph.task_anchor(waiting)
+                self.submission(waiting)
+            else:
+                completion = self.graph.host_anchor(native, "end")
+
+            if "Event" in row.api:
+                previous_wait = None
+                if recorded is None:
+                    raise ValueError("required event wait has no observed recording")
+
+                call = self.graph.trace.native_api(recorded)
+                tasks = [self.graph.streams.task(task) for task in self.graph.trace.tasks[call.record.connection_id]]
+                yield _ResolvedWait(
+                    owner, native, stream_wait, True, None, call.record.connection_id, completion, tasks
+                )
+                continue
+
+            stream = None if row.api == "aclrtSynchronizeDeviceWithTimeout" else row.stream
+            if stream is not None and row.stream_status != 0:
+                raise ValueError("required stream synchronization has no native stream identity")
+
+            tasks = self.graph.streams.submitted(native.begin, stream)
+
+            # Keep the first target-frontier wait; repeated fences without new work add only CPU overhead.
+            resource = self.graph.spans[completion["span"]].resource
+            frontier = tuple(sorted((task.stream, task.end) for task in tasks))
+            caller = self.graph.host_anchor(origin)
+            caller_resource = self.graph.spans[caller["span"]].resource
+            region = (
+                bisect_right(regions[resource], native.begin),
+                bisect_right(regions[caller_resource], origin.begin),
+            )
+            key = owner, completion["span"], caller["span"], stream, region, frontier
+            if key == previous_wait:
+                continue
+            previous_wait = key
+            yield _ResolvedWait(owner, native, stream_wait, False, stream, None, completion, tasks)
+
     def synchronization(self, signal_inputs: dict[tuple[int, int], str]) -> None:
         syncs, waits = HOST_WAITS, self.graph.trace.stream_waits
         self.graph.streams.submission_frontiers(self.graph.staged_boundaries)
@@ -108,93 +173,39 @@ class QueueDependencies:
         anchors.extend(edge[side] for edge in graph.dependencies for side in ("source", "target"))
         regions = resource_positions(graph.resources, graph.spans, anchors, "thread")
 
-        previous_wait = None
         wait_names: dict[int, int] = defaultdict(int)
-        for native, recorded in self.graph.trace.synchronizations:
-            row = native.record
-            stream_wait = row.api in waits
-            api = self.graph.trace.native_api(native)
-            origin = self.graph.trace.origin(api)
-            owner = self.graph.trace.owner(origin)
-
-            if (
-                owner is None
-                or owner in self.graph.trace.closed_scopes
-                or self.graph.trace.excluded_ranges.enclosing(origin) is not None
-            ):
-                continue
-
-            if stream_wait:
-                waiting = self.graph.streams.stream_calls[api.record.connection_id]
-                completion = self.graph.task_anchor(waiting)
-                self.submission(waiting)
-            else:
-                completion = self.graph.host_anchor(native, "end")
-
-            signal = None
-            if "Event" in row.api:
-                previous_wait = None
-                if recorded is None:
-                    raise ValueError("required event wait has no observed recording")
-
-                call = self.graph.trace.native_api(recorded)
-                tasks = [
-                    self.graph.streams.task(task)
-                    for task in self.graph.trace.tasks[call.record.connection_id]
-                ]
-                signal = call.record.connection_id
-            else:
-                stream = None if row.api == "aclrtSynchronizeDeviceWithTimeout" else row.stream
-                if stream is not None and row.stream_status != 0:
-                    raise ValueError("required stream synchronization has no native stream identity")
-
-                tasks = self.graph.streams.submitted(native.begin, stream)
-
-                # Keep the first target-frontier wait; repeated fences without new work add only CPU overhead.
-                resource = self.graph.spans[completion["span"]].resource
-                frontier = tuple(sorted((task.stream, task.end) for task in tasks))
-                caller = self.graph.host_anchor(origin)
-                caller_resource = self.graph.spans[caller["span"]].resource
-                region = (
-                    bisect_right(regions[resource], native.begin),
-                    bisect_right(regions[caller_resource], origin.begin),
-                )
-                key = owner, completion["span"], caller["span"], stream, region, frontier
-
-                if key == previous_wait:
-                    continue
-                previous_wait = key
-
+        for wait in self._resolve_waits(regions):
+            if not wait.event_wait:
                 # The source edge proves this run; the port preserves the operation for a different target frontier.
                 peers = (
-                    [self.graph.resource("stream", stream, "execution")]
-                    if stream is not None
-                    else [
-                        identity
-                        for identity, resource in enumerate(self.graph.resources)
-                        if resource.kind == "stream"
-                    ]
+                    [graph.resource("stream", wait.stream, "execution")]
+                    if wait.stream is not None
+                    else [identity for identity, resource in enumerate(graph.resources) if resource.kind == "stream"]
                 )
-
                 for peer in peers:
-                    self.graph.scopes[owner]["ports"].append(
+                    graph.scopes[wait.owner]["ports"].append(
                         {
-                            "name": f"stream.wait/{wait_names[owner]}",
+                            "name": f"stream.wait/{wait_names[wait.owner]}",
                             "direction": "input",
                             "use": "control",
                             "relation": "signal",
-                            "at": completion,
-                            "wait": {"resource": peer, "begin": self.graph.host_anchor(native)},
+                            "at": wait.completion,
+                            "wait": {"resource": peer, "begin": graph.host_anchor(wait.native)},
                         }
                     )
-                    wait_names[owner] += 1
+                    wait_names[wait.owner] += 1
 
-            if not stream_wait:
-                resource = self.graph.spans[completion["span"]].resource
-                self.graph.span(owner, resource, native.begin, native.end, "wait")
+            if not wait.stream_wait:
+                resource = graph.spans[wait.completion["span"]].resource
+                graph.span(wait.owner, resource, wait.native.begin, wait.native.end, "wait")
 
             self.completion_edges(
-                owner, signal, completion, tasks, event_wait="Event" in row.api, signal_inputs=signal_inputs
+                wait.owner,
+                wait.signal,
+                wait.completion,
+                wait.tasks,
+                event_wait=wait.event_wait,
+                signal_inputs=signal_inputs,
             )
 
         if signal_inputs:
@@ -204,14 +215,7 @@ class QueueDependencies:
         for api in self.graph.trace.apis.values():
             if api.record.api_id not in api_names:
                 continue
-            origin = self.graph.trace.origin(api)
-            owner = self.graph.trace.owner(origin)
-
-            if (
-                owner is None
-                or owner in self.graph.trace.closed_scopes
-                or self.graph.trace.excluded_ranges.enclosing(origin) is not None
-            ):
+            if self.graph.trace.active_owner(self.graph.trace.origin(api)) is None:
                 continue
 
             native = [
@@ -243,7 +247,6 @@ class QueueDependencies:
                 tails[stream] = task
 
         for task in tails.values():
-
             # Payload submission belongs to its coarse interval, not to the fence's last internal kernel.
             if event_wait:
                 self.submission(task)

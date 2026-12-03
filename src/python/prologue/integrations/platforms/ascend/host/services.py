@@ -1,12 +1,12 @@
 """Resolve host activity, measured transfers and collective service costs."""
 
-import json
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from itertools import chain
 from pathlib import Path
 
 from prologue.common.cost import RendezvousService, ServiceSamples, WorkCatalog, cost_features, cost_identity
+from prologue.common.io import read_json
 from prologue.integrations.platforms.ascend.analysis.trace import SynchronousCopy
 
 
@@ -80,7 +80,6 @@ class ObservedServices:
 
 
 class AscendTransportProfile:
-
     # HcclDataType is the native payload ABI. Names in tensor ports come from PyTorch.
     dtypes = ("int8", "int16", "int32", "float16", "float32", "int64", "uint64", "uint8",
               "uint16", "uint32", "float64", "bfloat16")
@@ -96,7 +95,7 @@ class AscendTransportProfile:
         for actor in peers:
             device, = (worker_sources[actor] / "native" / f"rank-{actor}").glob("*/PROF_*/device_*")
             number = int(device.name.removeprefix("device_"))
-            info = json.loads((device / f"info.json.{number}").read_bytes())
+            info = read_json(device / f"info.json.{number}")
             placement[str(actor)] = {"host": info["hostname"], "device": number, "driver": info["drvVersion"]}
 
         if len({(p["host"], p["device"]) for p in placement.values()}) != len(peers):
@@ -107,7 +106,7 @@ class AscendTransportProfile:
         }
 
         # SDK link ranks are communicator-local. Keep the observed link types separate from the physical rank map.
-        match json.loads(trace.read_bytes()):
+        match read_json(trace):
             case {"device": shards}:
                 events = chain.from_iterable(shards)
             case events:

@@ -8,11 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from prologue.common.capture import JsonObject
-from prologue.common.cost import cost_identity
+from prologue.common.cost import WorkCatalog, cost_identity
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import LocalAcquisitionOptions
 from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
-from prologue.host.acquisition.rules import EvidenceGap, missing_root
+from prologue.host.acquisition.rules import AcquisitionContext, EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
 from prologue.host.performance.requirements import CostRequirements, MeasuredWork
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
@@ -435,7 +435,7 @@ class LocalSchedulerBatch(LocalRule):
         return cut
 
     @classmethod
-    def readback(cls, queries: list[JsonObject], worker: WorkerCapture) -> tuple[JsonObject, str, str]:
+    def readback(cls, queries: list[JsonObject], worker: WorkerCapture) -> tuple[JsonObject, str]:
         facts, bounds = worker.read("facts"), worker.read("boundary")
         batch = worker.job["batch"]
 
@@ -457,15 +457,15 @@ class LocalSchedulerBatch(LocalRule):
             if any(context not in observed for context in transitions):
                 raise EvidenceGap("unobserved_batch_transition", observed=observed)
 
-        return facts, bounds["phase"], asset
+        return facts, asset
 
     def qualify(
         self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
     ) -> Qualification:
         worker = WorkerCapture(recording, WorkerDomain.rank(queries[0]["domain"]))
-        facts, phase, asset = self.readback(queries, worker)
+        facts, asset = self.readback(queries, worker)
         model = self.compiler(timeout)
-        products, answers = self.select(queries, worker, facts, phase, asset, model)
+        products, answers = self.select(queries, worker, facts, asset, model)
         if products:
             self.attach_support(products, answers, self.peer_products(queries, recording, worker.rank, model))
 
@@ -492,8 +492,8 @@ class LocalSchedulerBatch(LocalRule):
             requests = [query | {"domain": domain} for query in queries]
 
             # A companion contributes only a real observation of the same demand on its own worker.
-            facts, phase, asset = self.readback(requests, worker)
-            observed, _ = self.select(requests, worker, facts, phase, asset, model)
+            facts, asset = self.readback(requests, worker)
+            observed, _ = self.select(requests, worker, facts, asset, model)
             for name, value in observed.items():
                 products[f"{name.removesuffix('.json')}-rank-{worker.rank}.json"] = value
 
@@ -510,10 +510,9 @@ class LocalSchedulerBatch(LocalRule):
                     answer.setdefault("support", []).extend(sorted(support))
 
     def select(
-        self, queries: list[JsonObject], worker: WorkerCapture, facts: JsonObject, phase: str, asset: str,
+        self, queries: list[JsonObject], worker: WorkerCapture, facts: JsonObject, asset: str,
         modeling: ModelingProcess,
     ) -> Qualification:
-
         # Reuse production selection, including guards and ambiguity. Only a directly observed input can fill a gap.
         answers, catalog = [], None
         with TemporaryDirectory(dir=worker.recording.directory.parent) as scratch:
@@ -636,10 +635,11 @@ class LocalPeerWork(LocalSchedulerWork):
 
 class LocalHostWork(LocalSchedulerWork):
     name = "sglang.ascend.scheduler_host_service"
-
     priority = 10
 
-    selected_catalog = None
+    def __init__(self, context: AcquisitionContext) -> None:
+        super().__init__(context)
+        self.selected_catalog: tuple[str, int, WorkCatalog] | None = None
 
     def matches(self, query: JsonObject) -> bool:
         return query.get("work") == "host" and WorkerDomain.native_domain(query["domain"])
@@ -670,7 +670,6 @@ class LocalHostWork(LocalSchedulerWork):
         except EvidenceGap:
             pass
         else:
-
             # Try the same native invocation before projecting other cuts that may share the work identity.
             workers = sorted(workers, key=lambda worker: any(
                 worker.job.get(key) != value for key, value in planned.items()
@@ -744,7 +743,7 @@ class PairedHostService(LocalSchedulerWork):
             placed = WorkerDomain.execution_domain(WorkerDomain.bind_worker(domain, role))
             calls = [invocation | {"domain": placed} for invocation in invocations]
             original, timed = (WorkerCapture(recording, rank, name) for name in ("structure", "timing"))
-            facts, _, structure = LocalSchedulerBatch.readback(calls, original)
+            facts, structure = LocalSchedulerBatch.readback(calls, original)
             evidence, catalog = original.measure(model, recording.directory.parent)
 
             # Each rank contributes its own paired timings even when its schedule is shared.

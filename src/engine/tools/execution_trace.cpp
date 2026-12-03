@@ -44,7 +44,6 @@ std::size_t ExecutionTrace::context_value(const nlohmann::json & value) {
 }
 
 void ExecutionTrace::inserted(const CoarseGraph & graph, std::span<const std::size_t> events) {
-
     // Input and template assets own the environment. The trace declares each shared context value before its first use.
     auto document = graph_document(graph, false);
     for (auto & scope : document.at("scopes")) {
@@ -88,7 +87,6 @@ void ExecutionTrace::completed(std::size_t event, std::int64_t time_ns) {
 }
 
 void ExecutionTrace::initialized(const CanonicalJson & instances, const CanonicalJson & requests, std::int64_t clock_epoch_ns) {
-
     // Request indices in resource operations resolve through this input order, not through graph event numbers.
     stream_ << nlohmann::json{
         {           "kind",               "resources" },
@@ -99,7 +97,6 @@ void ExecutionTrace::initialized(const CanonicalJson & instances, const Canonica
 }
 
 void ExecutionTrace::condition_used(std::string_view group, std::size_t step, std::string_view operation, const CanonicalJson & source) {
-
     // The observed graph or input read already owns the actual work identity.
     stream_ << nlohmann::json{
         {      "kind",       "condition_used" },

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from prologue.common.cost import cost_identity
 from prologue.common.io import content_id, read_json, write_json
+from prologue.common.workload import is_nonnegative_int64
 
 from .catalog import Axes, Partition, PerformanceCatalog, ShareTier, Wire, load_catalog, model_document
 from .solver import fit_service, measurements
@@ -19,7 +20,7 @@ SHARED_TIERS = (ShareTier.HARDWARE_GLOBAL, ShareTier.TOPOLOGY_LINK)
 
 def cost_asset() -> Wire:
     return {
-        "schema_version": 2,
+        "schema_version": load_catalog().version,
         "shared_models": {tier: [] for tier in SHARED_TIERS},
         "domains": [],
         "sources": [],
@@ -50,16 +51,6 @@ def _nonnegative_number(value: object) -> bool:
             return False
 
 
-def _duration(value: object) -> bool:
-    match value:
-        case bool():
-            return False
-        case int():
-            return 0 <= value < 2**63
-        case _:
-            return False
-
-
 def load_primitive_records(
     paths: Iterable[Path], catalog: PerformanceCatalog, *, base: Path | None = None
 ) -> list[PrimitiveRecord]:
@@ -85,7 +76,7 @@ def load_primitive_records(
 
             if any(not _nonnegative_number(value) for value in values.values()):
                 raise ValueError(f"invalid primitive feature values at {path}:{index}")
-            if not observations or any(not _duration(ns) for ns in observations):
+            if not observations or any(not is_nonnegative_int64(ns) for ns in observations):
                 raise ValueError(f"invalid primitive durations at {path}:{index}")
             provenance = row["provenance"]
             if not {"campaign", "file", "row"} <= provenance.keys():
@@ -172,10 +163,11 @@ def merge_shared_models(assets: Sequence[Wire], catalog: PerformanceCatalog) -> 
 
 
 def load_shared_models(paths: Iterable[Path]) -> list[Wire]:
+    version = load_catalog().version
     result = []
     for path in dict.fromkeys(path.resolve(strict=True) for path in paths):
         source = read_json(path)
-        if source["schema_version"] != 2:
+        if source["schema_version"] != version:
             raise ValueError(f"unsupported shared cost asset: {path}")
         shared = source["shared_models"]
         for model in chain.from_iterable(shared[tier] for tier in SHARED_TIERS):
@@ -272,7 +264,7 @@ def _residual_partition(
     }
 
 
-def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalog: PerformanceCatalog) -> list[Wire]:
+def _collect_domain_groups(sources: Mapping[str, Wire], reused: Iterable[Wire]) -> list[Wire]:
     domains: dict[str, Wire] = {}
     source_indices = {path: index for index, path in enumerate(sources)}
     placements = {}
@@ -315,54 +307,59 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
                 _observation(location, row, corrected=bool(corrected and kind == "host_interval"))
             )
 
-    output = []
-    for group in domains.values():
-        definitions = group["definitions"]
-        models, unmodeled = [], []
-        config_id = content_id(group["domain"])
-
-        for (index, interval, phase, transport), rows in sorted(group["groups"].items()):
-            definition = definitions[index]
-            primitive = residual_kind(definition, interval)
-            partition = _residual_partition(primitive, config_id, definition, interval, phase, transport)
-
-            qualified, ambiguous = _qualified(rows)
-            points = measurements([(row.axes, row.observations_ns) for row in qualified])
-
-            # Peer payload and protocol geometry precede general batch coordinates.
-            shapes = set().union(*(point.axes for point in points))
-            peer = sorted(axis for axis in shapes if axis.startswith("collective."))
-            preferred = catalog.primitives[primitive].axes
-            axes = tuple(dict.fromkeys((*peer, *preferred, *sorted(shapes))))
-            fitted = fit_service(points, axes, allow_curve=True)
-
-            report = {
-                "definition": index,
-                "interval": interval,
-                "phase": phase,
-                "primitive": primitive,
-                "partition": partition,
-                "training_rows": sorted({row.location for row in qualified}),
-                "ambiguous_coordinates": ambiguous,
-            }
-            if transport:
-                report["transport"] = json.loads(transport)
-            radius = max((row.radius for row in qualified if row.radius is not None), default=None)
-            if radius is not None:
-                report["max_clock_radius_ns"] = radius
-            if fitted is None:
-                unmodeled.append(report)
-            else:
-                models.append({**report, **model_document(fitted.model), "zero_coeff_axes": fitted.zero_coeff_axes})
-
-        document = {"domain": group["domain"], "definitions": definitions, "models": models}
-        if unmodeled:
-            document["unmodeled"] = unmodeled
-        output.append(document)
-    return output
+    return list(domains.values())
 
 
-def _primitive_origins(asset: Wire) -> Iterable[Wire]:
+def _fit_domain_group(group: Wire, catalog: PerformanceCatalog) -> Wire:
+    definitions = group["definitions"]
+    models, unmodeled = [], []
+    config_id = content_id(group["domain"])
+
+    for (index, interval, phase, transport), rows in sorted(group["groups"].items()):
+        definition = definitions[index]
+        primitive = residual_kind(definition, interval)
+        partition = _residual_partition(primitive, config_id, definition, interval, phase, transport)
+
+        qualified, ambiguous = _qualified(rows)
+        points = measurements([(row.axes, row.observations_ns) for row in qualified])
+
+        # Peer payload and protocol geometry precede general batch coordinates.
+        shapes = set().union(*(point.axes for point in points))
+        peer = sorted(axis for axis in shapes if axis.startswith("collective."))
+        preferred = catalog.primitives[primitive].axes
+        axes = tuple(dict.fromkeys((*peer, *preferred, *sorted(shapes))))
+        fitted = fit_service(points, axes, allow_curve=True)
+
+        report = {
+            "definition": index,
+            "interval": interval,
+            "phase": phase,
+            "primitive": primitive,
+            "partition": partition,
+            "training_rows": sorted({row.location for row in qualified}),
+            "ambiguous_coordinates": ambiguous,
+        }
+        if transport:
+            report["transport"] = json.loads(transport)
+        radius = max((row.radius for row in qualified if row.radius is not None), default=None)
+        if radius is not None:
+            report["max_clock_radius_ns"] = radius
+        if fitted is None:
+            unmodeled.append(report)
+        else:
+            models.append({**report, **model_document(fitted.model), "zero_coeff_axes": fitted.zero_coeff_axes})
+
+    document = {"domain": group["domain"], "definitions": definitions, "models": models}
+    if unmodeled:
+        document["unmodeled"] = unmodeled
+    return document
+
+
+def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalog: PerformanceCatalog) -> list[Wire]:
+    return [_fit_domain_group(group, catalog) for group in _collect_domain_groups(sources, reused)]
+
+
+def primitive_origins(asset: Wire) -> Iterable[Wire]:
     models = chain(
         *(asset["shared_models"][tier] for tier in SHARED_TIERS), *(domain["models"] for domain in asset["domains"])
     )
@@ -410,7 +407,9 @@ def merge_fitted_costs(
         "sample_recordings": previous["sample_recordings"] if sample_recordings is None else sample_recordings,
     }
     merged["primitive_sources"] = sorted(
-        {row["source"] for row in _primitive_origins(merged)} | {r.source for r in records}
+        set(previous.get("primitive_sources", ()))
+        | {row["source"] for row in primitive_origins(merged)}
+        | {r.source for r in records}
     )
     return merged
 
@@ -436,7 +435,7 @@ class FittedCosts:
         self.asset["sources"] = list(sources)
         self.asset["sample_recordings"] = [source.get("native_recordings", []) for source in sources.values()]
         self.asset["reused"] = reused
-        self.asset["primitive_sources"] = sorted({row["source"] for row in _primitive_origins(self.asset)})
+        self.asset["primitive_sources"] = sorted({row["source"] for row in primitive_origins(self.asset)})
 
     def document(self) -> Wire:
         return self.asset
@@ -444,7 +443,7 @@ class FittedCosts:
     @staticmethod
     def publish(directory: Path, asset: Path | None) -> None:
         fitted = cost_asset() if asset is None else read_json(asset)
-        if fitted["schema_version"] != 2:
+        if fitted["schema_version"] != load_catalog().version:
             raise ValueError("publication requires a v2 costs snapshot")
         if asset is not None:
             names = {}
@@ -471,7 +470,7 @@ class FittedCosts:
                 (directory / relative).parent.mkdir(parents=True, exist_ok=True)
                 (directory / relative).write_bytes(path.read_bytes())
                 primitive_sources[name] = relative
-            for row in _primitive_origins(fitted):
+            for row in primitive_origins(fitted):
                 row["source"] = primitive_sources[row["source"]]
             fitted["primitive_sources"] = list(primitive_sources.values())
 

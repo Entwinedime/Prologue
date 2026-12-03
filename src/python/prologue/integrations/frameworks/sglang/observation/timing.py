@@ -276,7 +276,6 @@ class NativeHostSamples(ServingCuts):
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         dimensions = None
         if body_signature is not None:
-
             # Read the tensors passed to the model after the native backend has applied padding.
             arguments = ModelScopes.bound_arguments(body_signature, args, kwargs)
             dimensions = ModelScopes.model_dimensions(arguments)

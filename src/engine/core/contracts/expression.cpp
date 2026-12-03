@@ -6,7 +6,6 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace prologue {
@@ -50,7 +49,6 @@ std::int64_t floor_divide(std::int64_t numerator, std::int64_t denominator) {
 }
 
 Integer modulo(Integer left, Integer right) {
-
     // Division and remainder both reject a zero divisor and the signed minimum divided by -1.
     floor_divide(left, right);
     const auto rest = left % right;
@@ -81,7 +79,6 @@ Expression Expression::make(ExpressionOp op, std::vector<Expression> arguments) 
     if (arguments.empty() || (definition.binary && arguments.size() != 2)) throw std::invalid_argument("invalid expression arity");
 
     if (definition.identity) {
-
         // Removing other values, such as a zero multiplier, could hide an earlier overflow or division failure.
         std::erase_if(arguments, [&](const auto & argument) {
             const auto * constant = std::get_if<Integer>(&argument.value_);

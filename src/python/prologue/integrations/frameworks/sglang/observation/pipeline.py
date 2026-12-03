@@ -88,7 +88,6 @@ class PipelineScopes(PipelineCuts):
         ):
             if pp_proxy_tensors is not None:
                 for name, tensor in PipelineABI.proxy_tensors(pp_proxy_tensors).items():
-
                     # Launch forwards handles before its stream wait; the model body owns the actual device read.
                     call.port(
                         f"proxy.{name}",

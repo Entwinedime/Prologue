@@ -4,6 +4,7 @@ from math import isqrt
 from typing import Any
 
 from prologue.common.capture import JsonObject
+from prologue.common.catalog import load_catalog_document
 from prologue.common.io import read_json
 from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
 from prologue.host.acquisition.rules import EvidenceGap
@@ -92,14 +93,9 @@ class LocalPrimitive(LocalRule):
         return self.asset(name, product, [{"status": "qualified", "asset": name} for _ in queries])
 
 
-_PAYLOAD_AXES = {
-    "local_d2d": "payload_bytes",
-    "host_transfer": "payload_bytes",
-    "p2p_transfer": "payload_bytes",
-    "hccl_allreduce": "rank_input_bytes",
-    "hccl_allgather": "input_shard_bytes",
-    "hccl_reducescatter": "output_shard_bytes",
-}
+_PAYLOAD_PRIMITIVES = frozenset(
+    {"local_d2d", "host_transfer", "p2p_transfer", "hccl_allreduce", "hccl_allgather", "hccl_reducescatter"}
+)
 
 
 def _positive(value: int | float, divisor: int = 1) -> int:
@@ -276,7 +272,8 @@ def _invert(query: JsonObject) -> PrimitiveProbePlan:
     if name == "ep_alltoall":
         raise ValueError("the rank-local operand does not identify the peer matrix")
 
-    if axis := _PAYLOAD_AXES.get(name):
+    if name in _PAYLOAD_PRIMITIVES:
+        (axis,) = load_catalog_document()["primitives"][name]["axes"]
         size = _positive(features[axis])
         g, computed = {"payload_bytes": size}, {axis: size}
     elif name == "paged_attention":

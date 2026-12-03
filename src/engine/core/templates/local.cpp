@@ -168,7 +168,6 @@ void TemplateLibrary::link_local_implementations(std::span<TemplateLibrary *> li
         // Only import bodies for contracts already declared by this recipient; whole actions and domains remain separate.
         for (const auto & contract : contracts) {
             for (const auto & candidate : candidates.at({ library.local_domain, contract })) {
-
                 // Libraries only append definitions; indices survive growth, while guards outlive the cleared candidate lists.
                 const auto & body = candidate.source->definitions.at(candidate.definition);
                 const auto [found, inserted] = definitions.try_emplace(*body, library.definitions.size());

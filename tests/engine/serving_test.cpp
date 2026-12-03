@@ -1,3 +1,6 @@
+#include <deque>
+#include <stdexcept>
+
 #include "adapters/sglang/templates_io.hpp"
 #include "adapters/sglang/workers.hpp"
 #include "core/contracts/json_io.hpp"
@@ -9,9 +12,6 @@
 #include "core/serving/serving_io.hpp"
 #include "core/serving/session.hpp"
 #include "test_support.hpp"
-
-#include <deque>
-#include <stdexcept>
 
 namespace {
 

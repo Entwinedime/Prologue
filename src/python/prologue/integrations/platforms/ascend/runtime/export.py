@@ -11,6 +11,8 @@ from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
 
+from prologue.common.io import read_json
+
 from ..clock import AscendClock
 from ..trace_store import DeviceTaskIntervals, read_ascend_clock
 
@@ -80,7 +82,7 @@ class AscendExport:
             cls.export_profile(profile, output)
             return
 
-        manifest = json.loads((source / "capture.json").read_bytes())
+        manifest = read_json(source / "capture.json")
         recording, = (
             instance["performance_profiles"][str(rank)]
             for instance in manifest["instances"] if str(rank) in instance.get("performance_profiles", {})
@@ -93,7 +95,7 @@ class AscendExport:
 
         with cls.sdk_workspace(profile, output) as (working, collection):
             device, = collection.glob("device_*")
-            calibration = read_ascend_clock(device, json.loads(clocks.read_bytes())["device_clock"])
+            calibration = read_ascend_clock(device, read_json(clocks)["device_clock"])
             times = DeviceTaskIntervals(output)
             files = CANNFileParser(str(working)).get_file_list_by_type(CANNDataEnum.MSPROF_TIMELINE)
             with TemporaryDirectory(dir=output) as directory:

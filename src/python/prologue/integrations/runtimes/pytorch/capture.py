@@ -52,7 +52,7 @@ class TensorBoundaries(TorchDispatchMode):
         self.namespace = ""
 
     @contextmanager
-    def metadata(self, name: str="prologue.observer") -> Iterator[None]:
+    def metadata(self, name: str = "prologue.observer") -> Iterator[None]:
         with self.capture.runtime.scope(name), torch._C.DisableTorchFunction(), _disable_current_modes():
             yield
 
@@ -95,16 +95,17 @@ class TensorBoundaries(TorchDispatchMode):
         return self.parameters.local(self.shapes[tensor], self.capture.current.get())
 
     @staticmethod
-    def copy_source(tensor: torch.Tensor, caller: str, direction: str="device_to_host") -> dict | None:
+    def copy_source(tensor: torch.Tensor, caller: str, direction: str = "device_to_host") -> dict | None:
         from_host = direction == "host_to_device"
         if (tensor.device.type == "cpu") == from_host and tensor.is_contiguous():
             return {"address": format(tensor.data_ptr(), "x"), "element_bytes": tensor.element_size(),
                     "caller": caller, "direction": direction}
         return None
 
-    def local_copy(self, tensor: torch.Tensor, shape: list[Any], caller: str, direction: str="device_to_host") -> dict:
+    def local_copy(
+        self, tensor: torch.Tensor, shape: list[Any], caller: str, direction: str = "device_to_host",
+    ) -> dict:
         with self.metadata():
-
             # A cost operand inside the native call introduces no external storage or readiness edge.
             return {"dtype": str(tensor.dtype), "shape": list(tensor.shape), "shape_rule": shape,
                     "copy_source": self.copy_source(tensor, caller, direction)}
@@ -185,8 +186,8 @@ class TensorUpload(TorchFunctionMode):
         self.operand = None
 
     def __torch_function__(
-        self, operation: Callable[..., Any], types: tuple[type, ...], args: tuple=(),
-        kwargs: dict | None=None,
+        self, operation: Callable[..., Any], types: tuple[type, ...], args: tuple = (),
+        kwargs: dict | None = None,
     ) -> Any:
         result = operation(*args, **({} if kwargs is None else kwargs))
         if operation is torch.Tensor.to and args[0].device.type == "cpu" and result.device.type != "cpu":
@@ -223,7 +224,7 @@ class ObservedSignal:
 class NativeSignals:
     """Associate observed process-group completions with the original protocol call and its lifetime."""
 
-    def __init__(self, current: ContextVar[int], scope: Any, work_context: Any, runtime: Any=None) -> None:
+    def __init__(self, current: ContextVar[int], scope: Any, work_context: Any, runtime: Any = None) -> None:
         self.current = current
         self.scope = scope
         self.work_context = work_context
@@ -244,7 +245,7 @@ class NativeSignals:
         finally:
             self.observed.reset(token)
 
-    def record(self, original: Callable[..., Any], event: Any, stream: Any=None) -> Any:
+    def record(self, original: Callable[..., Any], event: Any, stream: Any = None) -> Any:
         if not self.active or (self.runtime is not None and self.runtime.recording.get()):
             return original(event, stream)
         if self.current.get() == 0:
@@ -293,7 +294,7 @@ class NativeSignals:
 
         return result
 
-    def consume(self, device: bool, original: Callable[..., Any], event: Any, stream: Any=None) -> Any:
+    def consume(self, device: bool, original: Callable[..., Any], event: Any, stream: Any = None) -> Any:
         arguments = (event, stream) if device else (event,)
         signal = getattr(event, "_prologue_signal", None)
         if not self.active or signal is None or not signal.exported:
@@ -373,7 +374,7 @@ class ProtocolWork:
 class CpuProtocol:
     def __init__(
         self, world: Sequence[int], context: ContextVar[dict | None], scope: ContextVar[int],
-        service_scope: Callable[[dict], AbstractContextManager[None]], *, transport_timing: bool=False,
+        service_scope: Callable[[dict], AbstractContextManager[None]], *, transport_timing: bool = False,
     ) -> None:
         self.context = context
         self.scope = scope
@@ -398,7 +399,7 @@ class CpuProtocol:
                     raise RuntimeError("cannot start native Gloo observation")
             self.active = True
 
-    def publish(self, post: dict, consumed: dict | None=None) -> None:
+    def publish(self, post: dict, consumed: dict | None = None) -> None:
         with self.lock:
             if self.active:
                 recorded = self.posts.setdefault(post["key"], {**post, "consumed": None})

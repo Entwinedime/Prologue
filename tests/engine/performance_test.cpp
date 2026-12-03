@@ -1,10 +1,12 @@
+#include <limits>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
 #include "core/graph/graph.hpp"
 #include "core/graph/graph_io.hpp"
 #include "core/performance/performance_io.hpp"
 #include "test_support.hpp"
-
-#include <limits>
-#include <string>
 
 namespace {
 

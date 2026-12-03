@@ -1,16 +1,15 @@
 #include "core/graph/graph_io.hpp"
 
-#include "core/contracts/json_io.hpp"
-#include "core/contracts/serving.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <ostream>
-#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+
+#include "core/contracts/json_io.hpp"
+#include "core/contracts/serving.hpp"
 
 namespace prologue {
 
@@ -98,6 +97,7 @@ Json graph_json(const ScopeWork & work) {
         }
         return document;
     }
+
     auto result = Json::object();
     if (work.members) {
         result["members"] = Json::array();
@@ -131,6 +131,8 @@ Json graph_json(const TokenRangeRule & record) {
     };
 }
 
+namespace {
+
 RowPacking read_row_packing(const Json & source) {
     return { source.at("table").get<std::string>(),
              read_expression(source.at("member_count")),
@@ -138,7 +140,7 @@ RowPacking read_row_packing(const Json & source) {
              read_token_range_rule(source.at("range")) };
 }
 
-Json graph_json(const RowPacking & record, const std::map<std::string, Expression> & arguments) {
+Json graph_json(const RowPacking & record, const std::map<std::string, Expression> & arguments = {}) {
     return {
         { "table", record.table },
         { "member_count", expression_json(record.member_count, arguments) },
@@ -190,6 +192,8 @@ Json graph_json(const SlotAccess & record) {
     if (!record.publication.empty()) result["publication"] = record.publication;
     return result;
 }
+
+} // namespace
 
 std::span<const Json> admitted_members(const Json & work) {
     const auto members = work.find("members");
@@ -259,6 +263,8 @@ Json graph_json(const TensorCopy & record) {
         {      "direction",          record.direction }
     };
 }
+
+namespace {
 
 TensorObservation read_tensor_observation(const Json & source, const ScopeInfo & scope) {
     TensorObservation result{ source.at("value").get<std::string>(),
@@ -348,6 +354,8 @@ Json graph_json(const ScopeInfo & record) {
     if (record.row_call) result["row_call"] = *record.row_call;
     return result;
 }
+
+} // namespace
 
 void to_json(Json & destination, const PayloadAgreement & field) {
     destination = {
@@ -558,6 +566,7 @@ void graph_fields(const CoarseGraph & graph, bool include_environment, const Pro
         };
     });
     if (evidence) value("evidence", evidence_document(*evidence));
+
     array("resources", graph.resources, [](const Resource & resource) { return graph_json(resource); });
     array("scopes", graph.scopes, scope_document);
     array("work", graph.work, [](const GraphWork & piece) {
@@ -711,9 +720,7 @@ ActionLayout action_layout(const CoarseGraph & graph) {
     auto declarations = Json::array();
     for (const auto scope : order) {
         auto & local = owned[scope];
-        std::stable_sort(local.begin(), local.end(), [&](auto left, auto right) {
-            return resource_ids[events[left].resource] < resource_ids[events[right].resource];
-        });
+        std::ranges::stable_sort(local, [&](auto left, auto right) { return resource_ids[events[left].resource] < resource_ids[events[right].resource]; });
         auto positions = Json::array();
         for (const auto event : local) {
             event_ids[event] = result.events.size();
@@ -725,7 +732,7 @@ ActionLayout action_layout(const CoarseGraph & graph) {
         declarations.push_back({ parent, info.role, info.site, info.implementation, std::move(positions) });
     }
 
-    auto interfaces = Json::array();
+    Json::array_t interfaces;
     for (const auto scope : order) {
         for (const auto & port : scopes[scope].ports) {
             if (internal_resource_port(scope, port)) continue;
@@ -734,15 +741,15 @@ ActionLayout action_layout(const CoarseGraph & graph) {
             interfaces.push_back({ scope_ids[scope], port.name, direction_name(port.direction), event_ids[port.event], wait, rendezvous });
         }
     }
-    std::sort(interfaces.begin(), interfaces.end());
+    std::ranges::sort(interfaces);
 
-    auto intervals = Json::array();
+    Json::array_t intervals;
     for (const auto & piece : work) {
         intervals.push_back({ scope_ids[piece.scope], work_name(piece.kind), event_ids[piece.start], event_ids[piece.finish] });
         if (piece.copy) intervals.back().push_back(graph_json(*piece.copy));
         if (!piece.primitives.empty()) intervals.back().push_back(graph_json(piece.primitives));
     }
-    std::sort(intervals.begin(), intervals.end());
+    std::ranges::sort(intervals);
     result.identity = { std::move(logical_resources), std::move(declarations), std::move(interfaces), std::move(intervals) };
     return result;
 }

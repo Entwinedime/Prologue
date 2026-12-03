@@ -119,12 +119,6 @@ void GapCollector::record_interval(std::string_view domain, std::string_view def
 
 void GapCollector::record_external(std::string_view domain, std::string_view identity, std::string_view site, WorkKind kind, const WorkFeatures & features,
                                    const StepGap & failure) {
-    struct Detail {
-        std::string_view site;
-        WorkKind kind;
-        const WorkFeatures & features;
-        const StepGap & failure;
-    } input{ site, kind, features, failure };
     record(domain,
            identity,
            0,
@@ -133,7 +127,7 @@ void GapCollector::record_external(std::string_view domain, std::string_view ide
            features,
            {},
            failure,
-           [&input] { return CostGapInfo{ input.failure, std::string(input.site), {}, {}, {}, {}, input.kind, 0, {}, 0, input.features, {} }; },
+           [&] { return CostGapInfo{ failure, std::string(site), {}, {}, {}, {}, kind, 0, {}, 0, features, {} }; },
            {});
 }
 
@@ -213,6 +207,7 @@ CostEstimate WorkCosts::evaluate_descriptor(const WorkDescriptor & work, Extrapo
             first = std::move(overflow);
             continue;
         }
+
         if (record_bindings) {
             if (work.steps.size() == 1) total.bindings = *ref;
             else std::get<std::vector<ModelRef>>(total.bindings).push_back(*ref);
@@ -273,6 +268,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
     std::vector<FeatureVector> compiled;
     GraphTiming result;
     result.work_ns.reserve(graph.work.size());
+
     for (std::size_t index = 0; index < graph.work.size(); ++index) {
         const auto & work = graph.work[index];
         const auto & origin = origins[index];
@@ -297,7 +293,6 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
         };
 
         const auto record = [&](const StepGap & failure) {
-            const auto make_detail = [&] { return detail(failure); };
             collector->record_interval(
                 identity_,
                 definitions_[origin.definition],
@@ -306,16 +301,11 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
                 features,
                 descriptor,
                 failure,
-                [&make_detail] { return make_detail(); },
+                [&] { return detail(failure); },
                 invocation);
         };
 
-        auto cost = descriptor ? evaluate_descriptor(*descriptor,
-                                                     policy,
-                                                     ledger,
-                                                     false,
-                                                     false,
-                                                     collector ? RecordFailure([&record](const StepGap & gap) { record(gap); }) : RecordFailure{})
+        auto cost = descriptor ? evaluate_descriptor(*descriptor, policy, ledger, false, false, collector ? RecordFailure(record) : RecordFailure{})
                                : interval(origin.definition, origin.interval, work.kind, features, compiled[point], policy, ledger, false);
 
         if (!cost) {

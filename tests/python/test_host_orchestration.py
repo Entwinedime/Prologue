@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from prologue.common.catalog import load_catalog_document
 from prologue.common.io import content_id, read_json, write_json
 from prologue.host.acquisition.budget import AcquisitionBudget
 from prologue.host.acquisition.options import QualificationOptions, ReplenishmentOptions
@@ -21,10 +22,11 @@ from prologue.host.cli import main
 from prologue.host.libraries.increment import LocalLibraryIncrement
 from prologue.host.libraries.release import BoundTemplates, LibraryRelease, TemplateCatalog
 from prologue.host.libraries.store import LibraryStore
-from prologue.host.performance import CostRequirements, ShareTier, evaluate_model, load_catalog, plan_tiered_gaps
+from prologue.host.performance import CostRequirements, ShareTier, load_catalog, merge_fitted_costs, plan_tiered_gaps
+from prologue.host.performance.catalog import service_ns
 from prologue.host.performance.fitting import cost_asset
 from prologue.host.performance.requirements import unpack_gap_report
-from prologue.host.performance.solver import fit_service, measurements
+from prologue.host.performance.solver import fit_service, measurements, predict
 from prologue.host.workflow.exploration import ExplorationTask
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
@@ -122,6 +124,17 @@ class GapPlanningTests(unittest.TestCase):
         self.assertEqual([(row.hits, row.targets) for row in plan.primitives], [(5, ("a", "b"))] * 8)
         self.assertEqual([row.primitive for row in plan.residuals], ["host_interval", "config_residual"])
         self.assertEqual([(row.reason, row.hits) for row in plan.unplanned], [("duration_overflow", 5)])
+
+    def test_default_catalog_cache_and_explicit_path_isolation(self) -> None:
+        cached = load_catalog_document()
+        self.assertIs(load_catalog_document(), cached)
+        self.assertIs(load_catalog(), load_catalog())
+        with TemporaryDirectory() as temp:
+            custom = Path(temp) / "catalog.json"
+            write_json(custom, cached)
+            loaded = load_catalog_document(custom)
+            self.assertEqual(loaded, cached)
+            self.assertIsNot(loaded, cached)
 
 
 class PrimitiveInversionTests(unittest.TestCase):
@@ -439,6 +452,11 @@ class LibraryStoreAndIncrementTests(unittest.TestCase):
             self.assertEqual(fixed.templates.select({}).recordings, ("native",))
             self.assertEqual(list(directory.glob(".publish-*")), [])
 
+    def test_merge_fitted_costs_retains_prior_primitive_sources(self) -> None:
+        previous = cost_asset() | {"primitive_sources": ["primitive-samples/holdout-only.json"]}
+        merged = merge_fitted_costs(previous)
+        self.assertEqual(merged["primitive_sources"], ["primitive-samples/holdout-only.json"])
+
 
 class StubTask:
     domain: dict = {}
@@ -671,6 +689,7 @@ class EngineCostParityTests(unittest.TestCase):
                     for batch in (sample_batch(1, 128), sample_batch(2, 256))
                 ]
                 fit = fit_service(measurements(observations), catalog.primitives[name].axes)
-                predicted = evaluate_model(fit.model, axes)
+                assert fit is not None
+                predicted = service_ns(predict(fit.model, axes))
                 self.assertEqual(actual[i]["status"], "covered")
-                self.assertEqual(actual[i]["service_ns"], predicted.ns)
+                self.assertEqual(actual[i]["service_ns"], predicted)

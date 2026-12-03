@@ -107,7 +107,6 @@ class HostCostSamples:
     def cpu_services(samples: ServiceSamples, protocol: JsonObject, service: ThreadService) -> None:
         for identity, features, thread, bounds in CpuProtocolWork.local(protocol):
             if bounds is not None and (duration := service.duration(thread, *bounds, False)) is not None:
-
                 # The waiting thread can sleep while the transport progresses. Count its actual CPU service only.
                 samples.add_external(identity, "host", features, duration)
 

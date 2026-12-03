@@ -126,7 +126,7 @@ class CallSegments:
         return original(**arguments)
 
     @contextmanager
-    def read(self, kind: str, original: Callable[..., Any], work: dict, *, read: dict | None=None) -> Iterator[dict]:
+    def read(self, kind: str, original: Callable[..., Any], work: dict, *, read: dict | None = None) -> Iterator[dict]:
         with self.auxiliary():
             work = dict(work)
             work["context"] = {**work["context"], "query": kind}
@@ -160,7 +160,6 @@ class CallSegments:
         reading = self.reading.get()
 
         if reading is not None:
-
             # A poll's internal clock belongs to that read, not to a second independently expanded query.
             value, ticks = self.clock_sample(original, reading)
             with self.auxiliary():
@@ -236,8 +235,8 @@ class CallSegments:
         return work
 
     def resume(
-        self, frame: CallFrame, entry: str="call.enter", context: dict | None=None,
-        tensor_inputs: dict | None=None,
+        self, frame: CallFrame, entry: str = "call.enter", context: dict | None = None,
+        tensor_inputs: dict | None = None,
     ) -> None:
         with self.auxiliary():
             frame.entry = entry
@@ -247,7 +246,6 @@ class CallSegments:
             frame.segment_facts.clear()
 
             if entry != "call.enter" and tensor_inputs is not None:
-
                 # A resource-only child leaves borrowed inputs live.
                 frame.tensor_inputs = dict(tensor_inputs)
 
@@ -256,7 +254,7 @@ class CallSegments:
             frame.segment.__enter__()
 
     def suspend(
-        self, frame: CallFrame, boundary: str, context: dict | None=None, error: BaseException | None=None,
+        self, frame: CallFrame, boundary: str, context: dict | None = None, error: BaseException | None = None,
     ) -> None:
         with self.auxiliary():
             segment, frame.segment = frame.segment, None
@@ -292,11 +290,11 @@ class CallSegments:
 
     @contextmanager
     def call(
-        self, operation: str, original: Callable[..., Any], *, parameters: dict[str, int] | None=None,
-        work: dict | None=None, inputs: Any=None, guards: Sequence[list]=(), host_only: bool=False,
-        device_tail: bool=False, tensor_inputs: dict | None=None, tensor_outputs: dict | None=None,
-        metadata_inputs: dict | None=None, allocations: dict | None=None, condition: dict | None = None,
-        host_inputs: dict | None=None, local_copies: dict | None=None, local_upload: str | None=None,
+        self, operation: str, original: Callable[..., Any], *, parameters: dict[str, int] | None = None,
+        work: dict | None = None, inputs: Any = None, guards: Sequence[list] = (), host_only: bool = False,
+        device_tail: bool = False, tensor_inputs: dict | None = None, tensor_outputs: dict | None = None,
+        metadata_inputs: dict | None = None, allocations: dict | None = None, condition: dict | None = None,
+        host_inputs: dict | None = None, local_copies: dict | None = None, local_upload: str | None = None,
     ) -> Iterator[CallFrame]:
         # The parent segment can still be open while the observer prepares its child.
         with self.auxiliary():

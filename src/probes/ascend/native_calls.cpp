@@ -121,7 +121,6 @@ std::uint64_t host_counter() {
 }
 
 HostTimestamp host_timestamp() {
-
     // Match the profiler's AArch64 counter for ordering; RAW remains a separately observed measurement.
     return { host_counter(), monotonic_raw_ns() };
 }
@@ -283,10 +282,10 @@ public:
         const auto end = host_timestamp();
 
         // Exact buffer ranges distinguish a completed driver transfer from staging or unrelated runtime copies.
-        char buffers[128]{};
+        std::array<char, 128> buffers{};
         if (operands_.source != nullptr || operands_.destination != nullptr) {
-            std::snprintf(buffers,
-                          sizeof(buffers),
+            std::snprintf(buffers.data(),
+                          buffers.size(),
                           ",\"source\":\"%llx\",\"destination\":\"%llx\"",
                           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.source)),
                           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.destination)));
@@ -303,7 +302,7 @@ public:
                       operands_.direction,
                       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.event)),
                       result,
-                      buffers);
+                      buffers.data());
 
         return result;
     }
@@ -410,8 +409,8 @@ void * interposed_dlsym(void * handle, const char * name) noexcept {
     const auto resolve = native_dlsym();
     if (resolve == nullptr) { return nullptr; }
     auto * native = resolve(handle, name);
-    const auto observed = std::string_view(name).starts_with("aclrt") || std::string_view(name).starts_with("halSq") || std::string_view(name) == "drvMemcpy"
-                          || std::string_view(name) == "halMemcpy";
+    const std::string_view symbol(name);
+    const auto observed = symbol.starts_with("aclrt") || symbol.starts_with("halSq") || symbol == "drvMemcpy" || symbol == "halMemcpy";
     if (native == nullptr || handle == RTLD_NEXT || !observed) return native;
 
     const PreserveErrno preserve;

@@ -1,5 +1,4 @@
 #include "core/templates/production.hpp"
-#include "core/templates/entries.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -10,6 +9,8 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "core/templates/entries.hpp"
 
 namespace prologue {
 namespace {
@@ -40,6 +41,7 @@ public:
             const auto [found, inserted] = owners.try_emplace(identity, scope);
             if (!inserted) found->second = source.common_scope(found->second, scope);
         };
+
         for (std::size_t scope = 0; scope < source.scopes.size(); ++scope) {
             for (const auto & port : source.scopes[scope].ports) {
                 if (!port.tensor) continue;
@@ -119,7 +121,6 @@ public:
             expose(owner, edge.target);
         }
         for (auto & scope : scopes_) {
-
             // Callers may encounter the same endpoints in different orders; the interface follows source boundary order.
             std::size_t position = 0;
             for (auto & [event, index] : scope.exports) index = position++;
@@ -127,7 +128,6 @@ public:
     }
 
     TemplateEntry compile(const EntrySpecification & entry, std::span<const std::size_t> original_events, ObservedIntervals * evidence) {
-
         // Compile children first to derive their call interfaces before sharing the caller's structure.
         for (std::size_t scope = scopes_.size(); scope-- > 0;) {
             compile_scope(scope);

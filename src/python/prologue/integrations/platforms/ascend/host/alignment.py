@@ -102,7 +102,7 @@ class AscendHostAlignment:
         self, trace: AscendTrace, source_scopes: list[dict], scopes: list[dict],
         commands: Sequence[tuple[str, tuple[int, int, int], tuple[int, int, int]]], runtime: Sequence[dict],
         activity: Sequence[ThreadActivity], auxiliary: Sequence[tuple[int, int, int]],
-        cold: Iterable[tuple[int, int, int]], *, observer_intervals: Iterable[tuple[int, int, int]]=(),
+        cold: Iterable[tuple[int, int, int]], *, observer_intervals: Iterable[tuple[int, int, int]] = (),
     ) -> None:
         self.trace = trace
         self.posts = {scope["id"]: scope["local_exchanges"] for scope in source_scopes if scope.get("local_exchanges")}

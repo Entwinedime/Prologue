@@ -70,7 +70,6 @@ class LayerCommunication:
             function = getattr(native, name)
             modes = {}
             if isinstance(function, partial):
-
                 # Native communication factories bind scatter modes that change residual ownership.
                 bound = signature(function.func).bind_partial(*function.args, **function.keywords)
                 modes = {parameter: mode.name for parameter, mode in bound.arguments.items()}
@@ -141,7 +140,6 @@ class ModuleStructure:
                 continue
 
             if field in {"layer_id", "layer_idx", "start_layer", "end_layer"} and value in layers:
-
                 # A local layer reference is distinct from an unrelated literal with the same numeric value.
                 fields[name] = ("local_layer", layers[value])
                 continue

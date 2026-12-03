@@ -71,6 +71,7 @@ ResourceReply ResourceService::apply(const ResourceRequest & request) {
                                       pool_.bind_prefix(op.request, op.node, op.tokens);
                                       return {};
                                   },
+
                                   [&](const AllocateSlots & op) -> ResourceReply {
                                       for (const auto & prefix : op.prefixes) pool_.bind_prefix(prefix.request, prefix.node, prefix.tokens);
                                       auto allocation = pool_.allocate(op.demands);

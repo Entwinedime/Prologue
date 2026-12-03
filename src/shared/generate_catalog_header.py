@@ -34,8 +34,11 @@ def generate(source: Path, destination: Path) -> None:
 
     keys = []
     for name, primitive in primitives.items():
-        values = ", ".join(map(json.dumps, primitive["partition_keys"]))
-        keys.append(f"inline constexpr std::string_view k{identifier(name)}Keys[]{{{values}}};")
+        partition_keys = primitive["partition_keys"]
+        values = ", ".join(map(json.dumps, partition_keys))
+        keys.append(
+            f"inline constexpr std::array<std::string_view, {len(partition_keys)}> k{identifier(name)}Keys{{{values}}};"
+        )
 
     rows = []
     for name, primitive in primitives.items():
@@ -47,7 +50,8 @@ def generate(source: Path, destination: Path) -> None:
             f"{str(rule.get('divisor') == 'group_size').lower()}}},"
         )
 
-    widths = ", ".join(f'{{"{name}", {width}}}' for name, width in catalog["dtype_bytes"].items())
+    dtype_bytes = catalog["dtype_bytes"]
+    widths = ", ".join(f'{{"{name}", {width}}}' for name, width in dtype_bytes.items())
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
         f"""// Generated from performance_catalog.json.
@@ -84,11 +88,11 @@ struct PrimitiveSpec {{
 
 {chr(10).join(keys)}
 
-inline constexpr PrimitiveSpec kPrimitives[]{{
+inline constexpr std::array<PrimitiveSpec, {len(rows)}> kPrimitives{{{{
 {chr(10).join(rows)}
-}};
+}}}};
 
-inline constexpr std::pair<std::string_view, int> kDtypeBytes[]{{{widths}}};
+inline constexpr std::array<std::pair<std::string_view, int>, {len(dtype_bytes)}> kDtypeBytes{{{{{widths}}}}};
 
 }} // namespace prologue
 """,

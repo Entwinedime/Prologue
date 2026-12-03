@@ -1,7 +1,6 @@
 """Open the native observation window and submit its paced request groups."""
 
 import asyncio
-import json
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -45,7 +44,6 @@ class ObservationWindow:
                 self.drained = False
 
                 if phase == "source":
-
                     # This hook runs at native request dispatch, after receive and rank broadcast.
                     self.receipts.append(
                         {"request": identity, "received_raw_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)}
@@ -56,11 +54,9 @@ class ObservationWindow:
     def receive(self, requests: list[str], time_ns: int, *, ingress: bool, attempt: JsonObject | None = None) -> None:
         observed = [request for request in requests if request in self.requests["source"]]
         if attempt is not None and (observed or (self.phase == "source" and not self.drained)):
-
             # Keep the first source pull and in-window empty reads, not idle polls before or after the window.
             self.input_attempts.append({**attempt, "requests": observed, "received_raw_ns": time_ns})
         if observed:
-
             # One receive round may admit several requests; it does not prescribe their execution batches.
             records = self.ingress if ingress else self.receive_rounds
             records.append({"requests": observed, "received_raw_ns": time_ns})
@@ -133,12 +129,11 @@ class NativeProfiles:
         if not single_device:
             return [ProfileWindow(tuple(observed))]
         if instances > 1:
-
             # Both PD pools execute every request. Exactly one role across both pools owns the device profiler.
             plans = [directory / "instances" / str(index) / "role-plan.json" for index in range(instances)]
             while not all(path.is_file() for path in plans):
                 time.sleep(0.05)
-            observed = [rank for path in plans for rank in json.loads(path.read_bytes())["observed_roles"]]
+            observed = [rank for path in plans for rank in read_json(path)["observed_roles"]]
         return [ProfileWindow((rank,), replay=True) for rank in observed]
 
     @staticmethod
@@ -155,7 +150,6 @@ class NativeProfiles:
 
         owner = self.observation
         if request.req_type == ProfileReqType.START_PROFILE:
-
             # All instances have drained warmup and published their real pool layouts before this request.
             if self.windows_by_round is None:
                 self.windows_by_round = self.windows(
@@ -165,7 +159,6 @@ class NativeProfiles:
                     owner.description["instance_count"],
                 )
             else:
-
                 # The preceding request drained and flushed its KV. This replay owns fresh ingress and group receipts.
                 owner.window = ObservationWindow(owner.directory, owner.description)
 
@@ -173,7 +166,6 @@ class NativeProfiles:
             owner.selected = owner.parallel["rank"] in window.observed
             self.protocol_root = window.protocol_directory(owner.directory)
             if window.replay:
-
                 # A later replay can reuse a registration with a different request slot. Keep this window's peer
                 # facts together.
                 owner.kv_pools = self.protocol_root / "kv-pools"
@@ -193,7 +185,6 @@ class NativeProfiles:
             self.protocol.begin()
             owner.window.prepared_phase = "profiler"
         elif request.req_type == ProfileReqType.STOP_PROFILE and result.success:
-
             # Protocol facts cover every participant, including workers represented by another device profile.
             write_json(
                 self.protocol_root / f"rank-{owner.parallel['rank']}.json", self.protocol.document(), replace=False
@@ -273,7 +264,6 @@ class EngineSubmissions:
         self.delivery = [{"clock": "monotonic_raw_ns", "origin_ns": origin_ns, "submissions": records}]
         for index, group in enumerate(groups):
             if index:
-
                 # Worker idle, not client completion, closes a group; both PD instances join before advancing time.
                 await asyncio.to_thread(ObservationWindow.wait, directory, ranks, phase, f"group/{index - 1}")
                 barrier.wait()

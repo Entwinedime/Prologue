@@ -2,12 +2,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <dlfcn.h>
+#include <ctime>
 #include <mutex>
 #include <stdexcept>
-#include <time.h>
-#include <unistd.h>
 #include <unordered_map>
+
+#include <dlfcn.h>
+#include <unistd.h>
 
 namespace {
 
@@ -48,10 +49,14 @@ std::uint64_t timestamp() {
     return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(now.tv_nsec);
 }
 
-template <typename Function> Function native(const char * symbol) {
-
+void * gloo_library() {
     // Python can load Torch locally. Resolve the definition from the loaded provider itself.
     static void * const library = dlopen("libtorch_cpu.so", RTLD_NOW | RTLD_NOLOAD);
+    return library;
+}
+
+template <typename Function> Function native(const char * symbol) {
+    void * const library = gloo_library();
     const auto target = library ? reinterpret_cast<Function>(dlsym(library, symbol)) : nullptr;
     if (!target) {
         std::fprintf(stderr, "Cannot resolve native Gloo symbol %s: %s\n", symbol, dlerror());
@@ -66,7 +71,6 @@ void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) no
     const std::scoped_lock lock(mutex);
     if (!observing.load(std::memory_order_relaxed)) return;
     if (posting.buffer) {
-
         // One Python point-to-point call may claim only one native buffer.
         if (const auto old = pending.find(posting.buffer); old != pending.end() && old->second == posting.ticket) pending.erase(old);
         endpoints.erase(posting.ticket);

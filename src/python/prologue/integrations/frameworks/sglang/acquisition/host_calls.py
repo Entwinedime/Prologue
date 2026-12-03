@@ -318,7 +318,6 @@ class PdNotificationSamples:
     ) -> JsonObject:
         bounds = None
         if prerequisites and None not in prerequisites:
-
             # Both operands are observed on the same RAW clock. Subtract only the service after the latest cause.
             low = max(0, completion[0] - max(upper for _, upper in prerequisites))
             high = completion[1] - max(lower for lower, _ in prerequisites)

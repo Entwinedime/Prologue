@@ -1,7 +1,6 @@
 #include "core/serving/execution/communication.hpp"
 
 #include <algorithm>
-#include <set>
 #include <stdexcept>
 #include <tuple>
 

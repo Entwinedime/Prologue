@@ -36,7 +36,7 @@ class WorkerPeer:
     def __init__(self, connection: Connection) -> None:
         self.connection = connection
 
-    def exchange(self, operation: str, message: Any=None) -> Any:
+    def exchange(self, operation: str, message: Any = None) -> Any:
         self.connection.send((operation, message))
         result = self.connection.recv()
         if isinstance(result, NativeStopped):
@@ -95,7 +95,7 @@ class NativeWorkers:
         return "fork"
 
     @classmethod
-    def run(cls, peer: ControlPeer, kernel_python: Path, *, batch: bool=False) -> None:
+    def run(cls, peer: ControlPeer, kernel_python: Path, *, batch: bool = False) -> None:
         # Overlap the read-only imports with the core's library preparation.
         fork_blocker = cls.preload()
         if not batch:

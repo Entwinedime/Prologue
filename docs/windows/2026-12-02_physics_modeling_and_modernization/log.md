@@ -192,3 +192,18 @@
 - 全仓 5 道隔离容器门禁 100% 全绿：`src/` 0 测试文件 / 0 空目录、98/98 C++ `clang-format`、`ruff py311` + `ruff format`、GCC 13.3 Release/ASan+UBSan/TSan `-Werror` 5/5 CTest、33/33 核心头零 JSON、`ldd` 0 `ssl`/`crypto`、GCC 11.4 探针纯生产 + 独立 `tests/probes` 3 构型 2/2 CTest 0 `/tmp` 泄漏、Py3.12 + Py3.11 全量 36/36 单测与无 `data/` 干净检出、wheel 0 测试文件、三镜像隔离与离线主线/文档链接全部通过。
 
 **结论与交接：** Phase 9 Iter 1 显式提交并推送 `physics-modeling-and-modernization`，立即基于最新 `HEAD` 独立起盘 **Phase 9 Iter 2（`iter-2`）**。
+
+## 2026-12-04 — Phase 9 Iteration 2 收官（PASS，首轮收敛）：跨语言词表单源闭环、接口收窄、C++23/探针提纯与全局呼吸感清零
+
+**范围：** 在 Iter 1 已提交基线 `85f1884` 上独立起盘并完成 **Phase 9 Iter 2（`iter-2`）** 全仓四层深度代码质量优化（125 文件修改，`+820 / -1,011`，净 `-191` 行；Impl 仍由原生 `gemini-4-carbon-high` 执行；详见 [phase9/iter-2/plan.md](phase9/iter-2/plan.md) 与 [phase9/iter-2/reviews/review-r1.md](phase9/iter-2/reviews/review-r1.md)）。
+
+**核心改动与四层提纯总账：**
+- **WP-1（跨语言词表单源真相与公共契约收敛）**：升级 [src/shared/generate_catalog_header.py](../../../src/shared/generate_catalog_header.py) 全部生成 `std::array`（裸 C 数组归零）；删除 `host/performance/catalog.py` ~115 行零生产调用的重复求值器与死类（求值/外推彻底单源归属 C++ `service_model.cpp`，`solver.predict` 供单测 0 ns 校验）；为默认词表加载加 `@cache`；消除 `primitive_recipes.py` `_PAYLOAD_AXES` 副本与 `fitting.py` 3 处 `schema_version == 2` 魔数，并修复 `merge_fitted_costs` 保留历史 `primitive_sources`；在 `common/workload.py` 统一 `is_nonnegative_int64`、提炼 `AscendTrace.active_owner`（5 处复用）与 `trace_store._host_clock`，将 8 个非 control 模块 14 处标准文件 `json.loads` 统一改走 `read_json`。
+- **WP-2/WP-3（全仓死符号清理、头文件收窄与 C++23/探针热路径提纯）**：删除 `CpuMessages::priming_`、`KvPool::request_capacity_`、6 处零引用 `NativeSymbols`、`contracts.py` 死重导出与 `platform_runtime()`、`NativeCalls.closing`、`LocalSchedulerBatch` 死参数 `phase`；私有化 5 个 `*_io.hpp` 共 16 个零外部调用辅助函数，清零 28 条未用标准头并纠偏 18+1 个文件 `#include` 分组倒置，`performance_io.hpp` 收紧至 `<nlohmann/json_fwd.hpp>`（引擎 42/42 + 探针 2/2 头文件独立 `-Werror` 自包含）；生产 C++ 除 `json_io.cpp` 外 8 处 `Json::parse` 全部统一走 `parse_json`、12 处零拷贝 `get_ref`、11 处 C++23 Ranges、`templates_io.cpp` 切 `std::optional`、`Publication::encode` 内联模板化；GCC 11.4 探针 `native_calls.cpp`（`std::array<char, 128>` + 单次 `string_view`）与 `gloo_timing.cpp`（`gloo_library()`）热路径净化。
+- **WP-4/WP-5（多阶段长函数解耦、单测润色与全局风格收口）**：按自然业务阶段清晰拆解 5 个长 Python 函数与 `coarsen.cpp::apply`（`rewrite_evidence`）；润色 `tests/engine/test_support.hpp` 并新增 2 项回归快测；全仓块首多余空行接注释清零（Python `89→0`、C++ 非 `namespace` `35→0`）、PEP 8 E252 清零（`86→0`）、全仓 `MaxNB <= 28`（`src/engine 33→28`），同步 `docs/design/development.md` 与 `README.md` 命令口径。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p9-i2-plan-a` || `p9-i2-plan-b` → `p9-i2-plan-merge`）→ 原生 `gemini-4-carbon-high`（`p9-i2-impl-r1`）首轮实施 → 双独立 Gemini 审查与仲裁（[review-r1.md](phase9/iter-2/reviews/review-r1.md)）**连续第二轮首轮一致裁决 PASS**（0 Must Fix，所有 `.a.md`/`.b.md` 草稿均已清除）；
+- 全仓 Gate 1–5 隔离容器复核 100% 全绿：GCC 13.3 Release/ASan+UBSan/TSan `-Werror` 5/5 CTest、42/42 引擎头 + 2/2 探针头独立 `-Werror`、33/33 核心头零 JSON、GCC 11.4 探针全矩阵 2/2 CTest、`clang-format 18`（98/98）、`ruff py311`、Py3.12 + Py3.11 互补 38/38 单测、离线 wheel、三镜像隔离与全部静态门禁全通。
+
+**结论与交接：** Phase 9 Iter 2 显式提交并推送 `physics-modeling-and-modernization`，立即基于最新 `HEAD` 独立起盘 **Phase 9 Iter 3（`iter-3`，终审收官轮）**。

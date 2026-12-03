@@ -1,7 +1,5 @@
 #include "core/graph/projection.hpp"
 
-#include "core/graph/dependency_order.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <limits>
@@ -10,6 +8,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "core/graph/dependency_order.hpp"
 
 namespace prologue {
 namespace {
@@ -187,6 +187,7 @@ void mark_boundary_cuts(CoarsenContext & context) {
         if (kind == ResourceKind::Stream) add_stream(context.visibility[thread].streams, other);
         if (kind == ResourceKind::Service) context.visibility[thread].service = true;
     };
+
     for (const auto & edge : graph.edges) {
         const auto source = edge.source;
         const auto target = edge.target;
@@ -415,6 +416,47 @@ std::vector<Burst> find_bursts(const CoarseGraph & graph, bool submission) {
     return collect_bursts(context);
 }
 
+void rewrite_evidence(ProjectionEvidence & evidence, const CoarseGraph & graph, const std::vector<Burst> & bursts, const std::vector<bool> & removed,
+                      const std::vector<std::size_t> & event_ids, const std::vector<std::size_t> & work_ids) {
+    for (auto & burst : evidence.work_bursts) burst.work = work_ids[burst.work];
+    for (auto & folded : evidence.folded_events) {
+        folded.work = work_ids[folded.work];
+        folded.head_event = event_ids[folded.head_event];
+        folded.tail_event = event_ids[folded.tail_event];
+    }
+
+    for (const auto & burst : bursts) {
+        ProjectionWorkBurst record{ work_ids[burst.work.front()], {} };
+        for (const auto original : burst.work) {
+            const auto & piece = graph.work[original];
+            record.spans.push_back({ evidence.work_spans[original], evidence.events[piece.start].order, evidence.events[piece.finish].order });
+        }
+        for (const auto event : burst.interior) {
+            const auto & anchor = evidence.events[event];
+            evidence.folded_events.push_back({
+                { anchor.span, anchor.order },
+                record.work,
+                event_ids[burst.head],
+                event_ids[burst.tail]
+            });
+        }
+        evidence.work_bursts.push_back(std::move(record));
+    }
+
+    std::vector<ProjectionEventEvidence> retained_events;
+    retained_events.reserve(evidence.events.size());
+    for (std::size_t i = 0; i < removed.size(); ++i) {
+        if (!removed[i]) retained_events.push_back(evidence.events[i]);
+    }
+    std::vector<std::size_t> retained_work;
+    retained_work.reserve(work_ids.size());
+    for (std::size_t i = 0; i < work_ids.size(); ++i) {
+        if (work_ids[i] != absent) retained_work.push_back(evidence.work_spans[i]);
+    }
+    evidence.events = std::move(retained_events);
+    evidence.work_spans = std::move(retained_work);
+}
+
 void apply(CoarseGraph & graph, ProjectionEvidence * evidence, const std::vector<Burst> & bursts) {
     if (bursts.empty()) return;
     const auto count = graph.events.size();
@@ -474,7 +516,8 @@ void apply(CoarseGraph & graph, ProjectionEvidence * evidence, const std::vector
         else if (!removed[edge.source] && !removed[edge.target]) { edges.push_back({ event_ids[edge.source], event_ids[edge.target], edge.kind }); }
     }
     std::ranges::sort(edges);
-    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    const auto duplicates = std::ranges::unique(edges);
+    edges.erase(duplicates.begin(), duplicates.end());
 
     for (auto & scope : graph.scopes) {
         for (auto & port : scope.ports) {
@@ -491,44 +534,8 @@ void apply(CoarseGraph & graph, ProjectionEvidence * evidence, const std::vector
             access.finish = event_ids[access.finish];
         }
     }
-    if (evidence) {
-        for (auto & burst : evidence->work_bursts) burst.work = work_ids[burst.work];
-        for (auto & folded : evidence->folded_events) {
-            folded.work = work_ids[folded.work];
-            folded.head_event = event_ids[folded.head_event];
-            folded.tail_event = event_ids[folded.tail_event];
-        }
-        for (const auto & burst : bursts) {
-            ProjectionWorkBurst record{ work_ids[burst.work.front()], {} };
-            for (const auto original : burst.work) {
-                const auto & piece = graph.work[original];
-                record.spans.push_back({ evidence->work_spans[original], evidence->events[piece.start].order, evidence->events[piece.finish].order });
-            }
 
-            for (const auto event : burst.interior) {
-                const auto & anchor = evidence->events[event];
-                evidence->folded_events.push_back({
-                    { anchor.span, anchor.order },
-                    record.work,
-                    event_ids[burst.head],
-                    event_ids[burst.tail]
-                });
-            }
-            evidence->work_bursts.push_back(std::move(record));
-        }
-        std::vector<ProjectionEventEvidence> retained_events;
-        retained_events.reserve(events.size());
-        for (std::size_t i = 0; i < count; ++i) {
-            if (!removed[i]) retained_events.push_back(evidence->events[i]);
-        }
-        std::vector<std::size_t> retained_work;
-        retained_work.reserve(work.size());
-        for (std::size_t i = 0; i < work_ids.size(); ++i) {
-            if (work_ids[i] != absent) retained_work.push_back(evidence->work_spans[i]);
-        }
-        evidence->events = std::move(retained_events);
-        evidence->work_spans = std::move(retained_work);
-    }
+    if (evidence) rewrite_evidence(*evidence, graph, bursts, removed, event_ids, work_ids);
     graph.events = std::move(events);
     graph.work = std::move(work);
     graph.edges = std::move(edges);

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from prologue.common.cost import cost_identity
 from prologue.common.io import content_id, read_json, write_json
-from prologue.host.performance.fitting import FittedCosts, _primitive_origins, cost_asset
+from prologue.host.performance.fitting import FittedCosts, cost_asset, primitive_origins
 
 
 def asset_path(directory: Path, name: str | Path) -> Path:
@@ -278,7 +278,7 @@ class LibraryRelease:
         coverage = [{"domain": domain["domain"], **_cost_summary(domain["models"])} for domain in costs["domains"]]
         shared = {tier: _cost_summary(models) for tier, models in costs["shared_models"].items()}
         recordings = {origin for origins in costs["sample_recordings"] for origin in origins}
-        for row in _primitive_origins(costs):
+        for row in primitive_origins(costs):
             if origin := row["provenance"].get("native_recording"):
                 recordings.add(origin)
 

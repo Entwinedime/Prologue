@@ -139,7 +139,6 @@ class CapturedCall:
             and (port["tensor"]["storage"], port["tensor"]["version"]) == (tensor["storage"], tensor["version"])
             for port in self.record["ports"]
         ):
-
             # Deferred values need their actual producer; an explicit continuation input already supplies it.
             if tensor["allocation"] != writer:
                 raise ValueError("a deferred mutation needs an explicit input/output boundary at its writer")
