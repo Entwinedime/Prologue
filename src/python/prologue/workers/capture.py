@@ -1,11 +1,6 @@
-"""Run the capture, interpretation or export command supplied by the native image."""
+"""Run the native SGLang capture worker."""
 
-from prologue.workers.registry import entry
-
-
-def main():
-    entry("observation.entry").main()
-
+from prologue.integrations.frameworks.sglang.observation.entry import main
 
 if __name__ == "__main__":
     main()

@@ -1,15 +1,12 @@
 """Bind a target serving task to matching representative native workers."""
 
-import json
-from dataclasses import asdict
 from functools import cached_property
 
-from prologue.integrations.bindings import platform_domain
-from prologue.integrations.frameworks.sglang.shared.batches import BatchOperands
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     InstanceConfiguration,
     ServingInput,
 )
+from prologue.integrations.frameworks.sglang.shared.lowering import BatchOperands
 
 from .contracts import WorkerDomain
 
@@ -17,9 +14,8 @@ from .contracts import WorkerDomain
 class SGLangTask:
     @property
     def control_command(self):
-        domain = json.dumps(asdict(platform_domain()), separators=(",", ":"))
         return ("python3", "-m", "prologue.workers.control", "--kernel-python",
-                "/opt/prologue/sglang/sgl-kernel/python", "--platform-domain", domain)
+                "/opt/prologue/sglang/sgl-kernel/python")
 
     def execution_domains(self):
         return (WorkerDomain.execution_domain(w["environment"]) for i in self.instances for w in i["participants"])

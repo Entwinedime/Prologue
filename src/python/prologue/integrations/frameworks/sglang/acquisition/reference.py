@@ -2,16 +2,15 @@
 
 
 from prologue.integrations.frameworks.sglang.shared.configuration import CaptureInput, ServingInput
-from prologue.integrations.frameworks.sglang.shared.kv_layout import KvBufferAddresses, MhaKvLayout
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
-from prologue.integrations.frameworks.sglang.shared.resources import SourceLayout
-from prologue.integrations.runtimes.pytorch.shared import CpuProtocolWork, CpuTransfer
+from prologue.integrations.frameworks.sglang.shared.layouts import KvBufferAddresses, MhaKvLayout
+from prologue.integrations.frameworks.sglang.shared.lowering import SourceLayout
+from prologue.integrations.runtimes.pytorch.protocol import CpuProtocolWork
+from prologue.integrations.runtimes.pytorch.shared import CpuTransfer
 
 capture_input = CaptureInput
 serving_input = ServingInput
 cpu_protocol = CpuProtocolWork
 cpu_transfer = CpuTransfer
-stream_declarations = PipelineABI.stream_declarations
 
 
 def observed_scopes(raw, layouts):

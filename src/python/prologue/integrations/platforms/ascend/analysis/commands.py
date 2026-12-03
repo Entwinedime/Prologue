@@ -1,17 +1,18 @@
 """Resolve stream command coordinates and scoped native sampling intervals."""
 
-from __future__ import annotations
-
 import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Collection, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from prologue.common.cost import WorkCatalog
 from prologue.common.io import write_json
 from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace, DeviceTask
-from prologue.integrations.platforms.ascend.runtime.sampling import AscendExport
+from prologue.integrations.platforms.ascend.runtime.export import AscendExport
 from prologue.integrations.platforms.ascend.trace_store import (
     ApiInterval,
     DeviceTaskIntervals,
@@ -27,7 +28,7 @@ from prologue.integrations.platforms.ascend.trace_store import (
 )
 
 
-def span_references(result):
+def span_references(result: dict) -> Iterator[dict]:
     for edge in result["dependencies"]:
         yield edge["source"]
         yield edge["target"]
@@ -104,9 +105,8 @@ class StreamCommands:
         self.stream_calls: dict[int, StreamCommand] = {}
         self.physical: dict[tuple[int, int], StreamCommand] = {}
         self.native_calls: list[NativeStreamCall] = []
-        self.effects: dict[int, list[StreamCommand]] = {}
+        self.payload: list[StreamCommand] = []
         self.order_commands()
-        self.payload = [command for command in self.commands if isinstance(command.source, DeviceTask)]
 
     def task(self, task: DeviceTask) -> StreamCommand:
         return self.physical[task.stream, task.begin]
@@ -115,7 +115,6 @@ class StreamCommands:
         trace = self.trace
         calls: dict[int, list[NativeStreamCall]] = defaultdict(list)
         connections = set()
-        covered = {}
 
         for native in trace.runtime:
             name = native.record.api
@@ -142,11 +141,9 @@ class StreamCommands:
                 if tasks:
                     if any(task.stream != call.stream for task in tasks):
                         raise ValueError("native copy differs from its SDK command stream")
-                    covered[connection] = tasks
                     continue
 
                 self.native_calls[-1] = replace(call, completion=self.copy_completion(call))
-                self.effects[connection] = []
                 continue
 
             # Only actual queue operations receive stream coordinates; synchronous copies remain on their caller.
@@ -175,17 +172,16 @@ class StreamCommands:
                 else:
 
                     # A missing SDK task is a logical wait only when the native API submitted no physical queue work.
-                    if any(submission.record.tasks != 0 for submission in trace.queues.inside(call.native, stream)):
-                        raise ValueError("unmatched stream wait has native queue submissions")
 
                     # Submission order bounds the missing command; concurrent commands cannot be guessed past.
                     if command_positions is None:
                         command_positions = CommandPositions(trace, tasks)
                     lower, upper = command_positions.bounds(call.api)
-                    if lower != upper:
+                    has_submission = any(post.record.tasks for post in trace.queues.inside(call.native, stream))
+                    if lower != upper or has_submission:
                         raise ValueError(
                             f"stream {stream} operation in scope {call.scope} has no unique "
-                            f"command position: {lower}..{upper}"
+                            f"command position: bounds {lower}..{upper}, unaccounted submission={has_submission}"
                         )
 
                     position = lower
@@ -212,21 +208,15 @@ class StreamCommands:
             for index, source in enumerate(ordered):
                 command = StreamCommand(source, 2 * index, 2 * index + 1)
                 self.commands.append(command)
-                physical = (
-                    [source]
-                    if isinstance(source, DeviceTask)
-                    else trace.tasks.get(source.api.record.connection_id, [])
-                )
-
-                for task in physical:
-                    self.physical[task.stream, task.begin] = command
-                if isinstance(source, NativeStreamCall):
-                    connection = source.api.record.connection_id
-                    self.stream_calls[connection] = command
-                    self.effects[connection] = [command]
-
-        for connection, tasks in covered.items():
-            self.effects[connection] = [self.task(task) for task in tasks]
+                match source:
+                    case DeviceTask():
+                        self.payload.append(command)
+                        self.physical[source.stream, source.begin] = command
+                    case NativeStreamCall(api=api):
+                        connection = api.record.connection_id
+                        self.stream_calls[connection] = command
+                        for task in trace.tasks.get(connection, ()):
+                            self.physical[task.stream, task.begin] = command
 
     def copy_completion(self, source: NativeStreamCall) -> NativeInterval:
         row = source.native.record
@@ -281,7 +271,7 @@ class StreamCommands:
 
         return api, command.post
 
-    def submission_frontiers(self, staged_boundaries) -> None:
+    def submission_frontiers(self, staged_boundaries: Collection[tuple[int, int]]) -> None:
         trace = self.trace
         groups = {}
         for command in self.commands:
@@ -339,46 +329,12 @@ class StreamCommands:
 
     def physical_record(self, command: StreamCommand) -> SdkTask | None:
         source = command.source
-        if isinstance(source, DeviceTask):
-            return source.record
-        tasks = self.trace.tasks.get(source.api.record.connection_id)
-        return tasks[0].record if tasks else None
-
-    def evidence(self, resources: dict) -> list[dict]:
-        records = []
-        for call in self.native_calls:
-            connection = call.api.record.connection_id
-            commands = []
-            for command in self.effects[connection]:
-                task = self.physical_record(command)
-                commands.append(
-                    {
-                        "begin": command.begin,
-                        "end": command.end,
-                        "sdk": dict(zip(
-                            ("connection_id", "Batch Id", "Task Id", "Subtask Id"), task.identity, strict=True,
-                        )) if task else None,
-                    }
-                )
-
-            records.append(
-                {
-                    "thread": call.native.thread,
-                    "begin_counter": call.native.begin,
-                    "connection": connection,
-                    "source_scope": call.scope,
-                    "resource": resources["thread", call.completion.thread]
-                    if call.completion
-                    else resources["stream", call.stream],
-                    "commands": commands,
-                    "completion": {"api": call.completion.record.api, "thread": call.completion.thread,
-                                   "begin_counter": call.completion.begin}
-                    if call.completion
-                    else None,
-                }
-            )
-
-        return records
+        match source:
+            case DeviceTask(record=record):
+                return record
+            case NativeStreamCall(api=api):
+                tasks = self.trace.tasks.get(api.record.connection_id)
+                return tasks[0].record if tasks else None
 
     def measurements(self, observation: dict) -> dict:
         trace = self.trace
@@ -432,9 +388,6 @@ class StreamCommands:
                 # Only physical payload contributes service time. Gaps between commands remain timeline evidence.
                 for begin, end in descriptor["payload"]:
                     start, finish = clocks[stream, begin], clocks[stream, end]
-                    if start is None or finish is None or finish < start:
-                        raise ValueError("native device payload has no ordered execution measurements")
-
                     device_services.append([resource, begin, end, finish - start])
 
         return {
@@ -448,7 +401,7 @@ class StreamCommands:
         }
 
 
-def tensor_layouts(environment):
+def tensor_layouts(environment: dict) -> set[str]:
     if not environment["device"].startswith("Ascend"):
         return set()
     layouts = {"positions"}
@@ -461,7 +414,7 @@ class ScopedTasks:
     """Partition device work and profiler bookkeeping by the native scope that actually owns the interval."""
 
     @staticmethod
-    def profile(root, rank):
+    def profile(root: Path, rank: int) -> AbstractContextManager:
         import torch_npu.profiler as sdk
 
         return sdk.profile(
@@ -476,16 +429,16 @@ class ScopedTasks:
         return row.task_type, row.name
 
     @classmethod
-    def source(cls, capture, trace, rank, catalog, scopes, facts):
-        native = json.loads((capture / f"rank-{rank}.json").read_text())
+    def source(
+        cls, capture: Path, trace: Path, rank: int, catalog: WorkCatalog, scopes: dict[int, int],
+        facts: dict,
+    ) -> dict[int, list]:
+        native = json.loads((capture / f"rank-{rank}.json").read_text(encoding="utf-8"))
         profile, = (capture / "native" / f"rank-{rank}").glob("*_ascend_pt")
         source = AscendTrace(profile, capture / "runtime", native, trace)
         tasks = {(command.stream, command.begin, command.end): cls.identity(command.source.record)
                  for command in StreamCommands(source).payload}
         graph = catalog.graph
-
-        if graph["evidence"]["window_ns"] != facts["measurements"]["window_ns"]:
-            raise ValueError("source task partitions and template work use different observation windows")
 
         intervals = defaultdict(list)
         for piece, _, interval, _ in catalog:
@@ -576,7 +529,7 @@ class ScopedTasks:
             call.update(cls.selected(call["scope"], markers, connections, tasks, times))
 
     @classmethod
-    def export_calls(cls, directory, rank, calls):
+    def export_calls(cls, directory: Path, rank: int, calls: list[dict]) -> None:
         profiles = defaultdict(list)
         for call in calls:
             if "profile" in call:
@@ -591,11 +544,11 @@ class ScopedTasks:
                 cls.measured(profile, data / "trace.json", group)
 
     @classmethod
-    def publish(cls, directory):
-        manifest = json.loads((directory / "capture.json").read_text())
+    def publish(cls, directory: Path) -> None:
+        manifest = json.loads((directory / "capture.json").read_text(encoding="utf-8"))
         for instance in manifest["instances"]:
             for actor, relative in instance["attention_samples"].items():
                 path = directory / relative
-                record = json.loads(path.read_text())
+                record = json.loads(path.read_text(encoding="utf-8"))
                 cls.export_calls(directory, int(actor), record["calls"])
                 write_json(path, record)

@@ -1,28 +1,32 @@
 """Expose core-owned slots, pages and cache state to the native scheduler and model runner."""
 
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import cache
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import torch
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmissions
-from prologue.integrations.frameworks.sglang.shared.kv_layout import MhaKvLayout
+from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
 from prologue.integrations.frameworks.sglang.shared.resources import PoolCoordinates
 from prologue.integrations.frameworks.sglang.shared.selection import AllocationABI
 
-BaseTokenToKVPoolAllocator = resolve(symbols().base_token_to_kv_pool_allocator)
+if TYPE_CHECKING:
+    from .workers import WorkerPeer
 
 
 class AllocationDemand:
     def __init__(self) -> None:
         for method, hook in (("alloc_for_extend", self.for_extend), ("alloc_for_decode", self.for_decode)):
-            HookTable.around(symbols().common + "." + method, hook)
-        HookTable.around(symbols().pre_alloc, self.preallocate)
+            HookTable.around(SYMBOLS.common + "." + method, hook)
+        HookTable.around(SYMBOLS.pre_alloc, self.preallocate)
 
     @staticmethod
     @contextmanager
-    def demand(allocator, requests, tokens):
+    def demand(allocator: Any, requests: Sequence[Any], tokens: Sequence[int]) -> Iterator[None]:
         allocator.demand = [
             {"request": RequestSubmissions.index(req.rid), "tokens": count}
             for req, count in zip(requests, tokens, strict=True)
@@ -32,15 +36,18 @@ class AllocationDemand:
         finally:
             allocator.demand = None
 
-    def for_extend(self, original, batch):
+    def for_extend(self, original: Callable[..., Any], batch: Any) -> Any:
         with self.demand(batch.token_to_kv_pool_allocator, batch.reqs, batch.extend_lens):
             return original(batch)
 
-    def for_decode(self, original, batch, token_per_req):
+    def for_decode(self, original: Callable[..., Any], batch: Any, token_per_req: int) -> Any:
         with self.demand(batch.token_to_kv_pool_allocator, batch.reqs, [token_per_req] * len(batch.reqs)):
             return original(batch, token_per_req)
 
-    def preallocate(self, original, queue, req, prefix_indices=None, prefix_len=None, total_prefix_len=None):
+    def preallocate(
+        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None=None,
+        prefix_len: int | None=None, total_prefix_len: int | None=None,
+    ) -> Any:
         prefix_len = 0 if prefix_len is None else prefix_len
         total_prefix_len = prefix_len if total_prefix_len is None else total_prefix_len
         if total_prefix_len != prefix_len:
@@ -62,7 +69,7 @@ class AllocationDemand:
 
 
 class RequestSlots:
-    def __init__(self, peer, size: int, context: int, extra: int) -> None:
+    def __init__(self, peer: "WorkerPeer", size: int, context: int, extra: int) -> None:
         self.peer = peer
         self.prefix_bindings = {}
         self.size = size
@@ -74,14 +81,14 @@ class RequestSlots:
         # This is the native tensor view of core allocation results, not an independent allocator.
         self.req_to_token = torch.zeros((self._alloc_size, context), dtype=torch.int32)
 
-    def available_size(self):
+    def available_size(self) -> int:
         return self.peer.call("capacity", resource="slots")
 
     @property
-    def free_slots(self):
+    def free_slots(self) -> list[int]:
         return [PoolCoordinates.native(slot) for slot in self.peer.call("free_slots")]
 
-    def alloc(self, reqs):
+    def alloc(self, reqs: Sequence[Any]) -> list[int]:
         members = []
         for req in reqs:
             member = {"request": RequestSubmissions.index(req.rid)}
@@ -101,38 +108,38 @@ class RequestSlots:
             req.req_pool_idx = PoolCoordinates.native(binding["slot"])
         return [req.req_pool_idx for req in reqs]
 
-    def write(self, indices, values):
+    def write(self, indices: Any, values: Any) -> None:
         self.req_to_token[indices] = values
 
-    def free(self, req):
+    def free(self, req: Any) -> None:
         self.peer.call("release_request", request=RequestSubmissions.index(req.rid))
         req.req_pool_idx = None
 
 
 class StateSlots:
-    def __init__(self, size, *, peer, field):
+    def __init__(self, size: int, *, peer: "WorkerPeer", field: str) -> None:
         self.peer, self.field = peer, field
         self.size = size
         self.call("declare", capacity=size)
 
-    def call(self, operation, **values):
+    def call(self, operation: str, **values: Any) -> Any:
         return self.peer.call("state_slots", field=self.field, operation=operation, **values)
 
-    def available_size(self):
+    def available_size(self) -> int:
         return self.call("available")
 
-    def alloc(self):
+    def alloc(self) -> int | None:
         return self.call("allocate")
 
-    def bind(self, request, slot):
+    def bind(self, request: Any, slot: int) -> None:
         self.call("bind", request=RequestSubmissions.index(request.rid), slot=slot)
 
-    def free(self, slot):
+    def free(self, slot: int) -> None:
         self.call("release", slot=slot)
 
 
 class KvStorage:
-    def __init__(self, size: int, page_size: int, layout) -> None:
+    def __init__(self, size: int, page_size: int, layout: dict | None) -> None:
         self.size = size
         self.page_size = page_size
         self.buffers = None
@@ -142,23 +149,20 @@ class KvStorage:
             self.head_num = descriptor.head_num
             self.buffers = descriptor.buffers(size, page_size)
 
-    def get_contiguous_buf_infos(self):
-        if self.buffers is None:
-            raise ValueError("PD requires an observed KV buffer layout")
+    def get_contiguous_buf_infos(self) -> tuple[list[int], list[int], list[int]]:
         return self.buffers.native_infos()
 
-    def maybe_get_custom_mem_pool(self):
+    def maybe_get_custom_mem_pool(self) -> None:
         return None
 
 
 class PageAllocator:
 
-    # Grouping is native control logic; only the final ownership change is delegated to the core.
-    free_group_begin = BaseTokenToKVPoolAllocator.free_group_begin
-    free_group_end = BaseTokenToKVPoolAllocator.free_group_end
-
-    def __init__(self, peer, size: int, page_size: int, layout, implementation: str) -> None:
+    def __init__(self, peer: "WorkerPeer", size: int, page_size: int, layout: dict | None, implementation: str) -> None:
         self.peer = peer
+        base = resolve(SYMBOLS.base_token_to_kv_pool_allocator)
+        self.free_group_begin = base.free_group_begin.__get__(self)
+        self.free_group_end = base.free_group_end.__get__(self)
         self._prologue_allocation = AllocationABI(implementation)
         self.size = size
         self.page_size = page_size
@@ -168,43 +172,42 @@ class PageAllocator:
         self.free_group = []
         self.demand = None
 
-    def available_size(self):
+    def available_size(self) -> int:
         return self.peer.call("capacity", resource="pages") * self.page_size
 
-    def get_kvcache(self):
+    def get_kvcache(self) -> KvStorage:
         return self.storage
 
-    def reserve(self):
+    def reserve(self) -> list[dict]:
         allocation = self.peer.call("allocate", members=self.demand)
         if allocation["ordering"] is not None:
             self.merge_and_sort_free(allocation["ordering"])
         return allocation["members"]
 
-    def merge_and_sort_free(self, ordering):
-
+    def merge_and_sort_free(self, ordering: dict[str, int]) -> None:
         # The core already ordered the pages; ResourceCalls exposes this native operation's execution graph.
         return None
 
-    def allocate(self, dtype):
+    def allocate(self, dtype: torch.dtype) -> torch.Tensor:
         return self.indices(self.reserve(), dtype)
 
-    def indices(self, bindings, dtype):
-
+    def indices(self, bindings: Sequence[dict], dtype: torch.dtype) -> torch.Tensor:
         # SGLang reserves physical page zero; the core uses zero-based page identities.
         indices = [index + self.page_size for binding in bindings for index in binding["indices"]]
         return torch.tensor(indices, dtype=dtype)
 
-    def page_indices(self, pages):
+    def page_indices(self, pages: Sequence[int]) -> torch.Tensor:
         starts = PoolCoordinates.native(torch.tensor(pages, dtype=torch.int64)) * self.page_size
         return (starts[:, None] + torch.arange(self.page_size, dtype=torch.int64)).flatten()
 
-    def alloc(self, need_size):
+    def alloc(self, need_size: int) -> torch.Tensor:
         return self.allocate(torch.int64)
 
     def alloc_extend(
-        self, prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc, extend_num_tokens, num_new_pages=None
-    ):
-        alloc_extend_naive = resolve(symbols().alloc_extend_naive)
+        self, prefix_lens: torch.Tensor, prefix_lens_cpu: Any, seq_lens: torch.Tensor, seq_lens_cpu: Any,
+        last_loc: torch.Tensor, extend_num_tokens: int, num_new_pages: int | None=None,
+    ) -> torch.Tensor:
+        alloc_extend_naive = resolve(SYMBOLS.alloc_extend_naive)
 
         # The declared allocator returns int32 from its paged entry points, unlike alloc().
         bindings = self.reserve()
@@ -218,10 +221,10 @@ class PageAllocator:
 
         return result
 
-    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc):
+    def alloc_decode(self, seq_lens: torch.Tensor, seq_lens_cpu: Any, last_loc: torch.Tensor) -> torch.Tensor:
         return self.allocate(torch.int32)
 
-    def free(self, indices):
+    def free(self, indices: torch.Tensor) -> tuple[bool, int] | None:
         if indices.numel() == 0:
             return
         if not self.is_not_in_free_group:
@@ -232,41 +235,15 @@ class PageAllocator:
         return destination_empty, len(pages)
 
 
-DecLockRefResult = resolve(symbols().dec_lock_ref_result)
-EvictResult = resolve(symbols().evict_result)
-IncLockRefResult = resolve(symbols().inc_lock_ref_result)
-InsertResult = resolve(symbols().insert_result)
-MatchResult = resolve(symbols().match_result)
-RadixCache = resolve(symbols().radix_cache)
-default_radix_cache_factory = resolve(symbols().default_radix_cache_factory)
-
-
-class PrefixCache(RadixCache):
-    @staticmethod
-    def build(context, *, expected):
-
+class PrefixCache:
+    @classmethod
+    def build(cls, context: Any) -> Any:
         # Native chunk-only storage retains its request bookkeeping and never builds a content index.
         if context.disable_radix_cache and context.effective_chunked_prefill_size is not None:
-            cache = default_radix_cache_factory(context)
-            native_type = type(cache)
-        else:
-            cache = PrefixCache(context.params)
-            native_type = RadixCache
+            return resolve(SYMBOLS.default_radix_cache_factory)(context)
+        return cls(context.params)
 
-        # The resource view replaces RadixCache storage, not the source implementation or policy.
-        actual = {
-            "type": f"{native_type.__module__}.{native_type.__qualname__}",
-            "disabled": context.disable_radix_cache,
-            "eviction_policy": context.params.eviction_policy.lower(),
-        }
-
-        if actual != expected:
-            raise ValueError(f"native control cache differs from template implementation: {actual} != {expected}")
-        return cache
-
-    def __init__(self, params) -> None:
-        if params.is_eagle or params.eviction_policy != "lru":
-            raise ValueError("core prefix resources require ordinary token keys and LRU eviction")
+    def __init__(self, params: Any) -> None:
         self.disable = params.disable
         self.req_to_token_pool = params.req_to_token_pool
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
@@ -279,19 +256,17 @@ class PrefixCache(RadixCache):
         # Native request methods remain inherited; no native tree, allocator or eviction state is created.
         self.root_node = 0
         self._reset_session_radix_state()
-        self._empty_match_result = MatchResult(torch.empty(0, dtype=torch.int64), 0, 0, 0)
+        self.match_result = resolve(SYMBOLS.match_result)
+        self._empty_match_result = self.match_result(torch.empty(0, dtype=torch.int64), 0, 0, 0)
 
-    def reset(self):
-
+    def reset(self) -> NoReturn:
         # Each simulation starts with its own resource pool; native flush must not create a second tree.
         raise NotImplementedError("reset prefix state by starting a new simulation resource pool")
 
-    def key_tokens(self, key):
-        if key.extra_key is not None:
-            raise ValueError("request cache namespaces are outside the declared workload content contract")
+    def key_tokens(self, key: Any) -> list[int]:
         return list(key.page_aligned(self.page_size).raw_token_ids())
 
-    def match_prefix(self, params):
+    def match_prefix(self, params: Any) -> Any:
         if self.disable:
             return self._empty_match_result
         result = self.peer.call("prefix", operation="match", tokens=self.key_tokens(params.key))
@@ -300,29 +275,31 @@ class PrefixCache(RadixCache):
         # The core supplies the current binding, including splits; no mirrored native tree is maintained.
         indices = self.token_to_kv_pool_allocator.page_indices(result["pages"])
         node = result["node"]
-        return MatchResult(indices, node, node, node)
+        return self.match_result(indices, node, node, node)
 
-    def insert(self, params):
+    def insert(self, params: Any) -> Any:
+        result_type = resolve(SYMBOLS.insert_result)
         if self.disable:
-            return InsertResult(prefix_len=0)
+            return result_type(prefix_len=0)
         tokens = self.key_tokens(params.key)
         indices = params.value[: len(tokens)]
         pages = PoolCoordinates.page(indices[:: self.page_size], self.page_size).tolist()
         result = self.peer.call("prefix", operation="insert", tokens=tokens, pages=pages)
         self.record_split(*result["split"])
-        return InsertResult(prefix_len=result["existing_tokens"], last_device_node=result["node"])
+        return result_type(prefix_len=result["existing_tokens"], last_device_node=result["node"])
 
-    def inc_lock_ref(self, node):
+    def inc_lock_ref(self, node: int) -> Any:
         delta = 0 if self.disable else self.peer.call("prefix", operation="lock", node=node, acquire=True)
-        return IncLockRefResult(delta=delta)
+        return resolve(SYMBOLS.inc_lock_ref_result)(delta=delta)
 
-    def dec_lock_ref(self, node, params=None):
+    def dec_lock_ref(self, node: int, params: Any=None) -> Any:
         delta = 0 if self.disable else self.peer.call("prefix", operation="lock", node=node, acquire=False)
-        return DecLockRefResult(delta=delta)
+        return resolve(SYMBOLS.dec_lock_ref_result)(delta=delta)
 
-    def evict(self, params):
+    def evict(self, params: Any) -> Any:
+        result_type = resolve(SYMBOLS.evict_result)
         if self.disable:
-            return EvictResult()
+            return result_type()
         evicted = 0
         for pages in self.peer.call("prefix", operation="evict", tokens=params.num_tokens):
 
@@ -330,9 +307,9 @@ class PrefixCache(RadixCache):
             indices = self.token_to_kv_pool_allocator.page_indices(pages)
             self.token_to_kv_pool_allocator.free(indices)
             evicted += indices.numel()
-        return EvictResult(num_tokens_evicted=evicted)
+        return result_type(num_tokens_evicted=evicted)
 
-    def cache_unfinished_req(self, req, chunked=False):
+    def cache_unfinished_req(self, req: Any, chunked: bool=False) -> None:
         super().cache_unfinished_req(req, chunked=chunked)
         if not self.disable:
             self.peer.call(
@@ -342,38 +319,32 @@ class PrefixCache(RadixCache):
                 tokens=len(req.prefix_indices),
             )
 
-    def evictable_size(self):
+    def evictable_size(self) -> int:
         return 0 if self.disable else self.peer.call("capacity", resource="evictable_tokens")
 
-    def protected_size(self):
+    def protected_size(self) -> int:
         return 0 if self.disable else self.peer.call("capacity", resource="protected_tokens")
 
 
-parallel_state = resolve(symbols().parallel_state)
-get_pp_indices = resolve(symbols().get_pp_indices)
-get_attention_tp_group = resolve(symbols().get_attention_tp_group)
-initialize_dp_attention = resolve(symbols().initialize_dp_attention)
-get_req_to_token_extra_context_len = resolve(symbols().get_req_to_token_extra_context_len)
-ModelRunner = resolve(symbols().model_runner)
-MemoryPoolConfig = resolve(symbols().memory_pool_config)
-
-
 class UnexecutedModel(torch.nn.Module):
-    def forward(self, *args, pp_proxy_tensors=None, **kwargs):
+    def forward(self, *args: Any, pp_proxy_tensors: Any=None, **kwargs: Any) -> NoReturn:
         raise RuntimeError("Model execution belongs to the core graph")
 
 
-class MetadataRunner(ModelRunner):
-    def __init__(self, *args, peer, rendezvous: str, kv_layout, allocator: str, **kwargs):
+class MetadataRunner:
+    def __init__(
+        self, *args: Any, peer: "WorkerPeer", rendezvous: str, kv_layout: dict | None, allocator: str,
+        **kwargs: Any,
+    ) -> None:
         self.peer = peer
         self.rendezvous = rendezvous
         self.kv_layout = kv_layout
         self.allocator_implementation = allocator
         super().__init__(*args, **kwargs)
 
-    def load_model(self):
+    def load_model(self) -> None:
         self.model = UnexecutedModel()
-        self.model.start_layer, self.model.end_layer = get_pp_indices(
+        self.model.start_layer, self.model.end_layer = resolve(SYMBOLS.get_pp_indices)(
             self.model_config.num_hidden_layers, self.pp_rank, self.pp_size
         )
         self.dtype = self.model_config.dtype
@@ -381,12 +352,12 @@ class MetadataRunner(ModelRunner):
         self.weight_load_mem_usage = 0
         self.load_config = None
 
-    def init_threads_binding(self):
+    def init_threads_binding(self) -> None:
         torch.set_num_threads(1)
 
-    def init_torch_distributed(self):
-
+    def init_torch_distributed(self) -> int:
         # Native request/control collectives run on CPU; model collectives belong to the simulated graph.
+        parallel_state = resolve(SYMBOLS.parallel_state)
         parallel_state.init_distributed_environment(
             backend="gloo",
             world_size=self.tp_size * self.pp_size,
@@ -399,21 +370,21 @@ class MetadataRunner(ModelRunner):
             pipeline_model_parallel_size=self.pp_size,
             expert_model_parallel_size=self.moe_ep_size,
         )
-        initialize_dp_attention(self.server_args, self.model_config)
+        resolve(SYMBOLS.initialize_dp_attention)(self.server_args, self.model_config)
         self.tp_group = parallel_state.get_tp_group()
         self.pp_group = parallel_state.get_pp_group()
-        self.attention_tp_group = get_attention_tp_group()
+        self.attention_tp_group = resolve(SYMBOLS.get_attention_tp_group)()
 
         return 0
 
-    def _resolve_memory_pool_config(self, pre_model_load_memory):
-        return MemoryPoolConfig(
+    def _resolve_memory_pool_config(self, pre_model_load_memory: int) -> Any:
+        return resolve(SYMBOLS.memory_pool_config)(
             max_total_num_tokens=self.server_args.max_total_tokens,
             max_running_requests=self.server_args.max_running_requests,
         )
 
-    def _init_pools(self):
-        context = self.model_config.context_len + get_req_to_token_extra_context_len(self.server_args)
+    def _init_pools(self) -> None:
+        context = self.model_config.context_len + resolve(SYMBOLS.get_req_to_token_extra_context_len)(self.server_args)
         extra = (
             self.server_args.disaggregation_decode_extra_slots
             if self.server_args.disaggregation_mode == "decode" else 0
@@ -433,17 +404,27 @@ class MetadataRunner(ModelRunner):
         )
         self.token_to_kv_pool = self.token_to_kv_pool_allocator.storage
 
-    def init_shared_mooncake_transfer_engine(self):
-
+    def init_shared_mooncake_transfer_engine(self) -> None:
         # The transfer adapter submits graph work; prediction never opens a physical transport engine.
         self.shared_mooncake_transfer_engine = None
 
-    def init_attention_backends(self):
+    def init_attention_backends(self) -> None:
         self.prefill_attention_backend_str = "torch_native"
         self.decode_attention_backend_str = "torch_native"
 
-    def init_cuda_graphs(self, capture_decode_cuda_graph=True):
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool=True) -> None:
         self.eager_runner = None
         self.prefill_cuda_graph_runner = None
         self.decode_cuda_graph_runner = None
         self.graph_mem_usage = 0
+
+
+@cache
+def resource_types() -> tuple[type[PrefixCache], type[MetadataRunner]]:
+    class CorePrefixCache(PrefixCache, resolve(SYMBOLS.radix_cache)):
+        pass
+
+    class CoreMetadataRunner(MetadataRunner, resolve(SYMBOLS.model_runner)):
+        pass
+
+    return CorePrefixCache, CoreMetadataRunner

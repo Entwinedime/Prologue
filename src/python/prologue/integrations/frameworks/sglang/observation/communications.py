@@ -12,12 +12,12 @@ from typing import Any
 
 import torch.distributed as distributed
 
-from prologue.common.observation import ScopeParameters
-from prologue.integrations.bindings import platform_domain
+from prologue.common.capture import ScopeParameters
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.call_ports import tensor_ports
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
+from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI
+from prologue.integrations.platforms.ascend.spec import ASCEND
 from prologue.integrations.runtimes.pytorch.capture import GatherLayout
 
 
@@ -29,13 +29,13 @@ class CollectiveOperand:
     output: Any | None = None
 
     def implementation(self):
-        communicator = getattr(self.coordinator, symbols().communicator_attribute)
+        communicator = getattr(self.coordinator, SYMBOLS.communicator_attribute)
         if communicator is None or communicator.disabled or not self.tensor.is_contiguous():
             return None
 
         operation = {"dimension": self.gather_dim} if self.gather_dim is not None else {"reduction": "sum"}
         return {
-            "backend": platform_domain().collective_backend,
+            "backend": ASCEND.collective_backend,
             "input_layout": "contiguous", **operation,
         }
 
@@ -138,11 +138,11 @@ class DeviceCollectiveCuts:
             self.enclosing.reset(token)
 
     def install(self, expert_exchange=None) -> None:
-        GroupCoordinator = resolve(symbols().group_coordinator)
+        GroupCoordinator = resolve(SYMBOLS.group_coordinator)
 
         # All calls in this observer share one deployment and native ABI.
-        self.device_type = platform_domain().device_type
-        self.proxy_type = resolve(symbols().pp_proxy_tensors)
+        self.device_type = ASCEND.device_type
+        self.proxy_type = resolve(SYMBOLS.pp_proxy_tensors)
 
         for name in (
             "all_reduce",
@@ -154,7 +154,7 @@ class DeviceCollectiveCuts:
             "all_to_all_single",
             "broadcast",
         ):
-            target = f"{symbols().group_coordinator}.{name}"
+            target = f"{SYMBOLS.group_coordinator}.{name}"
             HookTable.around(target, partial(self.invoke, inspect.signature(getattr(GroupCoordinator, name))))
 
         for name in ("all_gather_into_tensor", "all_gather", "all_reduce", "broadcast"):
@@ -163,7 +163,7 @@ class DeviceCollectiveCuts:
 
         if expert_exchange is not None:
             for name in ("dispatch", "combine"):
-                target = f"{symbols().deep_ep_dispatcher}.{name}"
+                target = f"{SYMBOLS.deep_ep_dispatcher}.{name}"
                 HookTable.around(target, expert_exchange)
 
 
@@ -299,7 +299,7 @@ class NativeCommunications:
             return source, target
 
         # Scheduler metadata and the native expert histogram have a fixed ABI for this domain.
-        if (parent["implementation"] == symbols().mlp_sync_batch_info_all_gather
+        if (parent["implementation"] == SYMBOLS.mlp_sync_batch_info_all_gather
                 or parent.get("communication", {}).get("operation") == "dispatch"):
             return source, target
         return None
@@ -428,7 +428,7 @@ class NativeCommunications:
 
         # SGLang supplies this process group to DeepEP; dispatch/combine include their local preparation and
         # completion waits.
-        group = resolve(symbols().get_tp_group)()
+        group = resolve(SYMBOLS.get_tp_group)()
         implementation = dispatcher._get_impl()
         if implementation.group is not group.device_group:
             raise ValueError("DeepEP dispatcher uses a different native communication group")
@@ -469,4 +469,4 @@ class NativeCommunications:
 
     def install(self) -> None:
         self.cuts.install(self.experts)
-        HookTable.around(symbols().row_parallel_linear_forward, self.row_projection)
+        HookTable.around(SYMBOLS.row_parallel_linear_forward, self.row_projection)

@@ -2,12 +2,15 @@
 
 from collections import Counter, defaultdict
 
+from prologue.common.capture import CapturedWorkers
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
 from prologue.common.io import read_json, read_jsonl, write_json
-from prologue.common.observation import CapturedWorkers, ThreadService
+from prologue.common.timing import ThreadService
 from prologue.host.acquisition.recording import PublishedCapture
-from prologue.integrations.bindings import platform_backend
-from prologue.integrations.runtimes.pytorch.shared import CpuProtocolWork
+from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace
+from prologue.integrations.platforms.ascend.host.alignment import AscendHostAlignment
+from prologue.integrations.platforms.ascend.spec import ASCEND
+from prologue.integrations.runtimes.pytorch.protocol import CpuProtocolWork
 
 from .contracts import SGLangPlacement
 from .host_calls import NativeHostCalls
@@ -224,11 +227,11 @@ class HostCostSamples:
         if queues["clock"] != "monotonic_raw_ns" or queues["unpaired"]:
             raise ValueError("native CPU timing requires paired queue evidence on the RAW clock")
 
-        profile, = (source_root / "native" / f"rank-{rank}").glob(platform_backend().profile_glob)
-        trace = platform_backend().trace(profile, source_root / "runtime", original, trace_path)
+        profile, = (source_root / "native" / f"rank-{rank}").glob(ASCEND.profile_glob)
+        trace = AscendTrace(profile, source_root / "runtime", original, trace_path)
         runtime, activity = (list(read_jsonl(directory / timing[key])) for key in ("runtime", "activity"))
         observer_intervals = queues.get("observer_intervals", ())
-        alignment = platform_backend().host_alignment(trace, original["scopes"], probe["scopes"], queues["commands"],
+        alignment = AscendHostAlignment(trace, original["scopes"], probe["scopes"], queues["commands"],
                                                       runtime, activity, probe["auxiliary_intervals"],
                                                       cold[rank].values(),
                                                       observer_intervals=observer_intervals)

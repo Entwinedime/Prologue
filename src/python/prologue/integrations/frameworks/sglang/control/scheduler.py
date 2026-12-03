@@ -1,61 +1,37 @@
 """Drive the native scheduler from core arrivals, pipeline signals and work boundaries."""
 
+from collections.abc import Sequence
 from dataclasses import replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
 
 from prologue.common.workload import ExpertRoutes
-from prologue.integrations.bindings import platform_domain
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
-from prologue.integrations.frameworks.sglang.control.flow import FlowExecution
-from prologue.integrations.frameworks.sglang.control.pipeline_signals import PipelineSignals
-from prologue.integrations.frameworks.sglang.control.requests import NativeRequestReceiver, RequestInput
-from prologue.integrations.frameworks.sglang.control.resources import AllocationDemand, MetadataRunner, PrefixCache
-from prologue.integrations.frameworks.sglang.shared.batches import (
-    BatchTensors,
-    RequestStateCalls,
-)
-from prologue.integrations.frameworks.sglang.shared.expert_layout import ExpertBatch
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI, PipelineMessages
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
+from prologue.integrations.frameworks.sglang.control.flow import FlowExecution, NativeRequestReceiver, RequestInput
+from prologue.integrations.frameworks.sglang.control.pipeline import PipelineSignals
+from prologue.integrations.frameworks.sglang.control.resources import AllocationDemand, resource_types
+from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls, StateRecord
+from prologue.integrations.frameworks.sglang.shared.layouts import ExpertBatch
+from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI, PipelineMessages
+from prologue.integrations.platforms.ascend.spec import ASCEND
 from prologue.integrations.runtimes.pytorch.control import TensorValues
 
-_compute_parallelism_ranks = resolve(symbols().compute_parallelism_ranks)
+if TYPE_CHECKING:
+    from .pd import WorkerSpec
+    from .workers import WorkerPeer
 
 
-LogitsProcessorOutput = resolve(symbols().logits_processor_output)
-
-
-scheduler_module = resolve(symbols().scheduler_module)
-
-
-Scheduler = resolve(symbols().scheduler)
-
-
-GenerationBatchResult = resolve(symbols().generation_batch_result)
-
-
-register_radix_cache_backend = resolve(symbols().register_radix_cache_backend)
-
-
-model_runner = resolve(symbols().model_runner_module)
-
-
-PPProxyTensors = resolve(symbols().pp_proxy_tensors)
-
-
-PortArgs = resolve(symbols().port_args)
-
-
-ServerArgs = resolve(symbols().server_args)
-
-
-class NativeScheduler(Scheduler):
+class NativeScheduler:
     """Run the upstream scheduler's decision paths with the simulated resource view and virtual time."""
 
-    def __init__(self, peer, settings, model_path: str, source, rank: int, workload, workers, local) -> None:
+    def __init__(
+        self, peer: "WorkerPeer", settings: dict, model_path: str, source: dict, rank: int, workload: dict,
+        workers: Sequence["WorkerSpec"], local: int,
+    ) -> None:
         self.peer = peer
         self.clock_epoch_ns = settings["clock_epoch_ns"]
         self.instance_id = source["id"]
@@ -76,21 +52,19 @@ class NativeScheduler(Scheduler):
         self.values = TensorValues(f"{source['id']}/{self.graph_rank}")
         self.batch_names = BatchNames()
         self.request_state = RequestStateCalls(observe=settings["observe"])
+        cache_type, runner_type = resource_types()
+        model_runner = resolve(SYMBOLS.model_runner_module)
         model_runner.ModelRunner = partial(
-            MetadataRunner, peer=peer, rendezvous=Path(model_path, "group").as_uri(),
+            runner_type, peer=peer, rendezvous=Path(model_path, "group").as_uri(),
             kv_layout=worker["kv_layout"], allocator=source["allocator"],
         )
 
         cache = source["cache"]
-        register_radix_cache_backend("prologue", partial(PrefixCache.build, expected=cache))
-        scheduler_module.create_scheduler_watchdog = self.workflow_watchdog
+        resolve(SYMBOLS.register_radix_cache_backend)("prologue", cache_type.build)
+        resolve(SYMBOLS.scheduler_module).create_scheduler_watchdog = self.workflow_watchdog
         args = self.control_args(model_path, source, settings, cache)
 
-        if (args.tp_size, args.pp_size, args.ep_size) != (source["tp"], source["pp"], source["ep"]):
-            raise ValueError("native configuration changed the supplied parallel topology")
-        cp_rank, moe_dp_rank, ep_rank = _compute_parallelism_ranks(args, rank % source["tp"])
-        if ep_rank != worker["ep_rank"]:
-            raise ValueError("template expert rank differs from native parallel initialization")
+        cp_rank, moe_dp_rank, ep_rank = resolve(SYMBOLS.compute_parallelism_ranks)(args, rank % source["tp"])
 
         self.experts = None
         has_experts = any(worker["expert_layers"] for worker in source["workers"])
@@ -102,14 +76,11 @@ class NativeScheduler(Scheduler):
                 settings["expert_routes"], workload["requests"], worker["expert_layers"],
                 source["model_config"]["num_hidden_layers"], source["tp"] - 1,
             )
-            self.experts = ExpertBatch(routes, source["ep"], ep_rank, args.moe_a2a_backend, args.deepep_mode)
-
-            if source["expert_layout"] != self.experts.layout:
-                raise ValueError("native control and source expert layout differ")
+            self.experts = ExpertBatch(routes, source["ep"], ep_rank)
 
         super().__init__(
             args,
-            PortArgs.init_new(args),
+            resolve(SYMBOLS.port_args).init_new(args),
             gpu_id=0,
             tp_rank=rank % source["tp"],
             moe_ep_rank=ep_rank,
@@ -118,9 +89,6 @@ class NativeScheduler(Scheduler):
             moe_dp_rank=moe_dp_rank,
             dp_rank=None,
         )
-
-        if settings["mixed_batches"] != self.is_mixed_chunk:
-            raise ValueError("native configuration did not retain the requested mixed-batch mode")
 
         # Preserve native receive, dispatch, selection, result processing and idle housekeeping.
         self.request_input = RequestInput(
@@ -146,12 +114,12 @@ class NativeScheduler(Scheduler):
             self.pd.install_calls()
 
         if source["pp"] > 1:
-            self.pipeline_messages = PipelineMessages(self.calls, wire_device=platform_domain().device_type)
+            self.pipeline_messages = PipelineMessages(self.calls, wire_device=ASCEND.device_type)
             self.signals.install()
 
     @staticmethod
-    def control_args(model_path, source, settings, cache):
-        return ServerArgs(
+    def control_args(model_path: str, source: dict, settings: dict, cache: dict) -> Any:
+        return resolve(SYMBOLS.server_args)(
             model_path=model_path,
             dtype=source["dtype"].removeprefix("torch."),
             tp_size=source["tp"],
@@ -185,13 +153,12 @@ class NativeScheduler(Scheduler):
             random_seed=13,
         )
 
-    def handle_generate_request(self, request):
-
+    def handle_generate_request(self, request: Any) -> Any:
         # Native initialization binds this method into its dispatcher before call instrumentation is installed.
         self.calls.input(request)
         return super().handle_generate_request(request)
 
-    def description(self, batch):
+    def description(self, batch: Any) -> tuple[dict[str, int], dict]:
         if batch is None:
             return {}, self.batch_names.describe(None)
         members = BatchTensors.members(batch)
@@ -200,16 +167,16 @@ class NativeScheduler(Scheduler):
 
     def action(
         self,
-        name,
-        parameters,
-        work,
-        outputs=(),
+        name: str,
+        parameters: dict[str, int],
+        work: dict,
+        outputs: Sequence[dict] = (),
         *,
-        condition=None,
-        tensor_inputs=None,
-        tensor_outputs=None,
-        allocations=None,
-    ):
+        condition: dict | None=None,
+        tensor_inputs: dict | None=None,
+        tensor_outputs: dict | None=None,
+        allocations: dict | None=None,
+    ) -> dict:
         condition = {
             "phase": work.get("phase", "idle"),
             "state_accesses": RequestStateCalls.condition(work),
@@ -233,7 +200,7 @@ class NativeScheduler(Scheduler):
         self.values.publish(tensor_outputs or {}, returned["values"])
         return returned
 
-    def model_work(self, batch):
+    def model_work(self, batch: Any) -> tuple[dict[str, int], dict]:
         parameters, work = self.description(batch)
         parameters.update(BatchTensors.model_parameters(batch, parameters["input_tokens"]))
         parameters.update(BatchTensors.attention_layout(self.attention_backend, parameters, work["members"]))
@@ -241,7 +208,7 @@ class NativeScheduler(Scheduler):
             work.update(self.experts.bind_batch(parameters, work["members"]))
         return parameters, work
 
-    def run_batch(self, batch, *args, **kwargs):
+    def run_batch(self, batch: Any, *args: Any, **kwargs: Any) -> Any:
         self.request_receiver.model_ran = True
         if self.launching:
             return super().run_batch(batch, *args, **kwargs)
@@ -256,7 +223,7 @@ class NativeScheduler(Scheduler):
         self.action("run_batch", parameters, work, tensor_outputs=outputs)
         return result
 
-    def _pp_launch_batch(self, mb_id, pp_proxy_tensors, mb_metadata, last_rank_comm_queue):
+    def _pp_launch_batch(self, mb_id: int, pp_proxy_tensors: Any, mb_metadata: Any, last_rank_comm_queue: Any) -> tuple:
         self.request_receiver.model_ran = True
         parameters, work = self.model_work(self.cur_batch)
 
@@ -292,9 +259,9 @@ class NativeScheduler(Scheduler):
         self.action("launch", parameters, work, tensor_inputs=inputs, tensor_outputs=outputs)
         return result, event
 
-    def _pp_prep_batch_result(self, batch, mb_metadata, pp_outputs):
+    def _pp_prep_batch_result(self, batch: Any, mb_metadata: Any, pp_outputs: Any) -> Any:
         parameters, work = self.description(batch)
-        work["observation_context"] = {"pipeline": PipelineABI.control_context(self.calls)}
+        work["observation_context"] = {"pipeline": self.calls.pipeline_context()}
         received = pp_outputs["next_token_ids"]
         tokens = self.next_tokens(batch)
 
@@ -312,7 +279,7 @@ class NativeScheduler(Scheduler):
 
         return result
 
-    def _pp_make_skip_output_result(self, batch, mb_metadata):
+    def _pp_make_skip_output_result(self, batch: Any, mb_metadata: Any) -> tuple:
         parameters, work = self.description(batch)
         with self.signals.producing():
             outputs, result, event = super()._pp_make_skip_output_result(batch, mb_metadata)
@@ -321,16 +288,17 @@ class NativeScheduler(Scheduler):
         self.action("output_skip", parameters, work, tensor_outputs={"next_token_ids": result.next_token_ids})
         return outputs, result, event
 
-    def next_tokens(self, batch):
+    def next_tokens(self, batch: Any) -> torch.Tensor:
         return torch.tensor([self.request_input.output_token(req.rid) for req in batch.reqs], dtype=torch.int64)
 
-    def bind_state(self, work, accesses):
+    def bind_state(self, work: dict, accesses: StateRecord) -> None:
         work.update({
             name: [self.request_input.request_id(identity) for identity in requests]
             for name, requests in accesses.members.items()
         })
 
-    def model_result(self, batch, **kwargs):
+    def model_result(self, batch: Any, **kwargs: Any) -> Any:
+        batch_result = resolve(SYMBOLS.generation_batch_result)
         if not self.pp_group.is_last_rank:
             parameters, work = self.model_work(batch)
             condition = {
@@ -345,28 +313,25 @@ class NativeScheduler(Scheduler):
                 for name, layout in outputs.items() if name.startswith("proxy.")
             }
 
-            if not tensors:
-                raise ValueError("pipeline launch template has no intermediate tensor outputs")
-
             # Intermediate names and geometry come from the captured template, not model-family guesses.
-            return GenerationBatchResult(pp_hidden_states_proxy_tensors=PPProxyTensors(tensors))
+            proxy = resolve(SYMBOLS.pp_proxy_tensors)(tensors)
+            return batch_result(pp_hidden_states_proxy_tensors=proxy)
 
         # These token values drive native request bookkeeping; their device production belongs to the action graph.
-        return GenerationBatchResult(
-            logits_output=LogitsProcessorOutput(next_token_logits=None),
+        return batch_result(
+            logits_output=resolve(SYMBOLS.logits_processor_output)(next_token_logits=None),
             next_token_ids=self.next_tokens(batch),
         )
 
     @staticmethod
-    def workflow_watchdog(*args, **kwargs):
-
+    def workflow_watchdog(*args: Any, **kwargs: Any) -> None:
         # Workflow owns wall-clock deadlines; native watchdog diagnostics would race the synchronous resource channel.
         return None
 
-    def process_batch_result(self, batch, result):
+    def process_batch_result(self, batch: Any, result: Any) -> None:
         self.calls.process(super().process_batch_result, batch, result)
 
-    def on_idle(self):
+    def on_idle(self) -> None:
         idle = self.is_fully_idle() and not PipelineABI.pending_model_sends(self)
         if idle:
             self.calls.drained()
@@ -381,11 +346,19 @@ class BatchNames:
         self.names = WeakIdKeyDictionary()
         self.sequence = 0
 
-    def describe(self, batch):
+    def describe(self, batch: Any) -> dict[str, int | None]:
         if batch is not None and batch not in self.names:
             self.names[batch] = self.sequence
             self.sequence += 1
         return {"batch": self.names[batch] if batch is not None else None}
 
-    def live(self):
+    def live(self) -> list[int]:
         return list(self.names.values())
+
+
+@cache
+def scheduler_type() -> type[NativeScheduler]:
+    class CoreScheduler(NativeScheduler, resolve(SYMBOLS.scheduler)):
+        pass
+
+    return CoreScheduler

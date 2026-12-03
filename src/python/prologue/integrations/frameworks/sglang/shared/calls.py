@@ -1,16 +1,13 @@
 """Segment native work at host reads, pipeline messages and collective boundaries."""
 
-from __future__ import annotations
-
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
 
-
-def native_implementation(original):
+def native_implementation(original: Callable[..., Any]) -> str:
     return getattr(original, "prologue_implementation", None) or f"{original.__module__}.{original.__qualname__}"
 
 
@@ -57,26 +54,25 @@ class CallFrame:
     device_tail: bool = False
 
     @property
-    def terminal(self):
+    def terminal(self) -> bool:
         return self.exit == "call.return"
 
     @property
-    def host_fragment(self):
+    def host_fragment(self) -> bool:
         return self.host_only or self.device_tail and not self.terminal
 
     @property
-    def observed_condition(self):
+    def observed_condition(self) -> dict:
         return self.condition | self.segment_facts
 
     @property
-    def continuation(self):
+    def continuation(self) -> dict:
         return {
             "owner": self.operation, "entry": self.entry, "exit": self.exit,
             "entry_context": self.entry_context, "exit_context": self.exit_context,
         }
 
-    def child(self, work):
-
+    def child(self, work: dict) -> None:
         # Preserve the caller's logical position, not a run-local call counter or resource binding.
         for key in ("observation_context", "preparation"):
             if key in self.work:
@@ -88,35 +84,49 @@ class CallFrame:
 
 
 class CallSegments:
+    def pipeline_context(self) -> dict:
+        scheduler = self.scheduler
+
+        # Fixed native slots identify placement, not polling rounds; absent and empty batches remain distinct.
+        return {
+            "current": None if scheduler.cur_batch is None else self.progress(scheduler.cur_batch.reqs),
+            "slots": [None if batch is None else self.progress(batch.reqs) for batch in scheduler.mbs],
+            "running_slots": [
+                index for index, batch in enumerate(scheduler.running_mbs) if batch is scheduler.running_batch
+            ],
+        }
+
     def __init__(self) -> None:
         self.current = ContextVar("native_call_segments", default=None)
         self.reading = ContextVar("native_state_read", default=None)
         self.communicating = ContextVar("native_cpu_protocol", default=None)
 
     @property
-    def protocol_enabled(self):
+    def protocol_enabled(self) -> bool:
         return self.enabled
 
-    def enclosing(self, frame):
+    def enclosing(self, frame: CallFrame) -> AbstractContextManager:
         return nullcontext()
 
-    def auxiliary(self):
+    def auxiliary(self) -> AbstractContextManager:
         return nullcontext()
 
-    def fragment(self, frame):
+    def fragment(self, frame: CallFrame) -> AbstractContextManager:
         raise NotImplementedError
 
-    def request_id(self, native_id):
+    def request_id(self, native_id: str) -> str:
         raise NotImplementedError
 
-    def read_boundary(self, kind, original, work, condition):
+    def read_boundary(
+        self, kind: str, original: Callable[..., Any], work: dict, condition: dict,
+    ) -> AbstractContextManager[dict]:
         raise NotImplementedError
 
-    def device_collective(self, original, arguments):
+    def device_collective(self, original: Callable[..., Any], arguments: dict) -> Any:
         return original(**arguments)
 
     @contextmanager
-    def read(self, kind, original, work, *, read=None):
+    def read(self, kind: str, original: Callable[..., Any], work: dict, *, read: dict | None=None) -> Iterator[dict]:
         with self.auxiliary():
             work = dict(work)
             work["context"] = {**work["context"], "query": kind}
@@ -135,16 +145,16 @@ class CallSegments:
             finally:
                 self.reading.reset(previous)
 
-    def native_read(self, query, original, *args, **kwargs):
+    def native_read(self, query: dict | None, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return original(*args, **kwargs)
 
-    def clock_sample(self, original, query):
+    def clock_sample(self, original: Callable[[], float], query: dict | None) -> tuple[float, int]:
         value = self.native_read(query, original)
         with self.auxiliary():
             ticks = round(value * 1_000_000_000)
         return value, ticks
 
-    def clock_read(self, original, description):
+    def clock_read(self, original: Callable[..., Any], description: dict) -> float:
         if not self.enabled:
             return self.clock_sample(original, None)[0]
         reading = self.reading.get()
@@ -165,7 +175,7 @@ class CallSegments:
 
         return value
 
-    def work(self, batch, members=None, *, phase="prefill"):
+    def work(self, batch: Any, members: Sequence[dict] | None = None, *, phase: str = "prefill") -> dict:
         work = {} if batch is None else {"context": {"members": self.progress(batch.reqs)}}
         if members is not None:
             work.update(
@@ -174,8 +184,7 @@ class CallSegments:
             )
         return work
 
-    def progress(self, requests):
-
+    def progress(self, requests: Sequence[Any]) -> list[dict]:
         # Logical request progress is comparable across runs; native slots and object handles are not.
         return [
             {
@@ -186,7 +195,7 @@ class CallSegments:
             for req in requests
         ]
 
-    def request_work(self, request, begin=0, end=None):
+    def request_work(self, request: Any, begin: int = 0, end: int | None = None) -> dict:
         end = len(request.origin_input_ids) if end is None else end
         work = self.work(None, [{"id": request.rid, "context_tokens": begin, "new_tokens": end - begin}])
 
@@ -194,7 +203,7 @@ class CallSegments:
         work["context"] = {"request": self.progress((request,))[0]}
         return work
 
-    def scheduler_work(self):
+    def scheduler_work(self) -> dict:
         scheduler = self.scheduler
         queues = {
             "waiting": scheduler.waiting_queue,
@@ -222,11 +231,14 @@ class CallSegments:
         work = self.work(None)
         work["context"] = {name: self.progress(requests) for name, requests in queues.items()}
         if scheduler.ps.pp_size > 1:
-            work["context"]["pipeline"] = PipelineABI.control_context(self)
+            work["context"]["pipeline"] = self.pipeline_context()
 
         return work
 
-    def resume(self, frame, entry="call.enter", context=None, tensor_inputs=None):
+    def resume(
+        self, frame: CallFrame, entry: str="call.enter", context: dict | None=None,
+        tensor_inputs: dict | None=None,
+    ) -> None:
         with self.auxiliary():
             frame.entry = entry
             frame.entry_context = {} if context is None else context
@@ -243,7 +255,9 @@ class CallSegments:
             frame.segment = self.fragment(frame)
             frame.segment.__enter__()
 
-    def suspend(self, frame, boundary, context=None, error=None):
+    def suspend(
+        self, frame: CallFrame, boundary: str, context: dict | None=None, error: BaseException | None=None,
+    ) -> None:
         with self.auxiliary():
             segment, frame.segment = frame.segment, None
             if segment is None:
@@ -256,7 +270,7 @@ class CallSegments:
             )
 
     @contextmanager
-    def separate(self, operation, work):
+    def separate(self, operation: str, work: dict) -> Iterator[None]:
         with self.auxiliary():
             parent = self.current.get()
             context = work.get("context", {})
@@ -278,10 +292,12 @@ class CallSegments:
 
     @contextmanager
     def call(
-        self, operation, original, *, parameters=None, work=None, inputs=None, guards=(),
-        host_only=False, device_tail=False, tensor_inputs=None, tensor_outputs=None, metadata_inputs=None,
-        allocations=None, condition=None, host_inputs=None, local_copies=None, local_upload=None,
-    ):
+        self, operation: str, original: Callable[..., Any], *, parameters: dict[str, int] | None=None,
+        work: dict | None=None, inputs: Any=None, guards: Sequence[list]=(), host_only: bool=False,
+        device_tail: bool=False, tensor_inputs: dict | None=None, tensor_outputs: dict | None=None,
+        metadata_inputs: dict | None=None, allocations: dict | None=None, condition: dict | None = None,
+        host_inputs: dict | None=None, local_copies: dict | None=None, local_upload: str | None=None,
+    ) -> Iterator[CallFrame]:
         # The parent segment can still be open while the observer prepares its child.
         with self.auxiliary():
             parent = self.current.get()

@@ -9,9 +9,8 @@ import torch
 import zmq
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import device_runtime
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.call_ports import (
     NativeModelObservation,
 )
@@ -29,17 +28,19 @@ from prologue.integrations.frameworks.sglang.observation.window import (
 from prologue.integrations.frameworks.sglang.observation.worker_layout import NativeWorkerLayout
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestSubmissions
 from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.integrations.platforms.ascend.runtime.profiling import AscendHostProfile, AscendMarkers, npu_api
 
-BatchTokenIDOutput = resolve(symbols().batch_token_id_output)
-
-
-sock_recv = resolve(symbols().sock_recv)
-
-
-GenerationBatchResult = resolve(symbols().generation_batch_result)
+BatchTokenIDOutput = resolve(SYMBOLS.batch_token_id_output)
 
 
-DynamicGradMode = resolve(symbols().dynamic_grad_mode)
+sock_recv = resolve(SYMBOLS.sock_recv)
+
+
+GenerationBatchResult = resolve(SYMBOLS.generation_batch_result)
+
+
+DynamicGradMode = resolve(SYMBOLS.dynamic_grad_mode)
 
 
 def install_batch_observer(probe, model, scheduler):
@@ -54,7 +55,7 @@ def install_batch_observer(probe, model, scheduler):
 
 class SchedulerBatchObservation(NativeModelObservation):
     def __init__(self, output, description, *, model):
-        super().__init__(device_runtime().markers(detailed_timing=False), "null")
+        super().__init__(AscendMarkers(), "null")
         self.output, self.description, self.model = output, description, model
         self.aliases, self.routing = {}, None
         self.calls = FlowScopes(self)
@@ -80,7 +81,7 @@ class SchedulerBatchObservation(NativeModelObservation):
     def recording(self):
         runtime = self.capture.runtime
         runtime.synchronize()
-        with device_runtime().scoped_tasks.profile(self.output, self.parallel["rank"]), runtime.window():
+        with ScopedTasks.profile(self.output, self.parallel["rank"]), runtime.window():
             self.active = True
             try:
                 yield
@@ -102,7 +103,7 @@ class SchedulerBatchHostTiming:
     def __init__(self, output, description, *, model):
         self.output, self.description, self.model = output, description, model
         self.aliases = {}
-        self.calls = NativeHostSamples(self.aliases, description, device_runtime().host_profile)
+        self.calls = NativeHostSamples(self.aliases, description, AscendHostProfile)
 
     def install(self):
         install_batch_observer(self, self.calls, self.calls)
@@ -242,7 +243,7 @@ class SchedulerBatch:
             finished.update(row["id"] for row in published if row["finished"])
             batches += 1
 
-        device_runtime().api.synchronize()
+        npu_api().synchronize()
         if self.publishes and expected is not None and finished != expected:
             raise ValueError("native warmup did not complete every local request")
         if not scheduler.flush_cache(empty_cache=False) or (allocator.available_size(), slots.available_size()) != free:
@@ -401,7 +402,7 @@ class SchedulerRunner(LocalProbe):
         self.output = output
 
     def prepare_pools(self, scheduler, args):
-        one_batch = resolve(symbols().one_batch)
+        one_batch = resolve(SYMBOLS.one_batch)
 
         # The control loop starts with empty request and KV pools after one real native forward in each phase.
         runner = scheduler.tp_worker.model_runner
@@ -435,8 +436,8 @@ class SchedulerRunner(LocalProbe):
 
     def worker(self, rank, revision, args, ports, host_timing):
         import torch.distributed as distributed
-        get_world_group = resolve(symbols().get_world_group)
-        parallel_state = resolve(symbols().parallel_state)
+        get_world_group = resolve(SYMBOLS.get_world_group)
+        parallel_state = resolve(SYMBOLS.parallel_state)
 
         world = self.configuration.tp
         directory = self.output if world == 1 else self.output / "workers" / str(rank)
@@ -461,7 +462,7 @@ class SchedulerRunner(LocalProbe):
 
         # Upstream applies all hooks for a target once. Install observation and transport together before model loading.
         HookTable.apply()
-        scheduler = resolve(symbols().scheduler)(args, ports, gpu_id=device, tp_rank=rank, moe_ep_rank=0,
+        scheduler = resolve(SYMBOLS.scheduler)(args, ports, gpu_id=device, tp_rank=rank, moe_ep_rank=0,
                               pp_rank=0, attn_cp_rank=0, moe_dp_rank=0, dp_rank=None)
         initialized = monotonic_ns()
 
@@ -475,7 +476,7 @@ class SchedulerRunner(LocalProbe):
             if experts:
                 raise ValueError("this scheduler cut requires a dense model")
             roles = layout.roles(ModelScopes.selected(modules), experts, ()).document(None)
-            environment = layout.environment(scheduler, roles["workers"], device_runtime().markers.environment())
+            environment = layout.environment(scheduler, roles["workers"], AscendMarkers.environment())
             write_json(directory / "binding.json", self.prepare_pools(scheduler, args))
             observer.bind(scheduler, layout, environment)
             prepared = monotonic_ns()
@@ -520,7 +521,7 @@ class SchedulerRunner(LocalProbe):
         )
 
     def run(self, revision, *, host_timing=False):
-        one_batch = resolve(symbols().one_batch)
+        one_batch = resolve(SYMBOLS.one_batch)
         from torch.multiprocessing import spawn
 
         args = self.runner_args(one_batch, self.configuration, self.model)

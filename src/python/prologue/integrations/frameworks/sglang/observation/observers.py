@@ -9,9 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import route
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, image_revision
 from prologue.integrations.frameworks.sglang.observation.call_ports import NativeModelObservation
 from prologue.integrations.frameworks.sglang.observation.communications import (
     NativeCommunications,
@@ -25,16 +24,14 @@ from prologue.integrations.frameworks.sglang.observation.resource_history import
 from prologue.integrations.frameworks.sglang.observation.serving import FlowScopes
 from prologue.integrations.frameworks.sglang.observation.window import NativeProfiles, ObservationWindow
 from prologue.integrations.frameworks.sglang.observation.worker_layout import NativeWorkerLayout
-from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
-from prologue.integrations.frameworks.sglang.shared.metadata_calls import MetadataTransfers
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
+from prologue.integrations.frameworks.sglang.shared.transport import MetadataTransfers, PipelineABI
 
 
 class SGLangObservation(NativeModelObservation):
     def __init__(self, description: dict[str, Any], markers) -> None:
 
         self.description = description
-        self.framework_revision = NativeConfiguration.upstream_revision(route().revision)
+        self.framework_revision = image_revision()
         self.directory = Path(description["output"])
         self.kv_pools = self.directory / "kv-pools"
         self.window = ObservationWindow(self.directory, description)
@@ -126,11 +123,7 @@ class SGLangObservation(NativeModelObservation):
     def request(self, original: Any, scheduler: Any, request: Any) -> Any:
         self.window.begin(request.rid)
         if self.window.phase == "source" and self.selected and not self.active:
-            activity = None
-            if self.description["service_reference"]:
-                activity = self.directory / f"rank-{self.parallel['rank']}-thread-activity.jsonl"
-
-            self.window_scope = self.capture.runtime.window(activity)
+            self.window_scope = self.capture.runtime.window()
             self.window_scope.__enter__()
             self.active = True
             if self.resource_history is not None:
@@ -244,15 +237,15 @@ class SGLangObservation(NativeModelObservation):
 
     def install(self, device_api, shard_transport) -> None:
 
-        receiver = symbols().scheduler_request_receiver
+        receiver = SYMBOLS.scheduler_request_receiver
         HookTable.group({
-            symbols().model_runner_load_model: self.load_model,
-            symbols().scheduler_handle_generate_request: self.request,
+            SYMBOLS.model_runner_load_model: self.load_model,
+            SYMBOLS.scheduler_handle_generate_request: self.request,
             f"{receiver}.recv_requests": self.receive,
             f"{receiver}._pull_raw_reqs": partial(self.receive, ingress=True),
-            symbols().scheduler_flush_cache: self.flush,
-            symbols().scheduler_on_idle: self.idle,
-            symbols().scheduler_flush_wrapper_init: self.flush_wrapper,
+            SYMBOLS.scheduler_flush_cache: self.flush,
+            SYMBOLS.scheduler_on_idle: self.idle,
+            SYMBOLS.scheduler_flush_wrapper_init: self.flush_wrapper,
         }).install()
         ModelScopes.install_batch_hooks(self)
         self.request_state.install()

@@ -8,7 +8,6 @@ from prologue.host.acquisition.recording import SessionCapture
 from prologue.host.acquisition.rules import EvidenceGap
 from prologue.host.performance.requirements import CostRequirements, MeasuredWork
 from prologue.host.runtime.docker import DockerImage
-from prologue.integrations.bindings import RuleName
 
 from ..contracts import LocalCut, LocalRule, WorkerDomain
 from ..evidence import CostSamples
@@ -37,7 +36,7 @@ class LocalSchedulerWork(LocalRule):
 
 
 class LocalDeviceWork(LocalSchedulerWork):
-    name = RuleName("scheduler_device_service")
+    name = "sglang.ascend.scheduler_device_service"
 
     def matches(self, query):
         return query.get("work") in {"device", "transfer"} and self.native_invocation(query)
@@ -52,7 +51,7 @@ class LocalDeviceWork(LocalSchedulerWork):
 
 
 class LocalPeerWork(LocalSchedulerWork):
-    name = RuleName("peer_service")
+    name = "sglang.ascend.peer_service"
     conditions = ("native_batch", "physical_peer_operands")
 
     def matches(self, query):
@@ -99,7 +98,7 @@ class LocalPeerWork(LocalSchedulerWork):
 
 
 class LocalHostWork(LocalSchedulerWork):
-    name = RuleName("scheduler_host_service")
+    name = "sglang.ascend.scheduler_host_service"
 
     priority = 10
 

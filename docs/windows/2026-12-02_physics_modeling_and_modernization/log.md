@@ -128,3 +128,18 @@
 - 隔离容器（`--runtime runc --network none`）全量实测全绿：GCC 13.3 Release/ASan+UBSan/TSan 5/5 CTest、GCC 11.4 探针 Release/ASan+UBSan/TSan 2/2 CTest、33/33 核心头零 `nlohmann`、`clang-format` 与 `ruff` 零告警、Phase 2 8 组 5,695 点 0 ns 等价、`action-layouts` 214 scopes 与 Python `prologue.verification.tests` 8/8 全通。
 
 **结论与交接：** Phase 6 显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 7A（Python 公共底座、平台/运行时底层与 SGLang 控制面重建）**。
+
+## 2026-12-03 — Phase 7A 收官（PASS，两轮收敛）：Python 公共底座、平台底层与 SGLang 控制面重建
+
+**范围：** 完成 **Phase 7A（`common/` + `workers/` + `integrations/{__init__,bindings,platforms,runtimes}` + `sglang/{__init__,abi,shared,control}` + `docker/images/control/Dockerfile`）** 及登记的最小静态导入/Dockerfile 同步（详见 [phase7a/plan.md](phase7a/plan.md) 与 [phase7a/reviews/review-r2.md](phase7a/reviews/review-r2.md)）。
+
+**核心改动与四层瘦身总账：**
+- **拆除全部 7 层单实现动态路由与三镜像严格隔离**：删除 `integrations/bindings.py`、`common/{components,interfaces,control_peer,observation}.py`、`workers/registry.py`、`sglang/abi/registry.py` + `abi/profiles/`、`platforms/ascend/backend.py` 及 `--platform-domain`/`PROLOGUE_PLATFORM_DOMAIN`，建立严格单向静态依赖（`common/` → 纯 stdlib `platforms/ascend/spec.py` + `sglang/abi/` → `runtimes/pytorch/` + `platforms/ascend/` → `sglang/{shared,control}` → `workers/`）；`docker/images/control/Dockerfile` 精确收口至 **36 个 `.py`（24 实质模块）**，彻底排除 `common/{io,cost,capture,timing}`、`sglang/shared/lowering.py` 与全部 Ascend/捕获模块，实现零 `torch_npu` 泄漏；完整保留 `--local-shards` 全链钩子、`--host-timing`/`--performance-timing` 与 3 条已发布模板 `implementation` 标识字符串。
+- **高门槛整块删减与合深压平**：删除无主 `platforms/ascend/reference/`（1,431 行 / 88 处 `.require(`）、`--service-reference` 与 `EVENT_WAITS`/`RawTraceIndex`/`native_effects`/`repeated_host_waits` 死链、`TensorCopySamples`/`--local-copy`/`LocalCopies`、手写 `sdk_trace_array`；压平 `sglang/abi/`（`6→2` 实质模块，`160/160` 符号逐字一致）、`sglang/shared/`（拆出非控制 `lowering.py`、合并 `layouts.py`/`transport.py`）与 `sglang/control/`（合并 `ControlPeer`+`CpuDeclarations` 至 `entry.py`、`pipeline.py`、`flow.py`），并修复 `AscendTransportProfile` 读取打包格式 `trace.json`。
+- **量化总账与 Python 3.11 现代品质**：全闭包 `75 → 62` 文件，`15,018 → 12,530` LOC（净减 `2,488` 行），`raise` **`324 → 134`（`-58.6%`）**、`.require(` **`88 → 0`**、`isinstance` **`62 → 21`（`-66.1%`）**、`type() is` **`21 → 0`**、`from __future__` **`19 → 0`**、最大连续非空行 **`162 → 27`**、**`807/807` 函数 100% 精准 Python 3.11 类型标注**。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p7a-plan-a` || `p7a-plan-b` → `p7a-plan-merge`）→ GPT R1 实施 → R1 双审仲裁（4 项外科手术 Must Fix，驳回人工纸面行数/raise 指标绑架）→ GPT R2 实施 → R2 双独立 Gemini 审查与仲裁（[review-r2.md](phase7a/reviews/review-r2.md)）一致裁决 **PASS**（0 Must Fix，全部临时 `.a.md`/`.b.md` 草稿已清除）；
+- 隔离容器（`--runtime runc --network none`）5 道门禁全绿：离线重建 `prologue-control`（Py 3.11.15）与三镜像隔离导入、`ruff check`（`py311`）0 告警、`compileall` 全通、`prologue.verification.tests` 8/8、Phase 3 真实数据离线回归 4/4、实时 CPU 控制面 `serve`（0 ns 回归 `52,369,057,121 ns`）与常驻 `--batch` 双轮会话全通。
+
+**结论与暂停屏障：** Phase 7A 显式提交并推送 `physics-modeling-and-modernization`。按用户指示在 Phase 7A 结束后暂停汇报，待放行后再启动 **Phase 7B**。

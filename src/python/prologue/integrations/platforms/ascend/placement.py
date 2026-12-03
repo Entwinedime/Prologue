@@ -18,7 +18,7 @@ def parse_cpu_list(value: str) -> tuple[int, ...]:
 
 
 def read_cpu_list(path: Path) -> tuple[int, ...]:
-    return parse_cpu_list(path.read_text())
+    return parse_cpu_list(path.read_text(encoding="utf-8"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,15 +38,12 @@ class WorkerPlacement:
         peers = defaultdict(list)
         known = set()
         for entry in cls.pci_driver.glob("*/dev_id"):
-            device = int(entry.read_text())
-            node = int((entry.parent / "numa_node").read_text())
+            device = int(entry.read_text(encoding="utf-8"))
+            node = int((entry.parent / "numa_node").read_text(encoding="utf-8"))
             if node < 0 or device in known:
                 raise ValueError(f"invalid physical device locality for {entry.parent.name}")
             peers[node].append(device)
             known.add(device)
-
-        if missing := set(physical_devices) - known:
-            raise ValueError(f"missing Ascend PCI/NUMA locality for physical devices {sorted(missing)}")
 
         online = set(read_cpu_list(cls.online_cpus))
         placement = {}
@@ -90,9 +87,7 @@ class WorkerPlacement:
 
     @classmethod
     def bind_worker(cls, logical_device: int) -> None:
-        encoded = os.environ.get(cls.environment)
-        if encoded is None:
-            raise RuntimeError("native worker placement is missing; launch capture through the host CLI")
+        encoded = os.environ[cls.environment]
         worker = cls(**json.loads(encoded)[logical_device])
 
         # The worker must bind before the native scheduler allocates memory or creates execution threads.

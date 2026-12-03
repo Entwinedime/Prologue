@@ -36,23 +36,21 @@ RUN cmake -S /opt/prologue/native/pytorch -B /tmp/prologue-gloo -DCMAKE_BUILD_TY
 
 ENV LD_PRELOAD=/opt/prologue/lib/libprologue_ascend_observer.so:/opt/prologue/lib/libprologue_gloo.so
 
-ENV PROLOGUE_FRAMEWORK=sglang PROLOGUE_PLATFORM=ascend PROLOGUE_FRAMEWORK_REVISION=${PROLOGUE_SGLANG_REVISION}
-
 WORKDIR /opt/prologue/collector
 COPY docker/images/sglang/pyproject.toml .
 COPY src/python/prologue/__init__.py ./python/prologue/
-COPY src/python/prologue/integrations/__init__.py src/python/prologue/integrations/bindings.py ./python/prologue/integrations/
+COPY src/python/prologue/integrations/__init__.py ./python/prologue/integrations/
 COPY src/python/prologue/integrations/frameworks/__init__.py ./python/prologue/integrations/frameworks/
 COPY src/python/prologue/integrations/frameworks/sglang/__init__.py ./python/prologue/integrations/frameworks/sglang/
 COPY src/python/prologue/integrations/platforms/__init__.py ./python/prologue/integrations/platforms/
-COPY src/python/prologue/integrations/platforms/ascend/__init__.py src/python/prologue/integrations/platforms/ascend/backend.py src/python/prologue/integrations/platforms/ascend/trace_store.py src/python/prologue/integrations/platforms/ascend/clock.py ./python/prologue/integrations/platforms/ascend/
+COPY src/python/prologue/integrations/platforms/ascend/__init__.py src/python/prologue/integrations/platforms/ascend/spec.py src/python/prologue/integrations/platforms/ascend/trace_store.py src/python/prologue/integrations/platforms/ascend/clock.py ./python/prologue/integrations/platforms/ascend/
 COPY src/python/prologue/integrations/platforms/ascend/placement.py ./python/prologue/integrations/platforms/ascend/
-# The capture worker records and interprets traces. Independent reference checks run on the host.
+# The capture worker records and interprets traces.
 COPY src/python/prologue/integrations/platforms/ascend/runtime ./python/prologue/integrations/platforms/ascend/runtime/
 COPY src/python/prologue/integrations/platforms/ascend/analysis ./python/prologue/integrations/platforms/ascend/analysis/
 COPY src/python/prologue/integrations/runtimes/__init__.py ./python/prologue/integrations/runtimes/
 COPY src/python/prologue/integrations/runtimes/pytorch/__init__.py src/python/prologue/integrations/runtimes/pytorch/shared.py src/python/prologue/integrations/runtimes/pytorch/capture.py ./python/prologue/integrations/runtimes/pytorch/
-COPY src/python/prologue/workers/__init__.py src/python/prologue/workers/registry.py ./python/prologue/workers/
+COPY src/python/prologue/workers/__init__.py ./python/prologue/workers/
 COPY src/python/prologue/workers/capture.py src/python/prologue/workers/plugin.py ./python/prologue/workers/
 COPY src/python/prologue/common ./python/prologue/common/
 COPY src/python/prologue/integrations/frameworks/sglang/abi ./python/prologue/integrations/frameworks/sglang/abi/

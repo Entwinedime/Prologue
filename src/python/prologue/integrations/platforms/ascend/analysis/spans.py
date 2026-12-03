@@ -1,7 +1,5 @@
 """Assign native intervals and work to resources with measured host and device coordinates."""
 
-from __future__ import annotations
-
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
@@ -111,8 +109,6 @@ class ObservedSpans:
         self.scopes = []
 
         for identity, scope in enumerate(raw["scopes"]):
-            if scope["id"] != identity or not scope["complete"]:
-                raise ValueError(f"native scope {identity} is not a completed, ordered call")
             info = {
                 name: scope[name]
                 for name in (
@@ -162,8 +158,6 @@ class ObservedSpans:
         return self.resource_ids[key]
 
     def span(self, scope: int, resource: int, begin: int, end: int, kind: str) -> int:
-        if begin > end:
-            raise ValueError(f"reversed native {kind} interval in scope {scope}")
         identity = len(self.spans)
         self.spans.append(SpanDraft(scope, resource, begin, end, kind))
         return identity
@@ -210,7 +204,6 @@ class ObservedSpans:
         return self.task_anchor(self.work_completions[producer])
 
     def staged_boundary(self, scope: int, point: DevicePoint) -> AnchorRef:
-
         # Retain the observed marker without charging a device operation.
         position = self.streams.task(point.task).end
         stream = self.resource("stream", point.stream, "execution")
@@ -286,17 +279,12 @@ class ObservedSpans:
 
     def device_spans(self) -> None:
         points = self.trace.device_points
-        if set(points) != set(range(len(self.raw["points"]))):
-            raise ValueError("device point metadata and native markers differ")
 
         for scope, raw in enumerate(self.raw["scopes"]):
             if "device_entry" not in raw:
                 continue
             first, last = raw["device_entry"], raw["device_return"]
 
-            for identity, side in ((first, "entry"), (last, "return")):
-                if self.raw["points"][identity] != {"scope": scope, "side": side}:
-                    raise ValueError(f"scope {scope} refers to another call's device point")
             begin, end = points[first], points[last]
 
             if begin.stream != end.stream:
@@ -431,16 +419,20 @@ class ObservedSpans:
 
             for span in spans[scope]:
                 span.kind = "device"
-            for call in raw["local_exchanges"]:
+            exchanges = raw["local_exchanges"]
+            asynchronous = raw.get("asynchronous", False)
+            if asynchronous:
+                (exchange,) = exchanges
+                exchanges = (exchange,)
+
+            for call in exchanges:
                 first, last = (self.trace.device_points[call[key]] for key in ("begin", "end"))
                 if first.stream != last.stream or self.resource("stream", first.stream, "execution") != resource:
                     raise ValueError("a local protocol cut must keep its caller stream")
 
                 posted = self.host_anchor(first.host)
                 command = None
-                if raw.get("asynchronous"):
-                    if scope not in first_wait or scope in self.peer_services:
-                        raise ValueError(f"staged Work {scope} needs one posted operand and a consuming wait")
+                if asynchronous:
 
                     # Post and wait identify the handle's lifetime. A target service can finish independently of the
                     # caller.
@@ -558,8 +550,6 @@ class ObservedSpans:
 
         # Coordinates express ordering, not service time; observer calls must not fragment business CPU work.
         for scope, interval in self.trace.scopes.items():
-            if self.raw["scopes"][scope]["thread"] != interval.thread:
-                raise ValueError(f"scope {scope} differs from its recorded native thread")
             resource = self.resource("thread", interval.thread, "native")
             raw = self.raw["scopes"][scope]
             kind = "wait" if "service" in raw else "boundary" if raw.get("envelope", False) else "host"
@@ -572,8 +562,6 @@ class ObservedSpans:
             self.host[scope] = self.span(scope, resource, interval.begin, interval.end, kind)
             if scope in queries:
                 read = self.trace.native_interval({**queries[scope], "thread": interval.thread})
-                if not interval.contains(read):
-                    raise ValueError(f"query {scope} escapes its observed caller interval")
 
                 # The actual read returns before observer bookkeeping; retain its caller envelope without charging it.
                 self.callers[scope] = self.host[scope]

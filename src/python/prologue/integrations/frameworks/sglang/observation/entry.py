@@ -4,16 +4,15 @@ import argparse
 import gc
 from pathlib import Path
 
-from prologue.common.components import contributions
 from prologue.common.io import read_json, write_json
-from prologue.integrations.bindings import device_runtime, route
+from prologue.integrations.frameworks.sglang.abi.symbols import image_revision
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.integrations.platforms.ascend.runtime.export import AscendExport
 
-from . import probes
-from .probes import ProbeInput
+from .probes import ProbeInput, batch_timing, model, paired_host, scheduler
 
 serving_modes = {
     "resource-trace": "observe resources and input reads for independent comparison",
-    "service-reference": "observe structure, resources and same-run CPU activity",
     "latency-only": "record scheduler ingress and token publication only",
     "performance-timing": "record scheduler and NPU-only device timing",
     "host-timing": "sample native call cuts and CPU-only queue activity",
@@ -23,11 +22,9 @@ serving_modes = {
 
 def run_capture(args):
     job = read_json(args.input)
-    selection = route()
-    selection.require_job(job)
 
     if args.probe is not None:
-        args.probe.run(ProbeInput(args.input, args.output, job, selection.revision))
+        args.probe.run(ProbeInput(args.input, args.output, job, image_revision()))
         return
 
     from .native_session import NativeServingSession
@@ -38,7 +35,7 @@ def run_capture(args):
     if attention:
 
         # Export only after the workers and their observation windows have closed.
-        device_runtime().scoped_tasks.publish(args.output)
+        ScopedTasks.publish(args.output)
 
 
 def sampling_cuts(args):
@@ -48,7 +45,7 @@ def sampling_cuts(args):
 
 
 def export(args):
-    device_runtime().export.run(args.input, args.rank, args.output)
+    AscendExport.run(args.input, args.rank, args.output)
 
 
 def interpret(args):
@@ -74,7 +71,7 @@ def main() -> None:
 
     for mode, description in serving_modes.items():
         observation.add_argument("--" + mode, dest="mode", action="store_const", const=mode, help=description)
-    for probe in contributions(probes, "probes"):
+    for probe in (*batch_timing.probes, *model.probes, *paired_host.probes, *scheduler.probes):
         observation.add_argument("--" + probe.name, dest="probe", action="store_const", const=probe,
                                  help=probe.description)
 

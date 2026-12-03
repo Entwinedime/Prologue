@@ -6,13 +6,13 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, DecisionClocks
 from prologue.integrations.frameworks.sglang.shared.calls import CallSegments
 from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import DisaggregatedCalls
-from prologue.integrations.frameworks.sglang.shared.metadata_calls import HostReads, MetadataCollectives
 from prologue.integrations.frameworks.sglang.shared.resources import ResourceCalls
 from prologue.integrations.frameworks.sglang.shared.selection import AllocationABI, BatchSelection
+from prologue.integrations.frameworks.sglang.shared.transport import HostReads, MetadataCollectives
 from prologue.integrations.runtimes.pytorch.capture import TensorUpload
 
 
@@ -123,7 +123,7 @@ class ServingCuts(CallSegments):
             return result
 
     def publication(self, original, sender, output, *args, **kwargs):
-        BatchTokenIDOutput = resolve(symbols().batch_token_id_output)
+        BatchTokenIDOutput = resolve(SYMBOLS.batch_token_id_output)
 
         if self.current.get() is None or not isinstance(output, BatchTokenIDOutput) or sender.socket is None:
             return original(sender, output, *args, **kwargs)
@@ -153,13 +153,13 @@ class ServingCuts(CallSegments):
         return result
 
     def install(self) -> None:
-        HookTable.around(symbols().build_kv_cache, self.build)
+        HookTable.around(SYMBOLS.build_kv_cache, self.build)
         self.install_calls()
 
     def install_calls(self) -> None:
         HookTable.group({
-            symbols().scheduler_process_batch_result: self.result,
-            symbols().sender_wrapper_send_output: self.publication,
+            SYMBOLS.scheduler_process_batch_result: self.result,
+            SYMBOLS.sender_wrapper_send_output: self.publication,
         }).install()
         self.selection.install()
         self.resources.install()

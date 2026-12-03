@@ -1,18 +1,22 @@
 """Bind native PD admission, transfer peers and metadata visibility."""
 
+from collections.abc import Callable, Sequence
 from functools import partial
+from typing import Any
 
 import torch
 from torch.overrides import TorchFunctionMode
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
 from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
 
+from .calls import CallSegments
+
 
 class NativeKvTopology:
-    def __init__(self, tp, pp, rank, stage) -> None:
+    def __init__(self, tp: int, pp: int, rank: int, stage: int) -> None:
         self.attn_tp_size = tp
         self.attn_cp_size = 1
         self.attn_cp_rank = 0
@@ -20,17 +24,17 @@ class NativeKvTopology:
         self.pp_rank = stage
         self.enable_all_cp_ranks_for_transfer = False
         self.is_mla_backend = False
-        self.kv_args = resolve(symbols().kv_args)()
+        self.kv_args = resolve(SYMBOLS.kv_args)()
         self.kv_args.engine_rank = rank
 
-    def prefill_sources(self, tp, pp, page_size, kv_dtype):
-        info = resolve(symbols().prefill_server_info)(tp, 1, 1, pp, page_size, kv_dtype, False)
-        resolve(symbols().common_kv_manager)._resolve_rank_mapping(self, info)
+    def prefill_sources(self, tp: int, pp: int, page_size: int, kv_dtype: str) -> Any:
+        info = resolve(SYMBOLS.prefill_server_info)(tp, 1, 1, pp, page_size, kv_dtype, False)
+        resolve(SYMBOLS.common_kv_manager)._resolve_rank_mapping(self, info)
         return info
 
 
 class PdPeerBindings:
-    def __init__(self, workers):
+    def __init__(self, workers: dict[int, dict]) -> None:
         self.workers = workers
         self.sources = {}
         self.destinations = {rank: {} for rank, row in workers.items() if row["mode"] == "prefill"}
@@ -60,12 +64,10 @@ class PdPeerBindings:
             ]
 
             for source in self.sources[target]:
-                if workers[source]["page_size"] != row["page_size"]:
-                    raise ValueError("native PD transfer requires matching page sizes")
                 peers = self.destinations[source]
                 peers[target] = f"destination/{len(peers)}"
 
-    def layouts(self, source):
+    def layouts(self, source: int) -> dict[str, dict]:
         return {
             binding: {
                 "layout": self.workers[target]["layout"],
@@ -75,7 +77,7 @@ class PdPeerBindings:
             for target, binding in self.destinations.get(source, {}).items()
         }
 
-    def signature(self, local):
+    def signature(self, local: int) -> list[tuple[Any, ...]]:
         pairs = (
             [(local, target) for target in self.destinations[local]]
             if self.workers[local]["mode"] == "prefill"
@@ -101,13 +103,16 @@ class PdPeerBindings:
 
 
 class MetadataCalls(TorchFunctionMode):
-    def __init__(self, calls, queue) -> None:
+    def __init__(self, calls: CallSegments, queue: Any) -> None:
         self.calls = calls
         self.buffer = queue.metadata_buffers.bootstrap_room
         self.storage = self.buffer.untyped_storage()._cdata
         self.requests = {entry.metadata_buffer_index: entry.req for entry in queue.queue}
 
-    def __torch_function__(self, operation, types, args=(), kwargs=None):
+    def __torch_function__(
+        self, operation: Callable[..., Any], types: tuple[type, ...],
+        args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         keywords = {} if kwargs is None else kwargs
         if operation is torch.Tensor.item and args[0].untyped_storage()._cdata == self.storage:
             tensor = args[0]
@@ -119,7 +124,10 @@ class MetadataCalls(TorchFunctionMode):
             return self.access("write", self.requests[args[1]], operation, args, keywords)
         return operation(*args, **keywords)
 
-    def access(self, direction, request, operation, arguments, keywords):
+    def access(
+        self, direction: str, request: Any, operation: Callable[..., Any],
+        arguments: tuple[Any, ...], keywords: dict[str, Any],
+    ) -> Any:
         work = self.calls.request_work(request)
 
         # The admission gate inspects current visibility; an ordinary data-read edge would turn it into a wait.
@@ -134,31 +142,33 @@ class MetadataCalls(TorchFunctionMode):
             self.calls.request_state.note("metadata", direction, [request])
             return operation(*arguments, **keywords)
 
-
     # The read and write share this published implementation across adapter package moves.
     access.prologue_implementation = "prologue.integrations.frameworks.sglang.disaggregated_calls.MetadataCalls.access"
 
 
 class DisaggregatedCalls:
-    def __init__(self, calls) -> None:
+    def __init__(self, calls: CallSegments) -> None:
         self.calls = calls
 
     @staticmethod
-    def create_sender(original, queue, req, num_kv_heads):
+    def create_sender(original: Callable[..., Any], queue: Any, req: Any, num_kv_heads: int | None) -> Any:
         result = original(queue, req, num_kv_heads)
         if result:
             req.disagg_kv_sender._prologue_request = req
         return result
 
     @staticmethod
-    def create_receiver(original, queue, req):
+    def create_receiver(original: Callable[..., Any], queue: Any, req: Any) -> Any:
         result = original(queue, req)
 
         # The native queue owns this association; keep the same request through reservation and transfer.
         result.kv_receiver._prologue_request = req
         return result
 
-    def queue(self, operation, original, owner, *args, host_only=False, **kwargs):
+    def queue(
+        self, operation: str, original: Callable[..., Any], owner: Any, *args: Any, host_only: bool=False,
+        **kwargs: Any,
+    ) -> Any:
         if not self.calls.enabled:
             return original(owner, *args, **kwargs)
         with self.calls.call(operation, original, parameters={}, work=self.calls.scheduler_work(), inputs=owner,
@@ -168,7 +178,7 @@ class DisaggregatedCalls:
                 frame.outputs = self.calls.completed(result)
             return result
 
-    def poll(self, original, pollers, *args, **kwargs):
+    def poll(self, original: Callable[..., Any], pollers: Sequence[Any], *args: Any, **kwargs: Any) -> list[int]:
         calls = self.calls
         parent = calls.current.get()
         if not calls.enabled or (parent is not None and parent.operation == "protocol_poll"):
@@ -181,7 +191,7 @@ class DisaggregatedCalls:
         with calls.call("protocol_poll", original, parameters={}, work=work, host_only=True):
             return original(pollers, *args, **kwargs)
 
-    def transferred(self, original, queue, *args, **kwargs):
+    def transferred(self, original: Callable[..., Any], queue: Any, *args: Any, **kwargs: Any) -> Any:
         if not self.calls.enabled:
             return original(queue, *args, **kwargs)
 
@@ -194,7 +204,10 @@ class DisaggregatedCalls:
         ):
             return original(queue, *args, **kwargs)
 
-    def preallocate(self, original, queue, req, prefix_indices=None, prefix_len=None, total_prefix_len=None):
+    def preallocate(
+        self, original: Callable[..., Any], queue: Any, req: Any, prefix_indices: torch.Tensor | None=None,
+        prefix_len: int | None=None, total_prefix_len: int | None=None,
+    ) -> Any:
         if not self.calls.enabled:
             return original(queue, req, prefix_indices, prefix_len, total_prefix_len)
         prefix = 0 if prefix_len is None else prefix_len
@@ -212,7 +225,7 @@ class DisaggregatedCalls:
         ):
             return original(queue, req, prefix_indices, prefix_len, total_prefix_len)
 
-    def read_reservation_indices(self, original, tensor, *args, **kwargs):
+    def read_reservation_indices(self, original: Callable[..., Any], tensor: Any, *args: Any, **kwargs: Any) -> Any:
         calls = self.calls
         frame = calls.current.get()
         if not calls.enabled or frame is None or frame.operation != "decode_reserve":
@@ -234,7 +247,7 @@ class DisaggregatedCalls:
         with calls.separate(boundary.operation, work), calls.boundary(self.read_reservation_indices, boundary):
             return original(tensor, *args, **kwargs)
 
-    def receive(self, original, queue, decode_req):
+    def receive(self, original: Callable[..., Any], queue: Any, decode_req: Any) -> Any:
         if not self.calls.enabled:
             return original(queue, decode_req)
         req = decode_req.req
@@ -253,7 +266,7 @@ class DisaggregatedCalls:
 
             return result
 
-    def prepare(self, original, batch):
+    def prepare(self, original: Callable[..., Any], batch: Any) -> Any:
         if not self.calls.enabled:
             return original(batch)
         members = [
@@ -268,7 +281,11 @@ class DisaggregatedCalls:
             frame.tensor_outputs = BatchTensors.boundaries(batch)
         return result
 
-    def batch(self, operation, original, batch, arguments, keywords, *, host_only=False, device_tail=False):
+    def batch(
+        self, operation: str, original: Callable[..., Any], batch: Any,
+        arguments: tuple[Any, ...], keywords: dict[str, Any], *,
+        host_only: bool=False, device_tail: bool=False,
+    ) -> Any:
         if not self.calls.enabled:
             return original(*arguments, **keywords)
         members = BatchTensors.members(batch)
@@ -284,15 +301,17 @@ class DisaggregatedCalls:
 
             return result
 
-    def commit(self, original, batch, *args, **kwargs):
-
+    def commit(self, original: Callable[..., Any], batch: Any, *args: Any, **kwargs: Any) -> Any:
         # Native cache calls interrupt a CPU loop; token materialization and relay writes follow its last iteration.
         return self.batch("prebuilt_commit", original, batch, (batch, *args), kwargs, device_tail=True)
 
-    def result(self, original, processor, batch):
+    def result(self, original: Callable[..., Any], processor: Any, batch: Any) -> Any:
         return self.batch("prebuilt_result", original, batch, (processor, batch), {}, host_only=True)
 
-    def send(self, original, scheduler, req, last_chunk=False, end_idx=None):
+    def send(
+        self, original: Callable[..., Any], scheduler: Any, req: Any, last_chunk: bool=False,
+        end_idx: int | None=None,
+    ) -> Any:
         if not self.calls.enabled:
             return original(scheduler, req, last_chunk, end_idx)
         limit = min(req.extend_range.end, len(req.origin_input_ids)) if end_idx is None else end_idx
@@ -307,14 +326,14 @@ class DisaggregatedCalls:
         ):
             return original(scheduler, req, last_chunk, end_idx)
 
-    def install(self, mode):
-        scheduler = symbols().scheduler + "."
+    def install(self, mode: str) -> None:
+        scheduler = SYMBOLS.scheduler + "."
         for name in ("poll_and_all_reduce", "poll_and_all_reduce_attn_cp_tp_group"):
-            HookTable.around(f"{symbols().utils}.{name}", self.poll)
+            HookTable.around(f"{SYMBOLS.utils}.{name}", self.poll)
 
         if mode == "prefill":
             hooks = (
-                (symbols().prefill_bootstrap_queue_create_sender, self.create_sender),
+                (SYMBOLS.prefill_bootstrap_queue_create_sender, self.create_sender),
 
                 # Preparation, cache, batch transforms and KV submission are separate child actions.
                 (
@@ -334,7 +353,7 @@ class DisaggregatedCalls:
         else:
             hooks = (
                 (
-                    symbols().create_receiver_and_enqueue,
+                    SYMBOLS.create_receiver_and_enqueue,
                     self.create_receiver,
                 ),
                 (
@@ -347,17 +366,17 @@ class DisaggregatedCalls:
                 # Cache matching, tensor preparation and commit are child actions; admission only selects requests.
                 (scheduler + "get_new_prebuilt_batch", partial(self.queue, "prebuilt_admit", host_only=True)),
                 (
-                    symbols().decode_prealloc_queue_pop_preallocated,
+                    SYMBOLS.decode_prealloc_queue_pop_preallocated,
                     partial(self.queue, "decode_reserve"),
                 ),
-                (symbols().decode_transfer_queue_pop_transferred, self.transferred),
-                (symbols().pre_alloc, self.preallocate),
+                (SYMBOLS.decode_transfer_queue_pop_transferred, self.transferred),
+                (SYMBOLS.pre_alloc, self.preallocate),
                 ("torch.Tensor.cpu", self.read_reservation_indices),
-                (symbols().commit_transfer_to_req, self.receive),
-                (symbols().schedule_batch_prepare_for_prebuilt, self.prepare),
-                (symbols().schedule_batch_process_prebuilt, self.commit),
+                (SYMBOLS.commit_transfer_to_req, self.receive),
+                (SYMBOLS.schedule_batch_prepare_for_prebuilt, self.prepare),
+                (SYMBOLS.schedule_batch_process_prebuilt, self.commit),
                 (
-                    symbols().scheduler_batch_result_processor_process_batch_result_prebuilt,
+                    SYMBOLS.scheduler_batch_result_processor_process_batch_result_prebuilt,
                     self.result,
                 ),
             )

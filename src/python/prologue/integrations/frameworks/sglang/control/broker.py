@@ -2,11 +2,19 @@
 
 import sys
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
+from multiprocessing.connection import Connection
 from selectors import EVENT_READ, PollSelector
 from time import time_ns
+from typing import TYPE_CHECKING
 
-from prologue.integrations.runtimes.pytorch.control import CollectiveCalls, PointToPointCalls
+from torch.multiprocessing.spawn import ProcessContext
+
+from prologue.integrations.runtimes.pytorch.control import CollectiveCalls, CollectiveKey, PointToPointCalls
+
+if TYPE_CHECKING:
+    from .entry import ControlPeer
 
 
 class NativeStopped(Exception):
@@ -17,18 +25,21 @@ class SessionReset(Exception):
     """The core ended this run and is waiting for worker teardown."""
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class WorkerCall:
     operation: str
     message: dict
-    participants: tuple
-    deliveries: tuple = ()
+    participants: tuple[Connection, ...]
+    deliveries: Sequence[dict] = ()
 
 
 class NativeCalls:
     """Keep worker calls suspended independently until their core response arrives."""
 
-    def __init__(self, peer, connections, context, groups, *, observe=False) -> None:
+    def __init__(
+        self, peer: "ControlPeer", connections: Sequence[Connection], context: ProcessContext,
+        groups: Sequence[dict], *, observe: bool=False,
+    ) -> None:
         self.peer = peer
         self.connections = connections
         self.ranks = {connection: rank for rank, connection in enumerate(connections)}
@@ -53,73 +64,71 @@ class NativeCalls:
                       "participants": participants}
             self.enqueue("observe", {"kind": "protocol", "group": self.membership[0]["id"], "record": record})
 
-    def enqueue(self, operation, message, participants=(), deliveries=()):
+    def enqueue(
+        self, operation: str, message: dict, participants: tuple[Connection, ...]=(),
+        deliveries: Sequence[dict]=(),
+    ) -> None:
         self.ready.append(WorkerCall(operation, message, participants, deliveries))
 
-    def receive_worker(self, channel, rank, operation, message) -> None:
+    def receive_worker(self, channel: Connection, rank: int, operation: str, message: dict | CollectiveKey) -> None:
         group = self.membership[rank]
 
-        if self.closing and (operation != "send" or message.get("kind") != "stopped"):
-            raise ValueError("Native worker requested work after drained shutdown")
+        match operation:
+            case "messages":
+                deliveries = tuple({"source": rank, **delivery} for delivery in message["deliveries"])
+                if message["completion"] is not None:
 
-        if operation == "messages":
-            deliveries = tuple({"source": rank, **delivery} for delivery in message["deliveries"])
-            if message["completion"] is not None:
+                    # Keep the caller free to run; only publication waits for the core's actual completion events.
+                    notice = {**message["completion"], "kind": "completion_notice", "group": group["id"]}
+                    self.enqueue("delivery", notice, deliveries=deliveries)
+                else:
+                    self.deliver(deliveries)
 
-                # Keep the caller free to run; only publication waits for the core's actual completion events.
-                notice = {**message["completion"], "kind": "completion_notice", "group": group["id"]}
-                self.enqueue("delivery", notice, deliveries=deliveries)
-            else:
-                self.deliver(deliveries)
+                channel.send(self.messages[rank])
+                self.messages[rank] = []
+                return
 
-            channel.send(self.messages[rank])
-            self.messages[rank] = []
-            return
+            case "collective_post":
+                self.collectives.post(channel, rank, message)
+                return
 
-        if operation == "collective_post":
-            self.collectives.post(channel, rank, message)
-            return
+            case "collective_wait":
+                self.collectives.wait(channel, rank, message)
+                return
 
-        if operation == "collective_wait":
-            self.collectives.wait(channel, rank, message)
-            return
+            case "metadata_post":
+                key = self.transfers.post(rank, message)
+                descriptor = {name: value for name, value in message.items() if name not in {"values", "execution"}}
+                message = {
+                    "kind": "cpu_post", "group": group["id"], "key": key, "descriptor": descriptor,
+                    "execution": message["execution"],
+                    "source": self.membership[message["source"]]["id"],
+                    "target": self.membership[message["target"]]["id"],
+                }
+                self.enqueue("cpu_post", message, (channel,))
 
-        if operation == "metadata_post":
-            key = self.transfers.post(rank, message)
-            descriptor = {name: value for name, value in message.items() if name not in {"values", "execution"}}
-            message = {
-                "kind": "cpu_post", "group": group["id"], "key": key, "descriptor": descriptor,
-                "execution": message["execution"],
-                "source": self.membership[message["source"]]["id"], "target": self.membership[message["target"]]["id"],
-            }
-            self.enqueue("cpu_post", message, (channel,))
+                return
 
-            return
-
-        if operation == "metadata_wait":
-            self.enqueue("cpu_wait", {
-                "kind": "cpu_wait", "group": group["id"], "key": message["key"], "execution": message["execution"],
-            }, (channel,))
-            return
+            case "metadata_wait":
+                self.enqueue("cpu_wait", {
+                    "kind": "cpu_wait", "group": group["id"], "key": message["key"], "execution": message["execution"],
+                }, (channel,))
+                return
 
         message = {**message, "group": group["id"]}
-        if message["kind"] == "input" and not group["ingress"]:
-            raise ValueError("Only the native input rank receives core arrivals")
 
         if message["kind"] != "ready":
             self.enqueue(operation, message, (channel,))
             return
 
         # Only startup waits for the world; native CPU collectives own all later rank agreement.
-        if operation != "send":
-            raise ValueError("Native startup readiness must be a notification")
         self.startup.add(channel)
         if len(self.startup) == len(self.connections):
             print(f"Prologue native workers ready ns={time_ns()}", file=sys.stderr, flush=True)
             self.enqueue("send", {"kind": "ready"}, tuple(self.connections))
             self.startup.clear()
 
-    def deliver(self, deliveries, completion=None):
+    def deliver(self, deliveries: Sequence[dict], completion: int | None=None) -> None:
         if not deliveries:
             return
         for packet in deliveries:
@@ -134,22 +143,20 @@ class NativeCalls:
 
     def receive_core(self) -> None:
         message = self.peer.receive()
-        if message["kind"] == "reset":
-            raise SessionReset()
-        if message["kind"] == "shutdown":
-            self.shutdown()
-            return
-        if message["kind"] != "turn":
-            raise ValueError(f"Unexpected native control frame: {message['kind']}")
-        if "reply" in message:
-            self.reply(message["reply"], message["result"])
+        match message["kind"]:
+            case "reset":
+                raise SessionReset()
+            case "shutdown":
+                self.shutdown()
+            case "turn":
+                if "reply" in message:
+                    self.reply(message["reply"], message["result"])
+                if message["next"]:
+                    self.polled = True
+            case kind:
+                raise ValueError(f"Unexpected native control frame: {kind}")
 
-        if message["next"]:
-            if self.polled:
-                raise ValueError("Core issued overlapping native turns")
-            self.polled = True
-
-    def reply(self, identity, result):
+    def reply(self, identity: int, result: dict) -> None:
         call = self.awaiting.pop(identity)
         if call.operation == "delivery":
             self.deliver(call.deliveries, result["event"])
@@ -161,17 +168,10 @@ class NativeCalls:
             else:
                 channel.send(result["key"] if call.operation == "cpu_post" else result)
 
-    def unfinished(self):
-        return self.awaiting or self.startup or self.ready or self.collectives.pending or self.transfers.pending
+    def unfinished(self) -> bool:
+        return bool(self.awaiting or self.startup or self.ready or self.collectives.pending or self.transfers.pending)
 
-    def shutdown(self):
-        if self.ready or self.startup or not self.quiescent() or any(
-            call.message["kind"] not in {"input", "idle"}
-            and not (call.message["kind"] == "cpu_wait" and not call.message["execution"]["in_flow"])
-            for call in self.awaiting.values()
-        ):
-            raise ValueError("Native shutdown requires suspended participants and no unfinished serving calls")
-
+    def shutdown(self) -> None:
         self.closing = True
 
         # The core drained serving and its execution graph; cancel private CPU waits without injecting PP messages.

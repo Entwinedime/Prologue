@@ -8,12 +8,13 @@ from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.rules import EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
-from prologue.integrations.bindings import RuleName, device_runtime, platform_backend, platform_domain, route
+from prologue.integrations.frameworks.sglang.abi.symbols import SGLANG_REVISION
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     CaptureInput,
-    NativeConfiguration,
     WorkerRoles,
 )
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 def batch_cost_axes(members):
@@ -48,7 +49,7 @@ class WorkerDomain(WorkerRoles):
 
     @staticmethod
     def native_domain(domain):
-        return domain.get("framework") == "sglang" and platform_domain().runtime_domain_key in domain
+        return domain.get("framework") == "sglang" and ASCEND.runtime_domain_key in domain
 
     @classmethod
     def dense_worker(cls, domain):
@@ -58,15 +59,9 @@ class WorkerDomain(WorkerRoles):
 
     @staticmethod
     def image_revision(image: dict) -> str:
-        labels = image["Config"]["Labels"] or {}
-        revision = NativeConfiguration.upstream_revision(labels.get("org.prologue.sglang.revision"))
-        selection = route()
-        if revision != selection.revision:
+        revision = (image["Config"]["Labels"] or {}).get("org.prologue.sglang.revision")
+        if revision != SGLANG_REVISION:
             raise ValueError("selected framework ABI and native image revision differ")
-        image_env = dict(entry.split("=", 1) for entry in image["Config"].get("Env", ()))
-        for field, expected in (("PROLOGUE_FRAMEWORK", selection.framework), ("PROLOGUE_PLATFORM", selection.platform)):
-            if field in image_env and image_env[field] != expected:
-                raise ValueError(f"native image {field} differs from the selected adapter")
         return revision
 
     @staticmethod
@@ -99,7 +94,7 @@ class SGLangPlacement:
 
     @staticmethod
     def platform_runtime():
-        return platform_backend().deployment
+        return AscendDeployment
 
     def __init__(self, job, deployment):
         self.job = job
@@ -108,7 +103,7 @@ class SGLangPlacement:
         self.local_shards = self.platform.single_device and self.serving.worker_count > 1
 
     def placement(self, deployment):
-        return platform_backend().deployment(deployment, self.serving.worker_count, len(self.serving.instances) > 1)
+        return AscendDeployment(deployment, self.serving.worker_count, len(self.serving.instances) > 1)
 
     def require_recorded_placement(self, deployment):
         if self.placement(deployment).environment != self.platform.environment:
@@ -128,7 +123,7 @@ class SGLangPlacement:
 
     @staticmethod
     def check_local_placement(query, deployment):
-        platform = platform_backend().deployment(deployment, 1, False)
+        platform = AscendDeployment(deployment, 1, False)
         operand = query.get("features", {}).get("transport") if query.get("work") == "collective" else None
         if operand and len(operand["required"]) > 1 and (
             platform.single_device or max(operand["required"]) >= len(deployment["physical_devices"])
@@ -158,7 +153,7 @@ class LocalCut:
 
     @classmethod
     def workers(cls, job, deployment, tp, *, domain=None):
-        placement = platform_backend().deployment(deployment, tp, False)
+        placement = AscendDeployment(deployment, tp, False)
         if tp > 1:
             job["single_device"] = placement.single_device
             if domain is not None:
@@ -201,7 +196,7 @@ class LocalRule:
         session = self.common_session(queries, deployment)
         cut = self.cut(queries, session, deployment, arguments)
         selection = {**deployment, "physical_devices": cut.cards}
-        platform = platform_backend().deployment(selection, len(cut.cards), False)
+        platform = AscendDeployment(selection, len(cut.cards), False)
         image = DockerImage.inspect(arguments.source_image)
         revision = WorkerDomain.image_revision(image)
 
@@ -213,7 +208,7 @@ class LocalRule:
         options = platform.options(latency_only=not self.runtime_trace, host_timing=cut.host_timing)
 
         return NativeAttempt(arguments, inputs, options, [cut.worker or self.worker], mounts,
-                             platform_backend().deployment, limit)
+                             AscendDeployment, limit)
 
     @staticmethod
     def asset(name, product, answers):
@@ -226,7 +221,7 @@ class LocalRule:
     @staticmethod
     def physical_card(domain, deployment):
         workers = max(map(int, domain["worker_roles"])) + 1
-        placement = platform_backend().deployment(deployment, workers, False)
+        placement = AscendDeployment(deployment, workers, False)
         return placement.card(WorkerDomain.rank(domain))
 
     def binary(self):
@@ -240,41 +235,11 @@ class LocalRule:
                                options.timeout if seconds is None else min(options.timeout, seconds))
 
 
-scheduler_batch_rule = RuleName("scheduler_batch")
+scheduler_batch_rule = "sglang.ascend.scheduler_batch"
 
 
-class CopyOperand:
-    @staticmethod
-    def runtime(domain):
-        return {k: domain[k] for k in ("device", "torch", platform_domain().runtime_domain_key)}
-
-    @staticmethod
-    def operand(definition, interval, transport):
-        work = definition["work"][interval]
-        copy = work.get("copy")
-        if work["kind"] != "transfer" or not copy or copy["caller"] not in device_runtime().copy_sampler.directions:
-            return None
-        service = device_runtime().copy_sampler.service(copy["caller"])
-        resource = definition["resources"][work["resource"]]
-        if (transport != service or any(copy[key] != service[key] for key in ("implementation", "direction"))
-                or [resource["kind"], resource["role"]] != service["resource"]):
-            return None
-        return copy["caller"], copy["tensor"]["dtype"], copy["element_bytes"]
-
-    @classmethod
-    def matches(cls, query):
-        return (query.get("work") == "transfer" and WorkerDomain.native_domain(query["domain"])
-                and cls.operand(query["definition"], query["interval"], query["features"].get("transport")) is not None)
-
-    @classmethod
-    def point(cls, query):
-        features = query["features"]
-        caller, dtype, width = cls.operand(query["definition"], query["interval"], features["transport"])
-        size = features["axes"].get("transfer.bytes")
-        if (features["phase"] or set(features["axes"]) != {"transfer.bytes"} or type(width) is not int or width <= 0
-                or type(size) is not int or size <= 0 or size % width):
-            raise EvidenceGap("unbound_copy_operand", caller=caller, dtype=dtype, axes=features["axes"])
-        return caller, dtype, width, size
+def runtime_identity(domain: dict) -> dict:
+    return {key: domain[key] for key in ("device", "torch", ASCEND.runtime_domain_key)}
 
 
 embedding_rule = "sglang.vocab_parallel_embedding"

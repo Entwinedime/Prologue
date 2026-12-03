@@ -4,10 +4,9 @@ import os
 from pathlib import Path
 
 from prologue.common.io import read_json
-from prologue.workers.registry import entry
 
 
-def install():
+def install() -> None:
     """Register the installed framework observation plugin inside the native process selected by the worker."""
 
     session = os.environ.get("PROLOGUE_GRAPH_SESSION")
@@ -15,5 +14,6 @@ def install():
         return
 
     # The upstream plugin can load outside any capture, including a CPU-only worker.
-    description = read_json(Path(session))
-    entry("observation.plugin", description).install(description)
+    from prologue.integrations.frameworks.sglang.observation import plugin
+
+    plugin.install(read_json(Path(session)))

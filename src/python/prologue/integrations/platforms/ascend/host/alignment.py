@@ -1,10 +1,10 @@
 """Pair external and native host intervals without granting timing to an unmatched cut."""
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from prologue.common.observation import ThreadService
+from prologue.common.timing import ThreadActivity, ThreadService
 from prologue.integrations.platforms.ascend.trace_store import (
     HOST_WAITS,
     Interval,
@@ -12,6 +12,8 @@ from prologue.integrations.platforms.ascend.trace_store import (
     NativeInterval,
     ThreadIntervals,
 )
+
+from ..analysis.trace import AscendTrace
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,13 +31,13 @@ class HostCuts:
         self.misses = Counter()
         self.scopes = {}
 
-    def own(self, scope, intervals):
+    def own(self, scope: int, intervals: Iterable[Interval]) -> None:
         windows = self.scopes.setdefault(scope, {})
         for item in intervals:
             begin, end = windows.get(item.thread, (item.begin, item.end))
             windows[item.thread] = min(begin, item.begin), max(end, item.end)
 
-    def owns(self, scope, thread, begin, end):
+    def owns(self, scope: int, thread: int, begin: int, end: int) -> bool:
         window = self.scopes.get(scope, {}).get(thread)
         if window is not None and window[0] <= begin <= end <= window[1]:
             return True
@@ -43,16 +45,16 @@ class HostCuts:
         self.misses["unowned_host_interval"] += 1
         return False
 
-    def point(self, thread, position, target_thread, target_position):
+    def point(self, thread: int, position: int, target_thread: int, target_position: int) -> None:
         key, mapped = (thread, position), HostCutAnchor(target_thread, target_position)
         if self.points.setdefault(key, mapped) != mapped:
             self.points[key] = None
 
-    def anchors(self, source, target):
+    def anchors(self, source: Interval, target: Interval) -> None:
         self.point(source.thread, source.begin, target.thread, target.begin)
         self.point(source.thread, source.end, target.thread, target.end)
 
-    def runtime_call(self, source, target):
+    def runtime_call(self, source: NativeInterval, target: NativeInterval) -> None:
         self.anchors(source, target)
         native = target.record
         if native.api == "aclrtMemcpy" and native.bytes and source.record.result == 0:
@@ -82,7 +84,7 @@ class HostCuts:
             total += measured
         return total
 
-    def synchronous_copy(self, scope, thread, begin, end):
+    def synchronous_copy(self, scope: int, thread: int, begin: int, end: int) -> tuple[int, list[int]] | None:
         measured = self.copies.get((thread, begin, end))
         if measured is None or self.service.within(
             self.service.unavailable.get(measured.thread, ()), measured.begin, measured.end
@@ -96,8 +98,12 @@ class HostCuts:
 
 
 class AscendHostAlignment:
-    def __init__(self, trace, source_scopes, scopes, commands, runtime, activity, auxiliary, cold,
-                 *, observer_intervals=()):
+    def __init__(
+        self, trace: AscendTrace, source_scopes: list[dict], scopes: list[dict],
+        commands: Sequence[tuple[str, tuple[int, int, int], tuple[int, int, int]]], runtime: Sequence[dict],
+        activity: Sequence[ThreadActivity], auxiliary: Sequence[tuple[int, int, int]],
+        cold: Iterable[tuple[int, int, int]], *, observer_intervals: Iterable[tuple[int, int, int]]=(),
+    ) -> None:
         self.trace = trace
         self.posts = {scope["id"]: scope["local_exchanges"] for scope in source_scopes if scope.get("local_exchanges")}
         self.observed = {scope["id"]: Interval(*scope["raw_interval"], scope["thread"], scope) for scope in scopes[1:]}
@@ -151,10 +157,10 @@ class AscendHostAlignment:
         row = call.record
         return row.api, row.tasks, row.bytes, row.direction
 
-    def calls(self, values):
+    def calls(self, values: Sequence[NativeInterval]) -> list[NativeInterval]:
         return [row for row in values if row.record.api in self.apis]
 
-    def submission_cuts(self, cuts, declared, measured):
+    def submission_cuts(self, cuts: HostCuts, declared: Sequence[dict], measured: Interval[dict]) -> None:
         timed = measured.record.get("local_submissions", ())
         operands = [(row["operation"], row["dtype"], row["bytes"]) for row in declared]
         if (operands != [(row["operation"], row["dtype"], row["bytes"]) for row in timed]
@@ -171,7 +177,8 @@ class AscendHostAlignment:
 
             cuts.point(origin.thread, origin.begin, measured.thread, stamp)
 
-    def runtime_matches(self, cuts, old, new, strict):
+    def runtime_matches(self, cuts: HostCuts, old: Sequence[NativeInterval], new: Sequence[NativeInterval], strict: bool
+    ) -> Iterable[tuple[NativeInterval, NativeInterval]] | None:
         original = [self.signature(row) for row in old]
         measured = [self.signature(row) for row in new]
         if original != measured:
@@ -191,7 +198,9 @@ class AscendHostAlignment:
 
         return zip(old, new, strict=True)
 
-    def queues(self, commands):
+    def queues(
+        self, commands: Sequence[tuple[str, tuple[int, int, int], tuple[int, int, int]]],
+    ) -> tuple[dict[int, list[tuple[str, Interval, Interval]]], dict[int, list[tuple[str, Interval, Interval]]]]:
         previous, current = defaultdict(list), defaultdict(list)
         for key, enqueue in sorted(self.trace.enqueue.items(), key=lambda row: row[1].begin):
             scope = self.trace.owner(enqueue)
@@ -211,7 +220,7 @@ class AscendHostAlignment:
 
         return previous, current
 
-    def cuts(self, pairs, queries, *, strict_runtime=False):
+    def cuts(self, pairs: dict[int, int], queries: Sequence[dict], *, strict_runtime: bool = False) -> HostCuts:
         result = HostCuts(self.service)
         for scope, target in pairs.items():
             old_scope = self.trace.scopes[scope]

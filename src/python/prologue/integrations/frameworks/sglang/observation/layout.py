@@ -3,26 +3,22 @@
 from __future__ import annotations
 
 from prologue.common.io import read_json, write_json
-from prologue.integrations.bindings import device_runtime
 from prologue.integrations.frameworks.sglang.observation.kv_evidence import NativeKvFacts
-from prologue.integrations.frameworks.sglang.shared.configuration import (
-    AttentionCatalog,
-)
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
-from prologue.integrations.frameworks.sglang.shared.resources import SourceLayout
+from prologue.integrations.frameworks.sglang.shared.lowering import AttentionCatalog, SourceLayout, stream_declarations
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks, tensor_layouts
+from prologue.integrations.platforms.ascend.analysis.observation import AscendObservation
 
 
 def observed_graph(directory, rank, recording, trace, *, evidence):
-    runtime = device_runtime()
-    recording["scopes"] = SourceLayout(recording["environment"], runtime.tensor_layouts).lower(recording["scopes"])
-    return runtime.observation(directory, rank, recording, trace, evidence=evidence)
+    recording["scopes"] = SourceLayout(recording["environment"], tensor_layouts).lower(recording["scopes"])
+    return AscendObservation(directory, rank, recording, trace, evidence=evidence)
 
 
 def serving_facts(directory, rank, trace, *, evidence):
     native = NativeKvFacts(directory, rank)
     recording = native.document()
     observation = observed_graph(directory, rank, recording, trace, evidence=evidence)
-    observation.name_streams(*PipelineABI.stream_declarations(recording))
+    observation.name_streams(*stream_declarations(recording))
     facts = observation.document()
     facts["resources"] = SourceLayout.resource_bindings(facts)
     native.connect_metadata(facts)
@@ -33,6 +29,6 @@ def serving_facts(directory, rank, trace, *, evidence):
 
 def publish_cuts(source, work, rank, identities, runner, output):
     catalog = AttentionCatalog.extract(
-        source, work, rank, identities, read_json(runner), device_runtime().scoped_tasks.source
+        source, work, rank, identities, read_json(runner), ScopedTasks.source
     )
     write_json(output, catalog)

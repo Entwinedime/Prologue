@@ -6,21 +6,24 @@ import ast
 import inspect
 import sys
 import textwrap
+from collections.abc import Callable, Sequence
+from types import FrameType, TracebackType
+from typing import Any
 
-from prologue.integrations.bindings import platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
 from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
+from prologue.integrations.platforms.ascend.spec import ASCEND
+
+from .calls import CallSegments
 
 
 class AllocationABI:
     def __init__(self, implementation: str) -> None:
-        if implementation != symbols().paged_allocator:
-            raise ValueError(f"allocation structure has no declared implementation: {implementation}")
         self.implementation = implementation
 
-    def branch(self, members, page_size, decode):
+    def branch(self, members: Sequence[dict], page_size: int, decode: bool) -> str:
         if page_size == 1:
             return "token"
         pages = sum(
@@ -35,26 +38,28 @@ class AllocationABI:
         return self.extend_branch(pages)
 
     @staticmethod
-    def extend_branch(pages):
-        limit = platform_domain().paged_extend_kernel_limit
-        return "extend_kernel" if limit is None or pages < limit else "extend_naive"
+    def extend_branch(pages: int) -> str:
+        limit = ASCEND.paged_extend_kernel_limit
+        return "extend_kernel" if pages < limit else "extend_naive"
 
 
 class AllocationPrefixes:
     """Wrap each native prefix expression, leaving its branch and enclosing loop native."""
 
-    def __init__(self, calls) -> None:
-        alloc_for_extend = resolve(symbols().alloc_for_extend)
+    def __init__(self, calls: CallSegments) -> None:
+        alloc_for_extend = resolve(SYMBOLS.alloc_for_extend)
 
         self.calls = calls
         self.original = inspect.unwrap(alloc_for_extend)
         lines, start = inspect.getsourcelines(self.original)
         native = ast.parse(textwrap.dedent("".join(lines))).body[0]
         ast.increment_lineno(native, start - 1)
-        assignment, = [node for node in ast.walk(native) if isinstance(node, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == "last_loc" for target in node.targets)
-                       and isinstance(node.value, ast.ListComp)]
-        comprehension = assignment.value
+        comprehensions = []
+        for node in ast.walk(native):
+            match node:
+                case ast.Assign(targets=[ast.Name(id="last_loc")], value=ast.ListComp() as comprehension):
+                    comprehensions.append(comprehension)
+        (comprehension,) = comprehensions
         generator, = comprehension.generators
         item, batch = generator.target.id, native.args.args[0].arg
 
@@ -91,15 +96,15 @@ class AllocationPrefixes:
              self.original.__globals__, namespace)
         self.instrumented = namespace["instrument"](self.prefix)
 
-    def install(self):
-        HookTable.replace(symbols().alloc_for_extend, self.allocate)
+    def install(self) -> None:
+        HookTable.replace(SYMBOLS.alloc_for_extend, self.allocate)
 
-    def allocate(self, batch):
+    def allocate(self, batch: Any) -> Any:
         if not self.calls.enabled or self.calls.current.get() is None:
             return self.original(batch)
         return self.instrumented(batch)
 
-    def prefix(self, native, index, prefix, batch):
+    def prefix(self, native: Callable[..., Any], index: int, prefix: Sequence[int], batch: Any) -> Any:
         parent = self.calls.current.get()
         work = {**parent.work, "context": {"member": parent.work["members"][index]}}
 
@@ -112,32 +117,34 @@ class AllocationPrefixes:
 
 
 class AllocationIndices:
-    def __init__(self, calls):
+    def __init__(self, calls: CallSegments) -> None:
         self.calls = calls
 
-    def install(self):
-        alloc_extend_naive = resolve(symbols().paged_alloc_extend_naive)
-
+    def install(self) -> None:
+        alloc_extend_naive = resolve(SYMBOLS.paged_alloc_extend_naive)
 
         original = inspect.unwrap(alloc_extend_naive)
         lines, start = inspect.getsourcelines(original)
         definition = ast.parse(textwrap.dedent("".join(lines))).body[0]
-        loop, = [node for node in definition.body if isinstance(node, ast.For)]
+        loop, = (node for node in definition.body if isinstance(node, ast.For))
         self.code = original.__code__
         self.begin, self.end = start + loop.lineno - 1, start + loop.end_lineno - 1
         self.parts = {}
         names = {"num1": "existing_page", "num2": "full_pages", "num3": "last_page"}
 
         for branch in loop.body:
-            if isinstance(branch, ast.If) and isinstance(branch.test, ast.Name):
-                name = names[branch.test.id]
-                for statement in branch.body:
-                    for line in range(start + statement.lineno - 1, start + statement.end_lineno):
-                        self.parts[line] = name
+            match branch:
+                case ast.If(test=ast.Name(id=region), body=statements):
+                    for statement in statements:
+                        for line in range(start + statement.lineno - 1, start + statement.end_lineno):
+                            self.parts[line] = names[region]
 
-        HookTable.around(symbols().paged_alloc_extend_naive, self.invoke)
+        HookTable.around(SYMBOLS.paged_alloc_extend_naive, self.invoke)
 
-    def invoke(self, original, prefix_lens, seq_lens, last_loc, free_pages, out_indices, page_size, device):
+    def invoke(
+        self, original: Callable[..., Any], prefix_lens: Any, seq_lens: Any, last_loc: Any, free_pages: Any,
+        out_indices: Any, page_size: int, device: str,
+    ) -> Any:
         arguments = (prefix_lens, seq_lens, last_loc, free_pages, out_indices, page_size, device)
         if not self.calls.enabled or self.calls.current.get() is None:
             return original(*arguments)
@@ -157,12 +164,12 @@ class AllocationIndices:
 
 
 class AllocationIteration:
-    def __init__(self, owner, original, output):
+    def __init__(self, owner: AllocationIndices, original: Callable[..., Any], output: Any) -> None:
         self.owner, self.original, self.output = owner, original, output
         self.parent = owner.calls.current.get()
         self.active = None
 
-    def observe(self, native, event, argument):
+    def observe(self, native: FrameType, event: str, argument: Any) -> Callable | None:
         if native.f_code is not self.owner.code:
             return None
         if event == "line":
@@ -180,7 +187,7 @@ class AllocationIteration:
 
         return self.observe
 
-    def start(self, index):
+    def start(self, index: int) -> None:
         work = dict(self.parent.work)
         work["context"] = {"member": work["members"][index]}
         inputs = {name: value for name, value in self.parent.tensor_inputs.items() if name != "cache_locations"}
@@ -198,14 +205,16 @@ class AllocationIteration:
         frame.tensor_outputs = outputs
         self.active = manager, frame
 
-    def finish(self, error):
+    def finish(
+        self, error: tuple[type[BaseException] | None, BaseException | None, TracebackType | None],
+    ) -> None:
         if self.active is not None:
             manager, self.active = self.active[0], None
             manager.__exit__(*error)
 
 
 class BatchPreparation(ActionCall):
-    def __init__(self, calls, batch, mode) -> None:
+    def __init__(self, calls: CallSegments, batch: Any, mode: str) -> None:
         if mode == "decode":
             contexts = batch.seq_lens_cpu.tolist()
             lengths = [1] * len(batch.reqs)
@@ -223,18 +232,17 @@ class BatchPreparation(ActionCall):
         )
         self.batch = batch
 
-    def complete(self):
+    def complete(self) -> None:
         self.outputs = BatchTensors.boundaries(self.batch)
 
 
 class BatchTransform(ActionCall):
     @staticmethod
-    def private(operation, members):
-
+    def private(operation: str, members: int) -> bool:
         # Native filter_batch returns before accessing tensors when its input batch is empty.
         return operation == "filter" and members == 0
 
-    def __init__(self, calls, operation, batch, other=None) -> None:
+    def __init__(self, calls: CallSegments, operation: str, batch: Any, other: Any=None) -> None:
         super().__init__(
             "batch_transform",
             {
@@ -267,7 +275,7 @@ class BatchTransform(ActionCall):
         if operation == "mix":
             self.parameters["input_tokens"] = self.parameters["left_tokens"] + self.parameters["right_tokens"]
 
-    def complete(self):
+    def complete(self) -> None:
         before, after = self.parameters["left_members"], len(self.batch.reqs)
         self.parameters["members"] = after
         outcome = self.filter_outcome(before, after) if self.transformation == "filter" else self.transformation
@@ -287,12 +295,12 @@ class BatchTransform(ActionCall):
         }
 
     @staticmethod
-    def filter_outcome(before, after):
+    def filter_outcome(before: int, after: int) -> str:
         return "unchanged" if after == before else "empty" if after == 0 else "subset"
 
 
 class BatchAllocation(ActionCall):
-    def __init__(self, calls, batch, decode) -> None:
+    def __init__(self, calls: CallSegments, batch: Any, decode: bool) -> None:
         parent = calls.current.get()
         super().__init__("allocation", dict(parent.parameters), dict(parent.work))
         self.inputs = {"sequence_lengths": (batch.seq_lens, ["members"])}
@@ -303,7 +311,7 @@ class BatchAllocation(ActionCall):
         if not decode:
             parent.tensor_outputs.update(self.inputs)
 
-    def complete(self, result, decode):
+    def complete(self, result: Any, decode: bool) -> None:
         self.outputs.update(self.inputs)
         self.outputs["cache_locations"] = (result if decode else result[0]), ["input_tokens"]
         if not decode:
@@ -311,14 +319,14 @@ class BatchAllocation(ActionCall):
 
 
 class BatchSelection:
-    def __init__(self, calls, *, retain_preparation=False) -> None:
+    def __init__(self, calls: CallSegments, *, retain_preparation: bool=False) -> None:
         self.calls = calls
         self.retain_preparation = retain_preparation
         self.prepared = None
         self.steps = 0
         self.admissions = {}
 
-    def select(self, original, scheduler, *args, **kwargs):
+    def select(self, original: Callable[..., Any], scheduler: Any, *args: Any, **kwargs: Any) -> Any:
         if not self.calls.enabled:
             return original(scheduler, *args, **kwargs)
 
@@ -347,11 +355,11 @@ class BatchSelection:
                 self.prepared = batch, preparation
         return batch
 
-    def preparation(self, batch):
+    def preparation(self, batch: Any) -> dict[str, Any] | None:
         if self.prepared is not None and self.prepared[0] is batch:
             return self.prepared[1]
 
-    def prepare(self, original, batch):
+    def prepare(self, original: Callable[..., Any], batch: Any) -> Any:
         if not self.calls.enabled:
             return original(batch)
         mode = {"prepare_for_extend": "prefill", "prepare_for_decode": "decode", "prepare_for_idle": "idle"}[
@@ -371,7 +379,7 @@ class BatchSelection:
 
         return result
 
-    def allocate(self, original, batch, token_per_req=None):
+    def allocate(self, original: Callable[..., Any], batch: Any, token_per_req: int | None=None) -> Any:
         decode = token_per_req is not None
         arguments = (batch, token_per_req) if decode else (batch,)
         if not self.calls.enabled or self.calls.current.get() is None:
@@ -390,7 +398,10 @@ class BatchSelection:
 
         return result
 
-    def transform(self, operation, original, batch, arguments, keywords, other=None):
+    def transform(
+        self, operation: str, original: Callable[..., Any], batch: Any,
+        arguments: tuple[Any, ...], keywords: dict[str, Any], other: Any = None,
+    ) -> Any:
         parent = self.calls.current.get()
         if (not self.calls.enabled or parent is None
                 or parent.host_only and BatchTransform.private(operation, len(batch.reqs))):
@@ -405,16 +416,16 @@ class BatchSelection:
 
         return result
 
-    def filter(self, original, batch, *args, **kwargs):
+    def filter(self, original: Callable[..., Any], batch: Any, *args: Any, **kwargs: Any) -> Any:
         return self.transform("filter", original, batch, args, kwargs)
 
-    def merge(self, original, batch, other):
+    def merge(self, original: Callable[..., Any], batch: Any, other: Any) -> Any:
         return self.transform("merge", original, batch, (other,), {}, other)
 
-    def mix(self, original, batch, other):
+    def mix(self, original: Callable[..., Any], batch: Any, other: Any) -> Any:
         return self.transform("mix", original, batch, (other,), {}, other)
 
-    def synchronize(self, original, adapter, batch):
+    def synchronize(self, original: Callable[..., Any], adapter: Any, batch: Any) -> Any:
         if not self.calls.enabled or self.calls.current.get() is None:
             return original(adapter, batch)
         work = self.calls.work(batch)
@@ -426,7 +437,7 @@ class BatchSelection:
         with self.calls.call("batch_sync", original, parameters={}, work=work):
             return original(adapter, batch)
 
-    def gather(self, original, info, device, group):
+    def gather(self, original: Callable[..., Any], info: Any, device: str, group: Any) -> Any:
         if not self.calls.enabled or self.calls.current.get() is None:
             return original(info, device, group)
         work = self.calls.current.get().work
@@ -442,7 +453,7 @@ class BatchSelection:
         with self.calls.call("batch_sync_exchange", original, parameters={}, work=work) as frame:
             result = original(info, device, group)
             if observing:
-                get_tp_group = resolve(symbols().get_tp_group)
+                get_tp_group = resolve(SYMBOLS.get_tp_group)
 
                 # Native all_gather already materialized these Python results; observation performs no device read.
                 frame.values["batch_sync"] = {
@@ -464,8 +475,8 @@ class BatchSelection:
     def install(self) -> None:
         AllocationIndices(self.calls).install()
         AllocationPrefixes(self.calls).install()
-        HookTable.around(symbols().mlp_sync_batch_info_all_gather, self.gather)
-        owner = symbols().schedule_batch + "."
+        HookTable.around(SYMBOLS.mlp_sync_batch_info_all_gather, self.gather)
+        owner = SYMBOLS.schedule_batch + "."
 
         for method, hook in (
             ("prepare_for_extend", self.prepare),
@@ -478,6 +489,6 @@ class BatchSelection:
             HookTable.around(owner + method, hook)
 
         for method in ("alloc_for_extend", "alloc_for_decode"):
-            HookTable.around(symbols().common + "." + method, self.allocate)
-        HookTable.around(symbols().scheduler_get_next_batch_to_run, self.select)
-        HookTable.around(symbols().scheduler_dp_attn_adapter_prepare_mlp_sync_batch, self.synchronize)
+            HookTable.around(SYMBOLS.common + "." + method, self.allocate)
+        HookTable.around(SYMBOLS.scheduler_get_next_batch_to_run, self.select)
+        HookTable.around(SYMBOLS.scheduler_dp_attn_adapter_prepare_mlp_sync_batch, self.synchronize)

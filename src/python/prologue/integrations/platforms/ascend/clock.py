@@ -1,14 +1,14 @@
 """Relate native counter coordinates to independently sampled host RAW time."""
 
 from bisect import bisect_right
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from itertools import pairwise
 from math import ceil
 
-from prologue.common.observation import DeviceCalibration
+from prologue.common.timing import DeviceCalibration
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,15 +64,6 @@ class HostClockCalibration:
         lower, upper, ticks = self.weighted_bounds(counter)
         quotient, remainder = divmod(lower + upper, 2 * ticks)
         return quotient + int(remainder > ticks or (remainder == ticks and quotient % 2 == 1))
-
-    def recorder_intervals(self, marks: Iterable[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
-        intervals = []
-        for thread, counter, end in marks:
-            # Exclude only time known to belong to the recorder.
-            _, begin = self.bounds(counter)
-            if begin < end:
-                intervals.append((thread, begin, end))
-        return intervals
 
     def diagnostics(self) -> dict:
         slopes = [

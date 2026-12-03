@@ -16,8 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import device_runtime, platform_domain, route
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, image_revision, resolve
 from prologue.integrations.frameworks.sglang.observation.window import (
     EngineSubmissions,
     NativeProfiles,
@@ -27,13 +26,14 @@ from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmis
 from prologue.integrations.frameworks.sglang.shared.configuration import (
     CaptureInput,
     InstanceConfiguration,
-    NativeConfiguration,
 )
+from prologue.integrations.platforms.ascend.placement import WorkerPlacement
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 def run_native_scheduler(server_args, port_args, gpu_id, *args):
-    device_runtime().bind_worker(gpu_id)
-    resolve(symbols().run_scheduler_process)(server_args, port_args, gpu_id, *args)
+    WorkerPlacement.bind_worker(gpu_id)
+    resolve(SYMBOLS.run_scheduler_process)(server_args, port_args, gpu_id, *args)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +43,6 @@ class ServingObservation:
     observe_all_workers: bool
     local_shards: bool
     resource_trace: bool
-    service_reference: bool
     latency_only: bool
     batch_timing: bool
     host_timing: bool
@@ -232,7 +231,7 @@ class NativeServingInstance:
 
             scheduler = run_staged_scheduler
 
-        class Engine(resolve(symbols().engine)):
+        class Engine(resolve(SYMBOLS.engine)):
             run_scheduler_process_func = staticmethod(scheduler)
 
         options = self.instance.configuration.runner_options(self.model)
@@ -243,14 +242,14 @@ class NativeServingInstance:
         if mode != "null":
             options.update(
                 disaggregation_mode=mode,
-                disaggregation_transfer_backend=platform_domain().pd_transfer,
+                disaggregation_transfer_backend=ASCEND.pd_transfer,
                 disaggregation_bootstrap_port=bootstrap["port"],
                 disaggregation_decode_enable_radix_cache=mode == "decode" and self.configuration["prefix_cache"],
             )
 
         # Native argument normalization can change EP size; reject that change before loading weights or
         # launching workers.
-        resolve(symbols().load_plugins)()
+        resolve(SYMBOLS.load_plugins)()
         args = Engine.server_args_class(**options)
         if (args.tp_size, args.pp_size, args.ep_size) != (self.tp, self.pp, self.ep):
             raise ValueError("native configuration changed the requested parallel topology")
@@ -287,7 +286,7 @@ class NativeServingInstance:
         os.environ["SGLANG_PLUGINS"] = "prologue"
 
         if self.ep > 1:
-            os.environ.update(device_runtime().expert_environment)
+            os.environ.update(ASCEND.expert_environment)
 
         engine_class, args = self.engine_configuration(mode, bootstrap, rendezvous)
 
@@ -409,19 +408,17 @@ class NativeServingSession:
     """Supervise all native instances so a child failure reaches the owner before the rest are torn down."""
 
     def __init__(self, job, output, mode, local_shards, attention_sites, *, batch_timing=False):
-        self.framework_revision = NativeConfiguration.upstream_revision(route().revision)
+        self.framework_revision = image_revision()
         serving = CaptureInput(job)
         self.output = output.resolve()
         resource_trace = mode == "resource-trace"
-        service_reference = mode == "service-reference"
         host_timing = mode == "host-timing"
         performance_timing = mode == "performance-timing"
         latency_only = mode == "latency-only" or host_timing or performance_timing or bool(attention_sites)
         options = ServingObservation(
-            observe_all_workers=serving.observe_all_workers or service_reference,
+            observe_all_workers=serving.observe_all_workers,
             local_shards=local_shards,
-            resource_trace=resource_trace or service_reference,
-            service_reference=service_reference,
+            resource_trace=resource_trace,
             latency_only=latency_only,
             batch_timing=batch_timing or performance_timing,
             host_timing=host_timing,

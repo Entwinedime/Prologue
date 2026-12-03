@@ -8,9 +8,10 @@ from tempfile import TemporaryDirectory
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.rules import EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
-from prologue.integrations.bindings import RuleName, device_runtime, platform_domain
-from prologue.integrations.frameworks.sglang.shared.batches import BatchOperands
-from prologue.integrations.frameworks.sglang.shared.configuration import AttentionCatalog, NativeConfiguration
+from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
+from prologue.integrations.frameworks.sglang.shared.lowering import AttentionCatalog, BatchOperands
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 from ..contracts import LocalCut, LocalRule, WorkerDomain, scheduler_batch_rule
 from ..evidence import CostSamples
@@ -19,7 +20,7 @@ from ..readback import BatchReadback, WorkerCapture
 
 
 class LocalWorkerBinding(LocalRule):
-    name = RuleName("worker_initialization")
+    name = "sglang.ascend.worker_initialization"
     conditions = ("worker_initial_state",)
 
     def matches(self, query):
@@ -28,7 +29,7 @@ class LocalWorkerBinding(LocalRule):
         structures = query["domain"]["instances"]
         structure = structures.get("null", {})
         return (structures.keys() == {"null"} and len(query["instances"]) == 1
-                and structure["attention_backend"] in platform_domain().strided_attention
+                and structure["attention_backend"] in ASCEND.strided_attention
                 and structure["pp"] == structure["ep"] == 1
                 and "expert_layout" not in query["instances"][0]["readback"]["implementation"])
 
@@ -405,7 +406,7 @@ class LocalSchedulerBatch(LocalRule):
                     runner = {key: job[key] for key in ("model", "configuration")}
                     sampling = AttentionCatalog.from_catalog(
                         worker.source, worker.source / "sdk/trace.json", worker.rank, catalog, evidence, runner,
-                        device_runtime().scoped_tasks.source,
+                        ScopedTasks.source,
                     )
                     if sampling["cuts"]:
                         facts = facts | {"sampling": sampling}

@@ -1,10 +1,8 @@
 """Lower physical queue posts and signal waits to graph dependencies."""
 
-from __future__ import annotations
-
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 
 from prologue.integrations.platforms.ascend.analysis.commands import (
     NativeStreamCall,
@@ -39,7 +37,6 @@ class QueueDependencies:
 
     def __init__(self, graph: ObservedSpans) -> None:
         self.graph = graph
-        self.repeated_host_waits = set()
 
     def submission(self, task: StreamCommand) -> None:
         api, post = self.graph.streams.posting(task)
@@ -100,7 +97,7 @@ class QueueDependencies:
         if last is not None:
             self.submission_tail(last)
 
-    def synchronization(self, signal_inputs) -> None:
+    def synchronization(self, signal_inputs: dict[tuple[int, int], str]) -> None:
         syncs, waits = HOST_WAITS, self.graph.trace.stream_waits
         self.graph.streams.submission_frontiers(self.graph.staged_boundaries)
         self.validate_wait_sources(syncs | waits)
@@ -165,7 +162,6 @@ class QueueDependencies:
                 key = owner, completion["span"], caller["span"], stream, region, frontier
 
                 if key == previous_wait:
-                    self.repeated_host_waits.add((native.thread, native.begin))
                     continue
                 previous_wait = key
 
@@ -204,7 +200,7 @@ class QueueDependencies:
         if signal_inputs:
             raise ValueError(f"declared event waits have no native synchronization evidence: {signal_inputs}")
 
-    def validate_wait_sources(self, api_names) -> None:
+    def validate_wait_sources(self, api_names: Collection[str]) -> None:
         for api in self.graph.trace.apis.values():
             if api.record.api_id not in api_names:
                 continue
@@ -224,7 +220,10 @@ class QueueDependencies:
             if not native:
                 raise ValueError(f"required synchronization lacks native resource identity: {api.record.api_id}")
 
-    def completion_edges(self, owner, signal, completion, tasks, *, event_wait, signal_inputs) -> None:
+    def completion_edges(
+        self, owner: int, signal: int | None, completion: dict, tasks: list[StreamCommand], *, event_wait: bool,
+        signal_inputs: dict[tuple[int, int], str],
+    ) -> None:
         if (owner, signal) in signal_inputs:
             self.graph.scopes[owner]["ports"].append(
                 {

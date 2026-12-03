@@ -1,21 +1,19 @@
 """Acquire receiver table and vocabulary cuts through their native worker entry points."""
 
-from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from prologue.common.cost import ServiceSamples, cost_features, cost_identity
+from prologue.common.cost import cost_identity
 from prologue.common.io import read_json
 from prologue.host.acquisition.rules import EvidenceGap
 from prologue.host.libraries.release import asset_path
 from prologue.host.performance.requirements import MeasuredWork
-from prologue.integrations.bindings import RuleName, device_runtime, platform_backend
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
-from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
+from prologue.integrations.frameworks.sglang.shared.lowering import bind_location_rows
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 
-from ..contracts import CopyOperand, LocalCut, LocalRule, WorkerDomain, embedding_rule
-from ..endpoints import copy_sizes
+from ..contracts import LocalCut, LocalRule, WorkerDomain, embedding_rule
 from ..evidence import CostSamples
 from ..host_samples import HostCostSamples
 from ..readback import WorkerCapture
@@ -60,8 +58,8 @@ class LocalPrebuilt(LocalRule):
 
         impl = domain["implementation"]
         if (not impl["cache"]["disabled"] or capacity["page_size"] != impl["page_size"]
-                or impl["allocator"] != symbols().paged_allocator
-                or impl["cache"]["type"] != symbols().chunk_cache):
+                or impl["allocator"] != SYMBOLS.paged_allocator
+                or impl["cache"]["type"] != SYMBOLS.chunk_cache):
             raise EvidenceGap("unsupported_receiver_pool", allocator=impl["allocator"], cache=impl["cache"])
 
         batches = [self.operands(q) for q in queries]
@@ -111,7 +109,7 @@ class LocalPrebuilt(LocalRule):
                 answers.append({"status": "untriggered", "missing": "matching_receiver_writes_and_readable_kv"})
                 continue
 
-            BatchTensors.bind_location_rows(call, row["request_slots"], row["writes"])
+            bind_location_rows(call, row["request_slots"], row["writes"])
             answers.append({"status": "qualified", "asset": "structure/receiver.json"})
 
         # One observation contains all calls. A failed readback would make a shared source unsafe to import.
@@ -230,7 +228,7 @@ class LocalEmbedding(LocalRule):
                 raise EvidenceGap("different_sessions_required", conditions=["model_domain", "embedding_call"])
             ranks.add(rank)
 
-        placement = platform_backend().deployment(deployment, domain["parallel"]["logical_tp"], False)
+        placement = AscendDeployment(deployment, domain["parallel"]["logical_tp"], False)
         impl = domain["implementation"]
         job = {"domain": domain, "ranks": sorted(ranks), "phase": first["condition"]["phase"],
                "tokens": count, "single_device": placement.single_device}
@@ -293,96 +291,4 @@ class LocalEmbedding(LocalRule):
         return assets, answers
 
 
-class LocalCopies(CopyOperand, LocalRule):
-    name = RuleName("synchronous_tensor_copy", platform_only=True)
-    worker = "--local-copy"
-    priority = 10
-    source_window = True
-    conditions = ("physical_device", "framework_revision", "runtime")
-
-    @classmethod
-    def session_key(cls, query, deployment):
-        domain = query["domain"]
-        card = cls.physical_card(domain, deployment)
-        return card, domain["implementation"]["framework_revision"], cls.runtime(domain)
-
-    def cut(self, queries, session, deployment, arguments):
-        card, revision, runtime = session
-        operands = defaultdict(lambda: defaultdict(set))
-        for query in queries:
-            caller, dtype, width, size = self.point(query)
-            for point in copy_sizes(query, width, size):
-                operands[caller, dtype, width][point].add(WorkerDomain.rank(query["domain"]))
-
-        cuts = [{"caller": caller, "dtype": dtype, "element_bytes": width,
-                 "points": [{"bytes": size, "ranks": sorted(ranks)} for size, ranks in sorted(sizes.items())]}
-                for (caller, dtype, width), sizes in sorted(operands.items())]
-        return LocalCut({"runtime": runtime, "operands": cuts}, [card], revision)
-
-    def measurements(self, recording):
-        manifest, job = recording.manifest, recording.inputs["job"]
-        services = {op["caller"]: device_runtime().copy_sampler.service(op["caller"]) for op in job["operands"]}
-        if (manifest["completion"] != "successful_synchronous_acl_return" or manifest["services"] != services
-                or any(manifest["runtime"][k] != v for k, v in job["runtime"].items())):
-            raise ValueError("native copy observation has different runtime, completion or service ownership")
-
-        planned = {(op["caller"], op["dtype"], p["bytes"]): (op["element_bytes"], set(p["ranks"]))
-                   for op in job["operands"] for p in op["points"]}
-        if len(planned) != sum(len(op["points"]) for op in job["operands"]):
-            raise ValueError("a native copy point must have one element width and one rank set")
-
-        observed = self.recording_part(recording, "measurements")
-        rows = {(r["caller"], r["dtype"], r["bytes"]): r for r in observed}
-        if len(rows) != len(observed) or rows.keys() - planned.keys():
-            raise ValueError("native copy recording has duplicate or unrequested operands")
-
-        return planned, rows
-
-    def qualify(self, queries, recording, timeout=None):
-        planned, rows = self.measurements(recording)
-        inputs = recording.inputs
-        groups, answers = {}, []
-
-        for query in queries:
-            domain = query["domain"]
-            caller, dtype, width, size = self.point(query)
-            key = caller, dtype, size
-            rank = WorkerDomain.rank(domain)
-            verified = {
-                point: rows[point] for n in copy_sizes(query, width, size) if (point := (caller, dtype, n)) in rows
-                and planned[point][0] == width and rank in planned[point][1]
-                and rows[point]["verified_operand"] and rows[point]["observations_ns"]
-            }
-
-            if (domain["implementation"]["framework_revision"] != inputs["framework_revision"]
-                    or self.runtime(domain) != self.runtime(recording.manifest["runtime"])):
-                answers.append({"status": "untriggered", "missing": "target_runtime"})
-            elif key not in verified:
-                answers.append({"status": "untriggered", "missing": "matching_synchronous_copy_and_destination"})
-            else:
-                name, _, keys = groups.setdefault(cost_identity(domain), (f"samples/{len(groups)}.json", domain, set()))
-                keys.update(verified)
-                answer = {"status": "qualified", "asset": name, "observations": len(verified[key]["observations_ns"])}
-                if endpoints := sorted(n for _, _, n in verified if n != size):
-                    answer["endpoint_bytes"] = endpoints
-
-                answers.append(answer)
-
-        products = {}
-        for name, domain, keys in groups.values():
-            samples, unmatched = ServiceSamples(domain), 0
-            for key in sorted(keys):
-                row = rows[key]
-                unmatched += row["unmatched_calls"]
-                service = device_runtime().copy_sampler.service(row["caller"])
-                features = cost_features({"transfer.bytes": row["bytes"]})
-
-                for duration in row["observations_ns"]:
-                    samples.add_external(service, "transfer", features, duration)
-
-            products[name] = samples.document({"unmatched_calls": unmatched, "unverified_operands": 0})
-
-        return products, answers
-
-
-rules = (LocalPrebuilt, LocalPrebuiltHost, LocalEmbedding, LocalCopies)
+rules = (LocalPrebuilt, LocalPrebuiltHost, LocalEmbedding)

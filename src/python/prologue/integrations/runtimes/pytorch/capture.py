@@ -1,9 +1,8 @@
 """Observe tensor provenance, completion signals and Gloo work at real PyTorch boundaries."""
 
-from __future__ import annotations
-
 import threading
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from ctypes import CDLL, POINTER, Structure, c_int, c_size_t, c_uint64
 from dataclasses import dataclass
@@ -19,11 +18,11 @@ from torch.utils import _pytree
 from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_modes
 from torch.utils.weak import WeakIdKeyDictionary
 
-from prologue.common.observation import ScopeParameters, SemanticCapture
+from prologue.common.capture import CapturedCall, ScopeParameters, SemanticCapture
 from prologue.integrations.runtimes.pytorch.shared import CpuTransfer
 
 
-def tensor_leaves(tree):
+def tensor_leaves(tree: Any) -> Iterator[torch.Tensor]:
     return (item for item in _pytree.tree_leaves(tree) if isinstance(item, torch.Tensor))
 
 
@@ -53,7 +52,7 @@ class TensorBoundaries(TorchDispatchMode):
         self.namespace = ""
 
     @contextmanager
-    def metadata(self, name="prologue.observer"):
+    def metadata(self, name: str="prologue.observer") -> Iterator[None]:
         with self.capture.runtime.scope(name), torch._C.DisableTorchFunction(), _disable_current_modes():
             yield
 
@@ -80,40 +79,30 @@ class TensorBoundaries(TorchDispatchMode):
 
     def bind_buffer(self, tensor: torch.Tensor, name: str) -> None:
         storage = self.storage(tensor)
-        if storage.buffer and storage.buffer != name:
-            raise ValueError("native buffer aliases require one declared storage owner")
         storage.buffer = name
 
     def declare_shape(self, tensor: torch.Tensor, rule: list[Any], *, scope: int | None = None) -> None:
-        if len(rule) != tensor.ndim:
-            raise ValueError("declared boundary geometry has a different rank from the native tensor")
         scope = self.capture.current.get() if scope is None else scope
-        self.shapes[tensor] = tuple(tensor.shape), self.parameters.bind(rule, scope)
+        self.shapes[tensor] = self.parameters.bind(rule, scope)
 
     def declared_shape(self, tensor: torch.Tensor) -> list[Any] | None:
-        declared = self.shapes.get(tensor)
-        if declared is None:
+        rule = self.shapes.get(tensor)
+        if rule is None:
             return None
-        observed, rule = declared
-        if observed != tuple(tensor.shape):
-            raise ValueError("tensor geometry changed after its boundary declaration")
         return self.parameters.local(rule, self.capture.current.get())
 
     def shape_rule(self, tensor: torch.Tensor) -> list[Any]:
-        rule = self.declared_shape(tensor)
-        if rule is None:
-            raise ValueError("boundary needs a shape relation from its producer")
-        return rule
+        return self.parameters.local(self.shapes[tensor], self.capture.current.get())
 
     @staticmethod
-    def copy_source(tensor, caller, direction="device_to_host"):
+    def copy_source(tensor: torch.Tensor, caller: str, direction: str="device_to_host") -> dict | None:
         from_host = direction == "host_to_device"
         if (tensor.device.type == "cpu") == from_host and tensor.is_contiguous():
             return {"address": format(tensor.data_ptr(), "x"), "element_bytes": tensor.element_size(),
                     "caller": caller, "direction": direction}
         return None
 
-    def local_copy(self, tensor, shape, caller, direction="device_to_host"):
+    def local_copy(self, tensor: torch.Tensor, shape: list[Any], caller: str, direction: str="device_to_host") -> dict:
         with self.metadata():
 
             # A cost operand inside the native call introduces no external storage or readiness edge.
@@ -152,7 +141,6 @@ class TensorBoundaries(TorchDispatchMode):
             return result
 
     def retire(self) -> None:
-
         # Captured ports contain plain metadata; only live native storage needs mutation tracking between calls.
         self.storages = {identity: state for identity, state in self.storages.items() if not state.lifetime.expired()}
 
@@ -191,12 +179,15 @@ class TensorBoundaries(TorchDispatchMode):
 class TensorUpload(TorchFunctionMode):
     """Read the actual CPU operand of one declared upload without moving its data."""
 
-    def __init__(self, boundaries, parameter):
+    def __init__(self, boundaries: TensorBoundaries, parameter: str) -> None:
         self.boundaries = boundaries
         self.parameter = parameter
         self.operand = None
 
-    def __torch_function__(self, operation, types, args=(), kwargs=None):
+    def __torch_function__(
+        self, operation: Callable[..., Any], types: tuple[type, ...], args: tuple=(),
+        kwargs: dict | None=None,
+    ) -> Any:
         result = operation(*args, **({} if kwargs is None else kwargs))
         if operation is torch.Tensor.to and args[0].device.type == "cpu" and result.device.type != "cpu":
             if self.operand is not None:
@@ -232,7 +223,7 @@ class ObservedSignal:
 class NativeSignals:
     """Associate observed process-group completions with the original protocol call and its lifetime."""
 
-    def __init__(self, current, scope, work_context, runtime=None) -> None:
+    def __init__(self, current: ContextVar[int], scope: Any, work_context: Any, runtime: Any=None) -> None:
         self.current = current
         self.scope = scope
         self.work_context = work_context
@@ -241,11 +232,11 @@ class NativeSignals:
         self.started = False
 
     @property
-    def active(self):
+    def active(self) -> bool:
         return self.started and self.work_context.calls.enabled
 
     @contextmanager
-    def observe(self):
+    def observe(self) -> Iterator[None]:
         self.started = True
         token = self.observed.set(self.current.get())
         try:
@@ -253,7 +244,7 @@ class NativeSignals:
         finally:
             self.observed.reset(token)
 
-    def record(self, original, event, stream=None):
+    def record(self, original: Callable[..., Any], event: Any, stream: Any=None) -> Any:
         if not self.active or (self.runtime is not None and self.runtime.recording.get()):
             return original(event, stream)
         if self.current.get() == 0:
@@ -269,8 +260,7 @@ class NativeSignals:
             return original(event, stream)
         return self.record_event(original, event, stream)
 
-    def record_event(self, original, event, stream):
-
+    def record_event(self, original: Callable[..., Any], event: Any, stream: Any) -> Any:
         # Mark the native record itself; recording a second observer event would change the fence being exported.
         point_scope = nullcontext() if self.runtime is None else self.runtime.native_point(self.current.get(), "signal")
         with point_scope as point:
@@ -280,13 +270,13 @@ class NativeSignals:
         event._prologue_signal = ObservedSignal(point, self.work_context.signal_work(stream)["context"])
         return result
 
-    def publish(self, call, event, name):
+    def publish(self, call: CapturedCall, event: Any, name: str) -> None:
         signal = event._prologue_signal
         signal.exported = True
         if signal.point is not None:
             call.signal(name, "output", signal.point)
 
-    def query(self, original, event):
+    def query(self, original: Callable[..., Any], event: Any) -> bool:
         signal = getattr(event, "_prologue_signal", None)
         if not self.active or signal is None or not signal.exported:
             return original(event)
@@ -303,13 +293,11 @@ class NativeSignals:
 
         return result
 
-    def consume(self, device, original, event, stream=None):
+    def consume(self, device: bool, original: Callable[..., Any], event: Any, stream: Any=None) -> Any:
         arguments = (event, stream) if device else (event,)
         signal = getattr(event, "_prologue_signal", None)
         if not self.active or signal is None or not signal.exported:
             return original(*arguments)
-        if self.current.get() != 0:
-            raise ValueError("an exported event wait must have its own action boundary")
 
         with self.scope(
             "signal_wait", original, work=self.work_context.wait_work(signal.context, device=device, stream=stream),
@@ -329,7 +317,7 @@ class GlooSample(Structure):
         ("slot", c_uint64), ("peer", c_int), ("completion_thread", c_int),
     ]
 
-    def document(self):
+    def document(self) -> dict | None:
         if not self.post_ns:
             return None
         completion = [self.completion_begin_ns, self.completion_end_ns] if self.completion_begin_ns else None
@@ -342,7 +330,7 @@ class GlooTiming:
 
     clock = "monotonic_raw_ns"
 
-    def __init__(self):
+    def __init__(self) -> None:
         runtime = CDLL(None)
         signatures = (
             ("begin_window", (), c_int), ("begin_post", (c_int,), c_uint64), ("end_post", (), None),
@@ -353,7 +341,7 @@ class GlooTiming:
             function.argtypes, function.restype = parameters, result
             setattr(self, name, function)
 
-    def document(self, posts):
+    def document(self, posts: list[dict]) -> None:
         size = len(posts)
         tickets = (c_uint64 * size)(*(post.pop("transport_ticket", 0) for post in posts))
         samples = (GlooSample * size)()
@@ -365,12 +353,12 @@ class GlooTiming:
 
 @dataclass(eq=False)
 class ProtocolWork:
-    observer: CpuProtocol
+    observer: "CpuProtocol"
     native: Any
     post: dict
     consumed: bool = False
 
-    def wait(self, *args, **kwargs):
+    def wait(self, *args: Any, **kwargs: Any) -> bool:
         if self.consumed:
             return self.native.wait(*args, **kwargs)
         interval = self.observer.interval()
@@ -383,7 +371,10 @@ class ProtocolWork:
 
 
 class CpuProtocol:
-    def __init__(self, world, context, scope, service_scope, *, transport_timing=False) -> None:
+    def __init__(
+        self, world: Sequence[int], context: ContextVar[dict | None], scope: ContextVar[int],
+        service_scope: Callable[[dict], AbstractContextManager], *, transport_timing: bool=False,
+    ) -> None:
         self.context = context
         self.scope = scope
         self.service_scope = service_scope
@@ -394,13 +385,11 @@ class CpuProtocol:
         self.active = False
         self.timing = GlooTiming() if transport_timing else None
 
-    def interval(self):
+    def interval(self) -> dict:
         execution = self.context.get()
-        if execution is None:
-            raise ValueError("Native CPU protocol observation requires its entering execution context")
         return {"thread": threading.get_native_id(), "scope": self.scope.get(), "execution": execution}
 
-    def begin(self):
+    def begin(self) -> None:
         with self.lock:
             self.start = list(self.positions.items())
             self.posts = {}
@@ -409,14 +398,17 @@ class CpuProtocol:
                     raise RuntimeError("cannot start native Gloo observation")
             self.active = True
 
-    def publish(self, post, consumed=None):
+    def publish(self, post: dict, consumed: dict | None=None) -> None:
         with self.lock:
             if self.active:
                 recorded = self.posts.setdefault(post["key"], {**post, "consumed": None})
                 if consumed is not None:
                     recorded["consumed"] = consumed
 
-    def invoke(self, name, transfer, group, original, /, *args, **kwargs):
+    def invoke(
+        self, name: str, transfer: dict, group: Any, original: Callable[..., Any], /, *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         if distributed.get_backend(group) != "gloo":
             return original(*args, **kwargs)
 
@@ -444,7 +436,7 @@ class CpuProtocol:
         self.publish(post, None if asynchronous else post["interval"])
         return ProtocolWork(self, result, post) if asynchronous else result
 
-    def document(self):
+    def document(self) -> dict:
         with self.lock:
             self.active = False
             posts = list(self.posts.values())

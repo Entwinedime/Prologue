@@ -8,9 +8,9 @@ from functools import partial
 
 import torch.distributed as distributed
 
-from prologue.integrations.bindings import platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
+from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 class TransferWork:
@@ -49,7 +49,7 @@ class TensorTransfers:
         values = arguments.arguments
         tensor = values["tensor"]
 
-        if tensor.device.type != platform_domain().device_type:
+        if tensor.device.type != ASCEND.device_type:
             return original(*args, **kwargs)
         if self.current.get() != 0:
             raise ValueError("pipeline tensor transfer must expose its own action boundary")

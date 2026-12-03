@@ -2,8 +2,6 @@
 
 from dataclasses import replace
 
-from prologue.integrations.bindings import RuleName
-
 from ..contracts import WorkerDomain
 from ..evidence import CostSamples
 from ..host_samples import HostCostSamples
@@ -13,7 +11,7 @@ from .services import LocalSchedulerWork
 
 
 class PairedHostService(LocalSchedulerWork):
-    name = RuleName("paired_scheduler_host_service")
+    name = "sglang.ascend.paired_scheduler_host_service"
 
     def matches(self, query):
         return query.get("work") == "host" and WorkerDomain.native_domain(query["domain"])

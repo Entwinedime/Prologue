@@ -1,19 +1,14 @@
 """Project the recorded rank into work, ports and qualified causal dependencies."""
 
-from __future__ import annotations
-
-import json
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from prologue.common.observation import ThreadService
 from prologue.integrations.platforms.ascend.analysis.trace import (
     AscendTrace,
 )
 
-from .call_ports import ObservedPorts
 from .commands import span_references
 from .queue_dependencies import QueueDependencies
 from .spans import ObservedSpans
@@ -95,18 +90,171 @@ def trim_device_boundaries(result: dict, device_spans: dict[int, int]) -> None:
     result["spans"] = [span for index, span in enumerate(spans) if index not in discarded]
 
 
+class ObservedPorts:
+    """Project semantic ports onto the independently located invocation and completion boundaries."""
+
+    def __init__(self, graph: ObservedSpans, queues: QueueDependencies) -> None:
+        self.graph, self.queues = graph, queues
+        self.signal_inputs = {}
+
+    def call_ports(self) -> None:
+        observed = []
+        for scope, raw in enumerate(self.graph.raw["scopes"]):
+            if scope == 0:
+                continue
+            host = self.graph.host[scope]
+            ports = self.graph.scopes[scope]["ports"]
+            boundaries = (
+                ("call.enter", host, "begin"),
+                ("call.return", host, "end"),
+                ("caller.return", self.graph.callers.get(scope), "end"),
+                ("service.complete", self.graph.services.get(scope), "end"),
+                ("device.enter", self.graph.device.get(scope), "begin"),
+                ("device.complete", self.graph.device.get(scope), "end"),
+            )
+
+            for name, span, side in boundaries:
+                if span is not None:
+                    direction = "input" if side == "begin" else "output"
+                    ports.append({
+                        "name": name,
+                        "direction": direction,
+                        "use": "control",
+                        "relation": "control",
+                        "at": self.graph.endpoint(span, side),
+                    })
+
+            if "communication" in raw:
+                span = self.graph.device[scope] if "device_entry" in raw else host
+                completion = (
+                    self.graph.work_end(scope) if raw.get("asynchronous", False) else self.graph.endpoint(span, "end")
+                )
+                ports.append({
+                    "name": "communication.complete",
+                    "direction": "output",
+                    "use": "control",
+                    "relation": "communication",
+                    "at": completion,
+                    "rendezvous": self.graph.endpoint(span, "begin"),
+                })
+
+            for port in raw["ports"]:
+                if port["use"] == "signal":
+                    self.signal_port(scope, raw, port, ports, host)
+                    continue
+
+                side, converted = self.tensor_port(scope, raw, port, host)
+                ports.append(converted)
+                if port["tensor"] is not None and port["use"] not in {"state", "metadata"}:
+                    observed.append((getattr(self.graph.trace.scopes[scope], side), scope, converted))
+
+        self.data_dependencies(observed)
+
+    def signal_port(self, scope: int, raw: dict, port: dict, ports: list[dict], host: int) -> None:
+        graph = self.graph
+        direction = port["direction"]
+        if "boundary" in port:
+            boundary = port["boundary"]
+            interval, owner, side = (boundary[key] for key in ("interval", "scope", "side"))
+            span = {"call": graph.host, "device": graph.device, "service": graph.services}[interval][owner]
+            signal, at = f"scope/{owner}/{interval}/{side}", graph.endpoint(span, side)
+        elif (producer := port.get("producer")) in graph.peer_services:
+            signal = f"work/{producer}"
+            at = completed = graph.work_end(producer)
+            if direction == "input":
+                entered, returned = (graph.trace.device_points[raw[f"device_{side}"]] for side in ("entry", "return"))
+
+                # Only the return marker joins work submitted before this host call.
+                graph.staged_boundary(scope, entered)
+                at = graph.staged_boundary(scope, returned)
+                graph.edge(graph.endpoint(host, "begin"), at, "control")
+                graph.edge(completed, at, "signal")
+        else:
+            task = (graph.work_completions[producer] if "producer" in port
+                    else graph.streams.task(graph.trace.device_points[port["point"]].task))
+            connection = task.source.record.connection_id
+            if direction == "input":
+                self.signal_inputs[scope, connection] = port["name"]
+                return
+            signal, at = f"event/{connection}", graph.task_anchor(task)
+            self.queues.submission(task)
+
+        ports.append({"name": port["name"], "direction": direction, "use": "signal", "relation": "signal",
+                      "signal": signal, "at": at})
+
+    def tensor_port(self, scope: int, raw: dict, port: dict, host: int) -> tuple[str, dict]:
+        side = "end" if port["direction"] == "output" or port.get("at_return", False) else "begin"
+        span = self.graph.device[scope] if port["use"] in {"device", "state"} else host
+        tensor = port["tensor"]
+        use = port["use"]
+
+        if use in {"host", "device"}:
+            use = "data" if tensor is not None else "control"
+        elif use == "state":
+
+            # Persistent buffer ports describe layout; state_accesses owns the actual read/write intervals.
+            use = "metadata"
+
+        relation = "data" if use == "data" else "control"
+        converted = {
+            "name": port["name"],
+            "direction": port["direction"],
+            "use": use,
+            "relation": relation,
+            "at": self.graph.endpoint(span, side),
+        }
+
+        if raw.get("asynchronous", False) and port["use"] == "device" and port["direction"] == "output":
+            converted["at"] = self.graph.work_end(scope)
+        if tensor is not None:
+            converted["tensor"] = {
+                name: tensor[name]
+                for name in ("value", "storage", "version", "dtype", "shape", "writer", "allocation", "buffer")
+            }
+            converted["tensor"].update(
+                (name, tensor[name]) for name in ("shape_rule", "packing") if name in tensor
+            )
+        return side, converted
+
+    def data_dependencies(self, observed: list) -> None:
+        # Only an already published version can feed another call; an enclosing writer's return is in the future.
+        producers = {}
+        for _, scope, port in sorted(observed, key=lambda item: item[0]):
+            tensor = port["tensor"]
+            key = tensor["storage"], tensor["version"]
+            if port["direction"] == "output":
+                producer, at = producers.setdefault(key, (scope, port["at"]))
+
+                # A parent re-exports the child's ready value, not its own later completion. Siblings keep local ports.
+                owner = producer
+                while owner is not None and owner != scope:
+                    owner = self.graph.scopes[owner]["parent"]
+                if owner == scope:
+                    port["at"] = at
+            elif key in producers:
+                self.graph.edge(producers[key][1], port["at"], "data")
+
+    def state_accesses(self) -> None:
+        for scope, raw in enumerate(self.graph.raw["scopes"]):
+            for access in raw.get("state_accesses", []):
+                spans = {"device": self.graph.device, "call": self.graph.host, "service": self.graph.services}[
+                    access["interval"]
+                ]
+                field = {"kv": "kv_accesses", "slot": "slot_accesses"}[access["space"]]
+                self.graph.scopes[scope][field].append(
+                    {
+                        **{name: value for name, value in access.items() if name != "interval"},
+                        "start": self.graph.endpoint(spans[scope], "begin"),
+                        "finish": self.graph.endpoint(spans[scope], "end"),
+                    }
+                )
+
+
 class AscendObservation:
     """Compose device measurements and semantic capture into facts for the C++ graph projection."""
 
     def __init__(self, directory: Path, rank: int, raw: dict, trace: Path, *, evidence: bool) -> None:
         self.evidence = evidence
-        if raw["environment"]["parallel"]["rank"] != rank:
-            raise ValueError("worker recording differs from the requested rank")
-
-        activity = raw["host_observation"].get("activity")
-        if activity is not None and activity != f"rank-{rank}-thread-activity.jsonl":
-            raise ValueError("CPU activity file differs from the observed rank")
-        self.activity_path = None if activity is None else directory / activity
         (profile,) = (directory / "native" / f"rank-{rank}").glob("*_ascend_pt")
         native_trace = AscendTrace(profile, directory / "runtime", raw, trace, evidence=evidence)
         self.graph = ObservedSpans(rank, raw, native_trace, evidence=evidence)
@@ -152,44 +300,6 @@ class AscendObservation:
             if self.graph.stream_names.setdefault(stream, role) != role or named.setdefault(role, stream) != stream:
                 raise ValueError("native logical streams have conflicting resource bindings")
 
-    def host_service_positions(self, coordinates):
-        trace = self.graph.trace
-
-        excluded = [trace.host_interval(interval) for interval in trace.excluded]
-        excluded.extend(trace.reserved_host_intervals(self.queues.repeated_host_waits))
-        dequeues = []
-        for interval, observer_owned in trace.dequeued_intervals():
-            (excluded if observer_owned else dequeues).append(interval)
-
-        with self.activity_path.open() as lines:
-            service = ThreadService((json.loads(line) for line in lines), dequeues, excluded)
-        positions = defaultdict(list)
-        for row in coordinates:
-            lane = row["resource"]
-            resource = self.graph.resources[lane]
-            if resource.kind != "thread":
-                continue
-
-            thread = int(resource.identity.split("/")[1])
-            observed = service.activity.get(thread)
-            if observed is not None and observed[0] <= row["time_ns"] <= observed[1]:
-                positions[lane, thread].append((row["order"], row["time_ns"]))
-
-        # Differences of the prefix give the occupied service at any retained cut on the same thread.
-        result = []
-        for (lane, thread), cuts in positions.items():
-            before = cuts[0][1]
-            running, excluded = service.occupied(thread, thread not in self.graph.control_threads)
-            base = running.before(before) - excluded.before(before)
-            for order, timestamp in cuts:
-                if timestamp < before:
-                    raise ValueError("raw host cuts reverse execution order")
-
-                result.append([lane, order, running.before(timestamp) - excluded.before(timestamp) - base])
-                before = timestamp
-
-        return result
-
     def document(self) -> dict[str, Any]:
         self.graph.host_spans()
         self.graph.service_spans()
@@ -224,14 +334,6 @@ class AscendObservation:
 
         if self.evidence:
             result["measurements"] = self.graph.streams.measurements(result)
-            if self.queues.repeated_host_waits:
-                result["measurements"]["repeated_host_waits"] = sorted(self.queues.repeated_host_waits)
-
-            if self.activity_path is not None:
-                result["measurements"]["host_service_positions"] = self.host_service_positions(
-                    result["measurements"]["coordinates"]
-                )
-
             payloads = self.graph.trace.collective_payloads(
                 {scope: row[-1] for scope, row in self.graph.collectives.items()}
             )
@@ -252,6 +354,5 @@ class AscendObservation:
             if self.graph.collective_notifications:
                 result["measurements"]["collective_notifications"] = self.graph.collective_notifications
             result["measurements"]["synchronous_transfers"] = self.graph.transfer_times()
-            result["native_effects"] = self.graph.streams.evidence(self.graph.resource_ids)
 
         return result

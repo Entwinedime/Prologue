@@ -1,19 +1,19 @@
 """Resolve the framework ABI and device platform from explicit options and recorded domains."""
 
 from contextlib import contextmanager
-from functools import lru_cache
-from importlib import import_module
-from pkgutil import iter_modules
+from dataclasses import dataclass
 
 from prologue.common.io import read_json
 from prologue.host.libraries.release import LibraryRelease
-from prologue.integrations import frameworks, platforms
-from prologue.integrations.bindings import Route, use_route
+from prologue.integrations.frameworks.sglang.acquisition.bindings import HostAdapter
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
-@lru_cache
-def installed(namespace):
-    return tuple(name for _, name, package in iter_modules(namespace.__path__) if package and not name.startswith("_"))
+@dataclass(frozen=True, slots=True)
+class Selection:
+    framework: str
+    platform: str
+    revision: str
 
 
 def choose(label, explicit, observed, available):
@@ -28,21 +28,6 @@ def choose(label, explicit, observed, available):
 
 class AdapterRegistry:
     """Compose the installed framework and platform using explicit or recorded identities."""
-
-    @staticmethod
-    @lru_cache
-    def adapter(framework):
-        if framework not in installed(frameworks):
-            raise ValueError(f"unsupported framework {framework!r}")
-        module = import_module(f"{frameworks.__name__}.{framework}.acquisition.bindings")
-        return module.HostAdapter
-
-    @classmethod
-    def select(cls, framework, platform, version_profile):
-        adapter = cls.adapter(framework)
-        if platform not in installed(platforms):
-            raise ValueError(f"unsupported platform {platform!r}")
-        return Route(framework, platform, adapter.revision(version_profile))
 
     @classmethod
     @contextmanager
@@ -60,15 +45,11 @@ class AdapterRegistry:
             "framework",
             framework or source.get("framework"),
             {r["framework"] for r in records if "framework" in r},
-            installed(frameworks),
+            ("sglang",),
         )
         records = [r for r in records if r.get("framework", framework) == framework]
-        declarations = {
-            name: import_module(f"{platforms.__name__}.{name}.backend").device.domain for name in installed(platforms)
-        }
-
         def observed_platform(record):
-            matches = {name for name, spec in declarations.items() if spec.runtime_domain_key in record}
+            matches = {ASCEND.name} if ASCEND.runtime_domain_key in record else set()
             if label := record.get("platform"):
                 if matches and label not in matches:
                     raise ValueError("recorded runtime key conflicts with its platform declaration")
@@ -80,8 +61,8 @@ class AdapterRegistry:
             raise ValueError("the explicit platform disagrees with the input")
         tagged = [(record, observed_platform(record)) for record in records]
         seen_platforms = {name for _, names in tagged for name in names}
-        platform = choose("platform", platform or source.get("platform"), seen_platforms, declarations)
-        adapter = cls.adapter(framework)
+        platform = choose("platform", platform or source.get("platform"), seen_platforms, (ASCEND.name,))
+        adapter = HostAdapter
         versions = {
             adapter.revision(revision)
             for record, names in tagged
@@ -103,9 +84,7 @@ class AdapterRegistry:
 
         if versions:
             explicit = choose("framework-version", explicit, versions, versions)
-        selection = cls.select(framework, platform, explicit)
-        with use_route(selection):
-            yield selection, adapter
+        yield Selection(framework, platform, adapter.revision(explicit)), adapter
 
     @staticmethod
     def needs_route(args) -> bool:

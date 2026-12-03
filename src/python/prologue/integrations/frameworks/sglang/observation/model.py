@@ -8,15 +8,15 @@ from typing import Any
 
 import torch
 
-from prologue.integrations.bindings import platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.call_ports import (
     AttentionCachePorts,
     enabled_hook,
     tensor_ports,
 )
 from prologue.integrations.frameworks.sglang.observation.worker_layout import LayerCommunication
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 class ModelScopes:
@@ -28,18 +28,18 @@ class ModelScopes:
     @staticmethod
     def install_batch_hooks(observer) -> None:
         hooks = {
-            symbols().scheduler_run_batch: observer.run_batch,
-            symbols().model_runner_forward: observer.forward,
-            symbols().model_runner_sample: observer.sample,
+            SYMBOLS.scheduler_run_batch: observer.run_batch,
+            SYMBOLS.model_runner_forward: observer.forward,
+            SYMBOLS.model_runner_sample: observer.sample,
         }
         HookTable.group({target: enabled_hook(observer, callback) for target, callback in hooks.items()}).install()
 
     @staticmethod
     def selected(modules):
-        RadixAttention = resolve(symbols().radix_attention)
-        PPMissingLayer = resolve(symbols().pp_missing_layer)
-        ParallelLMHead = resolve(symbols().parallel_lm_head)
-        VocabParallelEmbedding = resolve(symbols().vocab_parallel_embedding)
+        RadixAttention = resolve(SYMBOLS.radix_attention)
+        PPMissingLayer = resolve(SYMBOLS.pp_missing_layer)
+        ParallelLMHead = resolve(SYMBOLS.parallel_lm_head)
+        VocabParallelEmbedding = resolve(SYMBOLS.vocab_parallel_embedding)
 
         selected = {"": "model_body"}
         containers = [name for name, module in modules.items() if isinstance(module, torch.nn.ModuleList)]
@@ -62,8 +62,8 @@ class ModelScopes:
 
     @staticmethod
     def expert_structure(modules):
-        FusedMoE = resolve(symbols().fused_mo_e)
-        TopK = resolve(symbols().top_k)
+        FusedMoE = resolve(SYMBOLS.fused_mo_e)
+        TopK = resolve(SYMBOLS.top_k)
 
         experts = {name: module for name, module in modules.items() if isinstance(module, FusedMoE)}
         layers = []
@@ -82,7 +82,7 @@ class ModelScopes:
         self.bindings = {}
 
     def attach_model(self, model: Any) -> None:
-        LogitsProcessor = resolve(symbols().logits_processor)
+        LogitsProcessor = resolve(SYMBOLS.logits_processor)
 
         modules = dict(model.named_modules())
         self.experts, self.expert_layers = self.expert_structure(modules)
@@ -222,5 +222,5 @@ class ModelScopes:
             cache.ports(call, direction)
         for name, tensor in tensors:
             rule = self.shape(spec, name, tensor, output=direction == "output")
-            use = "device" if tensor.device.type == platform_domain().device_type else "host"
+            use = "device" if tensor.device.type == ASCEND.device_type else "host"
             call.port(name, direction, self.observation.tensors.observe(tensor, rule), use=use)

@@ -1,31 +1,27 @@
 """Drive native PD admission and transfer using the core resource and delivery protocol."""
 
 from collections import defaultdict
-from functools import partial
+from collections.abc import Callable, Sequence
+from functools import cache, partial
 from threading import Lock
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.control.resources import StateSlots
 from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmissions
 from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import PdPeerBindings
 
+if TYPE_CHECKING:
+    from .scheduler import NativeScheduler
+
+WorkerSpec = tuple[dict, dict, str, int]
+
 
 class PdTopology:
-    def __init__(self, workers, local):
-        instances = {source["id"]: source for source, _, _, _ in workers}
-        prefill, = [source for source in instances.values() if source["mode"] == "prefill"]
-        decode, = [source for source in instances.values() if source["mode"] == "decode"]
-
-        if (
-            len(instances) != 2
-            or prefill["model_config"] != decode["model_config"]
-            or prefill["dtype"] != decode["dtype"]
-        ):
-            raise ValueError("PD requires one Prefill and one Decode instance of the same model and dtype")
-
+    def __init__(self, workers: Sequence[WorkerSpec], local: int) -> None:
         rows = {
             index: {
                 "mode": source["mode"],
@@ -43,12 +39,9 @@ class PdTopology:
         self.info = bindings.infos.get(local)
 
         for origin, targets in bindings.destinations.items():
-            layouts = bindings.layouts(origin)
             for target, binding in targets.items():
                 if local not in (origin, target):
                     continue
-                if members[origin]["kv_peers"][binding] != layouts[binding]:
-                    raise ValueError("PD destination geometry differs from the observed transfer template")
 
                 peer = target if local == origin else origin
                 self.peers[peer] = {
@@ -65,37 +58,24 @@ class PdTopology:
 
 
 class MetadataRows:
-    def __init__(self, buffers):
+    def __init__(self, buffers: Any) -> None:
         pointers, _, _ = buffers.get_buf_infos()
         tensors = {value.data_ptr(): value for value in vars(buffers).values() if isinstance(value, torch.Tensor)}
         self.buffers = [tensors[pointer] for pointer in pointers]
 
-    def read(self, index):
-
+    def read(self, index: int) -> list[list[int | float]]:
         # Preserve native values, including its room gate; copying them here does not make them ready in simulated time.
         return [buffer[index].tolist() for buffer in self.buffers]
 
-    def write(self, index, values):
+    def write(self, index: int, values: Sequence[list[int | float]]) -> None:
         for buffer, row in zip(self.buffers, values, strict=True):
-            if len(row) != buffer.shape[1]:
-                raise ValueError("PD metadata row layout differs between native participants")
             buffer[index].copy_(buffer.new_tensor(row))
 
 
-BaseKVManager = resolve(symbols().base_kv_manager)
-KVArgs = resolve(symbols().kv_args)
-KVPoll = resolve(symbols().kv_poll)
-CommonKVManager = resolve(symbols().common_kv_manager)
-CommonKVReceiver = resolve(symbols().common_kv_receiver)
-MooncakeKVReceiver = resolve(symbols().mooncake_kv_receiver)
-MooncakeKVSender = resolve(symbols().mooncake_kv_sender)
-KVClassType = resolve(symbols().kv_class_type)
-envs = resolve(symbols().envs)
-
-
 class NativePdBackend:
-    def __init__(self, scheduler, workers, local):
+    def __init__(self, scheduler: "NativeScheduler", workers: Sequence[WorkerSpec], local: int) -> None:
         self.scheduler = scheduler
+        self.poll_states = resolve(SYMBOLS.kv_poll)
         self.topology = PdTopology(workers, local)
         self.local = local
         self.senders = {}
@@ -105,67 +85,67 @@ class NativePdBackend:
         self.sequence = 0
         self.failures = {}
 
-    def exchange(self, deliveries=(), *, completion=None):
+    def exchange(self, deliveries: Sequence[dict]=(), *, completion: dict | None=None) -> None:
         for packet in self.scheduler.peer.exchange(
             "messages", {"deliveries": list(deliveries), "completion": completion}
         ):
             source, value = packet["source"], packet["value"]
-            if source not in self.topology.peers and source != self.local:
-                raise ValueError("PD message came from a worker outside its native transfer topology")
 
             kind = value["kind"]
-            if kind == "reservation":
-                self.reservations[value["room"]][source] = value
-            elif kind == "transfer":
-                self.receivers[value["room"]].pending[source] = value
-            elif kind in ("reservation_visible", "sender_visible", "receiver_visible"):
-                room = value["room"]
-                state = KVPoll.WaitingForInput if kind == "reservation_visible" else KVPoll.Success
+            match kind:
+                case "reservation":
+                    self.reservations[value["room"]][source] = value
+                case "transfer":
+                    self.receivers[value["room"]].pending[source] = value
+                case "reservation_visible" | "sender_visible" | "receiver_visible":
+                    room = value["room"]
+                    states = self.poll_states
+                    state = states.WaitingForInput if kind == "reservation_visible" else states.Success
 
-                # A reservation can become visible before the local scheduler creates its sender.
-                self.manager.status_events[room][state] = packet["completion"]
-                if kind != "receiver_visible":
-                    self.manager.update_status(room, state)
-            elif kind == "consumed":
-                publication = self.published[value["publication"]]
-                publication["pending"].remove(source)
-                if not publication["pending"]:
-                    del self.published[value["publication"]]
-            elif kind == "failed":
-                self.failures[value["room"]] = value["reason"]
-            else:
-                raise ValueError(f"unknown PD control message: {kind}")
+                    # A reservation can become visible before the local scheduler creates its sender.
+                    self.manager.status_events[room][state] = packet["completion"]
+                    if kind != "receiver_visible":
+                        self.manager.update_status(room, state)
+                case "consumed":
+                    publication = self.published[value["publication"]]
+                    publication["pending"].remove(source)
+                    if not publication["pending"]:
+                        del self.published[value["publication"]]
+                case "failed":
+                    self.failures[value["room"]] = value["reason"]
 
-    def publish(self, deliveries, req, notice, *, signals=(), after=()):
+    def publish(
+        self, deliveries: Sequence[dict], req: Any, notice: dict, *, signals: Sequence[str]=(),
+        after: Sequence[dict]=(),
+    ) -> None:
         self.exchange(deliveries, completion={
             "request": RequestSubmissions.index(req.rid), "notification": notice,
             "signals": list(signals), "after": list(after),
         })
 
     @staticmethod
-    def notice(group, name, request, **work):
+    def notice(group: str, name: str, request: str, **work: Any) -> dict:
         return {"group": group, "name": name, "work": {"request": request, **work}}
 
-    def live_signals(self):
+    def live_signals(self) -> set[str]:
         signals = {signal for record in self.published.values() for signal in record["signals"]}
         for transport in (*self.senders.values(), *self.receivers.values()):
             signals.update(transport.signals)
         return signals
 
-    def waiting(self):
+    def waiting(self) -> bool:
         transports = (*self.senders.values(), *self.receivers.values())
 
         # Local readiness may still await PP consensus; only native queues can turn it into runnable work.
-        return bool(transports) and all(
-            transport.poll_state in (KVPoll.Bootstrapping, KVPoll.WaitingForInput, KVPoll.Transferring, KVPoll.Success)
-            for transport in transports
-        )
+        states = self.poll_states
+        pending = (states.Bootstrapping, states.WaitingForInput, states.Transferring, states.Success)
+        return bool(transports) and all(transport.poll_state in pending for transport in transports)
 
-    def failed(self, room):
+    def failed(self, room: int) -> bool:
         self.exchange()
         return room in self.failures
 
-    def abort(self, room):
+    def abort(self, room: int) -> None:
         reason = self.failures.setdefault(room, f"native PD request {room} was aborted")
         self.exchange([
             {"target": peer, "value": {"kind": "failed", "room": room, "reason": reason}}
@@ -173,7 +153,7 @@ class NativePdBackend:
         ])
 
     @staticmethod
-    def group_poll(original, pollers, *args, **kwargs):
+    def group_poll(original: Callable[..., Any], pollers: Sequence[Any], *args: Any, **kwargs: Any) -> list[int]:
         results = original(pollers, *args, **kwargs)
 
         # Keep the decision already consumed by native queues, including metadata gates and TP/CP agreement.
@@ -181,40 +161,44 @@ class NativePdBackend:
             poller.poll_state = result
         return results
 
-    def install_resources(self):
-        decode = resolve(symbols().decode)
-        prefill = resolve(symbols().prefill)
-        scheduler = resolve(symbols().scheduler_module)
+    def install_resources(self) -> None:
+        decode = resolve(SYMBOLS.decode)
+        prefill = resolve(SYMBOLS.prefill)
+        scheduler = resolve(SYMBOLS.scheduler_module)
 
         # Replace the transport factory in this worker only; native queues and their control methods remain intact.
         decode.get_kv_class = prefill.get_kv_class = self.native_class
         scheduler.ReqToMetadataIdxAllocator = partial(StateSlots, peer=self.scheduler.peer, field="metadata")
 
-    def install_calls(self):
+    def install_calls(self) -> None:
         self.scheduler.calls.resources.bind_field("metadata", self.scheduler.req_to_metadata_buffer_idx_allocator)
 
         # Serving hooks must join the graph wrappers before the registry patches their shared targets.
-        HookTable.around(symbols().metadata_buffers_set_buf, self.bind_metadata)
+        HookTable.around(SYMBOLS.metadata_buffers_set_buf, self.bind_metadata)
         for name in ("poll_and_all_reduce", "poll_and_all_reduce_attn_cp_tp_group"):
-            HookTable.around(f"{symbols().utils}.{name}", self.group_poll)
+            HookTable.around(f"{SYMBOLS.utils}.{name}", self.group_poll)
 
-    def bind_metadata(self, original, buffers, req):
-
+    def bind_metadata(self, original: Callable[..., Any], buffers: Any, req: Any) -> Any:
         # Native allocation precedes request admission; bind the row before its first graph write.
         self.scheduler.req_to_metadata_buffer_idx_allocator.bind(req, req.metadata_buffer_index)
         return original(buffers, req)
 
-    def native_class(self, backend, kind):
+    def native_class(self, backend: Any, kind: Any) -> Any:
+        KVClassType = resolve(SYMBOLS.kv_class_type)
+        manager, sender, receiver = pd_types()
         return {
-            KVClassType.KVARGS: KVArgs,
-            KVClassType.MANAGER: partial(NativeKvManager, backend=self),
-            KVClassType.SENDER: NativeKvSender,
-            KVClassType.RECEIVER: NativeKvReceiver,
+            KVClassType.KVARGS: resolve(SYMBOLS.kv_args),
+            KVClassType.MANAGER: partial(manager, backend=self),
+            KVClassType.SENDER: sender,
+            KVClassType.RECEIVER: receiver,
         }[kind]
 
 
-class NativeKvManager(BaseKVManager):
-    def __init__(self, args, disaggregation_mode, server_args, is_mla_backend=False, *, backend):
+class NativeKvManager:
+    def __init__(
+        self, args: Any, disaggregation_mode: Any, server_args: Any, is_mla_backend: bool=False, *,
+        backend: Any,
+    ) -> None:
         if is_mla_backend or args.state_types:
             raise ValueError("PD templates require the observed MHA pool without auxiliary state pools")
         self.backend = backend
@@ -229,6 +213,7 @@ class NativeKvManager(BaseKVManager):
         self.failure_records = backend.failures
         self.failure_lock = Lock()
         self.enable_trace = False
+        envs = resolve(SYMBOLS.envs)
         self.bootstrap_timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
         self.waiting_timeout = envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
         self.req_to_decode_prefix_len = {}
@@ -237,27 +222,23 @@ class NativeKvManager(BaseKVManager):
         self.state_item_lens_sum = 0
         self.rows = MetadataRows(backend.scheduler.disagg_metadata_buffers)
 
-    check_status = CommonKVManager.check_status
-    update_status = CommonKVManager.update_status
-
-    def register_to_bootstrap(self):
-
+    def register_to_bootstrap(self) -> None:
         # The serving task already supplies both native worlds; device-free control does not open a bootstrap server.
         return None
 
-    def try_ensure_parallel_info(self, address):
+    def try_ensure_parallel_info(self, address: str) -> bool:
         self.prefill_info_table[address] = self.backend.topology.info
         return True
 
-    def record_failure(self, room, reason):
+    def record_failure(self, room: int, reason: str) -> None:
         self.backend.failures[room] = reason
 
 
 class NativeKvPolling:
-    def packet(self, target, kind, **fields):
+    def packet(self, target: int, kind: Any, **fields: Any) -> dict:
         return {"target": target, "value": {"kind": kind, "room": self.bootstrap_room, **fields}}
 
-    def poll(self):
+    def poll(self) -> int:
         calls = self.backend.scheduler.calls
         if not calls.enabled:
             self.poll_state = self._poll()
@@ -279,34 +260,34 @@ class NativeKvPolling:
         return self.poll_state
 
 
-class NativeKvSender(NativeKvPolling, MooncakeKVSender):
-    def __init__(self, mgr, bootstrap_addr, bootstrap_room, dest_tp_ranks, pp_rank):
+class NativeKvSender(NativeKvPolling):
+    def __init__(
+        self, mgr: NativeKvManager, bootstrap_addr: str, bootstrap_room: int | None,
+        dest_tp_ranks: Sequence[int], pp_rank: int,
+    ) -> None:
         super().__init__(mgr, bootstrap_addr, bootstrap_room, dest_tp_ranks, pp_rank)
         self.backend = mgr.backend
         self.signals = set()
         self.poll_state = None
         self.backend.senders[bootstrap_room] = self
 
-    def _poll(self):
+    def _poll(self) -> int:
         if self.backend.failed(self.bootstrap_room):
-            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.kv_mgr.update_status(self.bootstrap_room, self.backend.poll_states.Failed)
         state = self.kv_mgr.check_status(self.bootstrap_room)
 
-        if self.conclude_state is None and state == KVPoll.WaitingForInput and self.aux_index is None:
+        if self.conclude_state is None and state == self.backend.poll_states.WaitingForInput and self.aux_index is None:
             reservations = self.backend.reservations[self.bootstrap_room]
             prefixes = {value["prefix"] for value in reservations.values()}
-            if len(prefixes) != 1:
-                raise ValueError("native PD destinations disagree on the reused prefix")
 
-            self.kv_mgr.req_to_decode_prefix_len[self.bootstrap_room] = prefixes.pop()
+            (prefix,) = prefixes
+            self.kv_mgr.req_to_decode_prefix_len[self.bootstrap_room] = prefix
 
         # Native poll owns terminal states and bootstrap timeout; only transport visibility is adapted.
-        return MooncakeKVSender.poll(self)
+        return super(NativeKvPolling, self).poll()
 
-    def send(self, kv_indices, state_indices=None):
-        if state_indices:
-            raise ValueError("PD transfer template has no auxiliary state-pool contract")
-        kv_indices, index_slice, last, _ = self._prepare_send_indices(kv_indices, state_indices)
+    def send(self, kv_indices: Any, state_indices: Sequence[Any] | None=None) -> None:
+        kv_indices, _, last, _ = self._prepare_send_indices(kv_indices, state_indices)
         self._record_transfer_indices(kv_indices, state_indices)
         backend, scheduler = self.backend, self.backend.scheduler
         req = scheduler.calls.current.get().inputs
@@ -322,10 +303,8 @@ class NativeKvSender(NativeKvPolling, MooncakeKVSender):
         metadata = self.kv_mgr.rows.read(self.aux_index) if last else None
         reservations = backend.reservations[self.bootstrap_room]
 
-        for target, destination in reservations.items():
+        for target in reservations:
             peer = backend.topology.peers[target]
-            if len(destination["pages"][index_slice]) != len(kv_indices):
-                raise ValueError("native PD sender chunk exceeds its receiver's page reservation")
 
             pools[peer["binding"]] = peer["pool"]
             if last:
@@ -360,20 +339,20 @@ class NativeKvSender(NativeKvPolling, MooncakeKVSender):
                 scheduler.request_state.note("metadata", "read", [req])
                 scheduler.request_state.note("metadata", "write", [req])
 
-    def clear(self):
+    def clear(self) -> None:
         super().clear()
         self.kv_mgr.status_events.pop(self.bootstrap_room, None)
         del self.backend.senders[self.bootstrap_room]
         self.backend.reservations.pop(self.bootstrap_room, None)
 
-    def abort(self):
+    def abort(self) -> None:
         super().abort()
         self.backend.abort(self.bootstrap_room)
 
 
-class NativeKvReceiver(NativeKvPolling, MooncakeKVReceiver):
-    def __init__(self, mgr, bootstrap_addr, bootstrap_room=None):
-        CommonKVReceiver.__init__(self, mgr, bootstrap_addr, bootstrap_room)
+class NativeKvReceiver(NativeKvPolling):
+    def __init__(self, mgr: NativeKvManager, bootstrap_addr: str, bootstrap_room: int | None=None) -> None:
+        resolve(SYMBOLS.common_kv_receiver).__init__(self, mgr, bootstrap_addr, bootstrap_room)
         self.backend = mgr.backend
         self.poll_state = None
         self.pending = {}
@@ -384,15 +363,14 @@ class NativeKvReceiver(NativeKvPolling, MooncakeKVReceiver):
         self.backend.receivers[bootstrap_room] = self
         mgr.try_ensure_parallel_info(bootstrap_addr)
 
-    def init(self, prefill_dp_rank):
-        if prefill_dp_rank != 0:
-            raise ValueError("PD control has no data-parallel bootstrap mapping")
+    def init(self, prefill_dp_rank: int) -> None:
         self.bootstrap_infos = tuple(self.backend.topology.peers.values())
-        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
+        self.kv_mgr.update_status(self.bootstrap_room, self.backend.poll_states.WaitingForInput)
 
-    def send_metadata(self, kv_indices, aux_index=None, state_indices=None, decode_prefix_len=None):
-        if state_indices:
-            raise ValueError("PD transfer template has no auxiliary state-pool contract")
+    def send_metadata(
+        self, kv_indices: Any, aux_index: int | None=None, state_indices: Sequence[Any] | None=None,
+        decode_prefix_len: int | None=None,
+    ) -> None:
         backend = self.backend
         scheduler, req = backend.scheduler, self._prologue_request
         calls = scheduler.calls
@@ -424,7 +402,7 @@ class NativeKvReceiver(NativeKvPolling, MooncakeKVReceiver):
                 with calls.separate("kv_reservation", publication):
                     scheduler.action("kv_reservation", {}, publication)
 
-            self.init_time = calls.clocks.read("time", symbols().mooncake_kv_receiver_send_metadata)
+            self.init_time = calls.clocks.read("time", SYMBOLS.mooncake_kv_receiver_send_metadata)
 
         # Register before polling: native receive-side publication progresses independently of the next scheduler turn.
         backend.publish([self.packet(backend.local, "receiver_visible")], req,
@@ -432,20 +410,18 @@ class NativeKvReceiver(NativeKvPolling, MooncakeKVReceiver):
                         after=[backend.notice(peer["group"], "kv_success", request)
                                for peer in backend.topology.peers.values()])
 
-    def _poll(self):
+    def _poll(self) -> int:
         if self.backend.failed(self.bootstrap_room):
-            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.kv_mgr.update_status(self.bootstrap_room, self.backend.poll_states.Failed)
         if (
             self.conclude_state is None
             and self.aux_index is not None
-            and self.kv_mgr.check_status(self.bootstrap_room) != KVPoll.Failed
+            and self.kv_mgr.check_status(self.bootstrap_room) != self.backend.poll_states.Failed
         ):
             acknowledgements = []
             for source, packet in self.pending.items():
 
                 # Delivery crossed core completion; the receiver joins native producers and writes their metadata once.
-                if self.metadata is not None and self.metadata != packet["metadata"]:
-                    raise ValueError("native PD producers disagree on the first-token metadata")
                 self.metadata = packet["metadata"]
                 self.finished.add(source)
                 acknowledgements.append(
@@ -456,19 +432,36 @@ class NativeKvReceiver(NativeKvPolling, MooncakeKVReceiver):
             if acknowledgements:
                 self.backend.exchange(acknowledgements)
 
-            visible = KVPoll.Success in self.kv_mgr.status_events.get(self.bootstrap_room, {})
+            visible = self.backend.poll_states.Success in self.kv_mgr.status_events.get(self.bootstrap_room, {})
             if visible and self.finished == self.backend.topology.peers.keys():
                 self.kv_mgr.rows.write(self.aux_index, self.metadata)
-                self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Success)
+                self.kv_mgr.update_status(self.bootstrap_room, self.backend.poll_states.Success)
 
         # Waiting timeout and terminal-state handling remain the installed native policy.
-        return MooncakeKVReceiver.poll(self)
+        return super(NativeKvPolling, self).poll()
 
-    def clear(self):
+    def clear(self) -> None:
         del self.backend.receivers[self.bootstrap_room]
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.status_events.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(self.bootstrap_room)
 
-    def _send_abort_notification(self):
+    def _send_abort_notification(self) -> None:
         self.backend.abort(self.bootstrap_room)
+
+
+@cache
+def pd_types() -> tuple[type[NativeKvManager], type[NativeKvSender], type[NativeKvReceiver]]:
+    base = resolve(SYMBOLS.common_kv_manager)
+
+    class CoreManager(NativeKvManager, resolve(SYMBOLS.base_kv_manager)):
+        check_status = base.check_status
+        update_status = base.update_status
+
+    class CoreSender(NativeKvSender, resolve(SYMBOLS.mooncake_kv_sender)):
+        pass
+
+    class CoreReceiver(NativeKvReceiver, resolve(SYMBOLS.mooncake_kv_receiver)):
+        pass
+
+    return CoreManager, CoreSender, CoreReceiver

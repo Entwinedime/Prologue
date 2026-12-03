@@ -13,9 +13,8 @@ import torch.distributed as distributed
 from torch.multiprocessing import spawn
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import device_runtime, platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.call_ports import LocalModel, NativeCallObservation
 from prologue.integrations.frameworks.sglang.observation.communications import NativeCommunications
 from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
@@ -30,7 +29,10 @@ from prologue.integrations.frameworks.sglang.shared.configuration import (
     ParallelGroups,
     WorkerRoles,
 )
-from prologue.integrations.frameworks.sglang.shared.kv_layout import MhaKvLayout
+from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.integrations.platforms.ascend.runtime.profiling import AscendMarkers, npu_api
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 class DecodeAttentionObservation:
@@ -67,7 +69,7 @@ class DecodeAttentionObservation:
     def profile_batch(self):
         self.batch_profile = self.profile_path("batch")
         try:
-            with device_runtime().scoped_tasks.profile(self.directory / self.batch_profile, self.rank):
+            with ScopedTasks.profile(self.directory / self.batch_profile, self.rank):
                 yield
         finally:
             self.batch_profile = None
@@ -82,7 +84,7 @@ class DecodeAttentionObservation:
         key = site, tuple(sorted(context)), query_rows
         self.calls[key] += 1
 
-        pool = resolve(symbols().get_attn_backend)().token_to_kv_pool
+        pool = resolve(SYMBOLS.get_attn_backend)().token_to_kv_pool
         row = {
             "site": site,
             "implementation": f"{type(module).__module__}.{type(module).__qualname__}",
@@ -116,10 +118,10 @@ class DecodeAttentionObservation:
             row.update(profile=str(root), scope=scope)
             marker = torch.autograd.profiler.record_function
             if self.batch_profile is None:
-                profile = device_runtime().scoped_tasks.profile(self.directory / root, self.rank)
+                profile = ScopedTasks.profile(self.directory / root, self.rank)
 
-        begin, end = (device_runtime().api.Event(enable_timing=True) for _ in range(2))
-        device_runtime().api.current_stream().synchronize()
+        begin, end = (npu_api().Event(enable_timing=True) for _ in range(2))
+        npu_api().current_stream().synchronize()
         with profile:
             with marker(f"{scope}/begin"):
                 begin.record()
@@ -135,10 +137,10 @@ class DecodeAttentionObservation:
         return result
 
     def document(self):
-        return {"runtime": device_runtime().markers.environment(), "calls": self.rows}
+        return {"runtime": AscendMarkers.environment(), "calls": self.rows}
 
     def install(self):
-        target = symbols().model_runner_load_model
+        target = SYMBOLS.model_runner_load_model
         HookTable.around(target, self.load_model)
 
 
@@ -335,7 +337,7 @@ class AttentionRunner(LocalProbe):
         return record, {"warmup_ns": warmed - initialized, "warmup": warmup, "points": timings}
 
     def worker(self, rank, revision, args, ports, started):
-        one_batch = resolve(symbols().one_batch)
+        one_batch = resolve(SYMBOLS.one_batch)
         world, selected = args.tp_size, self.job["rank"]
         staged = world > 1
         device = activate_device(rank, world, staged)
@@ -370,7 +372,7 @@ class AttentionRunner(LocalProbe):
     def export(self, revision, world, record, timing):
         exporting = monotonic_ns()
         try:
-            device_runtime().scoped_tasks.export_calls(self.output, record["rank"], record["calls"])
+            ScopedTasks.export_calls(self.output, record["rank"], record["calls"])
         finally:
             write_json(self.output / "attention.json", record)
 
@@ -379,7 +381,7 @@ class AttentionRunner(LocalProbe):
 
     def run(self, revision):
         started = monotonic_ns()
-        one_batch = resolve(symbols().one_batch)
+        one_batch = resolve(SYMBOLS.one_batch)
         runner = self.job["runner"]
         configuration = NativeConfiguration(runner["configuration"])
         args = self.runner_args(one_batch, configuration, runner["model"])
@@ -398,7 +400,7 @@ class EmbeddingReady(Exception):
 
     @staticmethod
     def capture(original, module, *args, **kwargs):
-        VocabParallelEmbedding = resolve(symbols().vocab_parallel_embedding)
+        VocabParallelEmbedding = resolve(SYMBOLS.vocab_parallel_embedding)
 
         original(module, *args, **kwargs)
         if type(module) is VocabParallelEmbedding:
@@ -406,19 +408,19 @@ class EmbeddingReady(Exception):
 
     @classmethod
     def load(cls, domain, rank):
-        loader = resolve(symbols().loader)
+        loader = resolve(SYMBOLS.loader)
 
         loaded = LocalModel(domain, domain["implementation"]["page_size"])
         args, config = loaded.args, loaded.config
         if not loaded.matches:
             raise ValueError("requested and loaded embedding model or dtype differ")
 
-        resolve(symbols().initialize_dp_attention)(args, config)
+        resolve(SYMBOLS.initialize_dp_attention)(args, config)
 
         with loader.set_default_torch_dtype(config.dtype):
             try:
-                with torch.device(platform_domain().device_type):
-                    loader._initialize_model(config, resolve(symbols().load_config)(load_format=args.load_format))
+                with torch.device(ASCEND.device_type):
+                    loader._initialize_model(config, resolve(SYMBOLS.load_config)(load_format=args.load_format))
             except EmbeddingReady as ready:
                 site, shard = ready.args
             else:
@@ -450,7 +452,7 @@ class ShardRows:
             start, end = self.ranges[position % shard.tp_size]
             ids.append(start + position % (end - start))
 
-        self.ids = torch.tensor(ids, device=platform_domain().device_type, dtype=torch.int64)
+        self.ids = torch.tensor(ids, device=ASCEND.device_type, dtype=torch.int64)
 
         # Obtain expected values from the owning weight rows, independently of the embedding forward and its transport.
         start, end = self.ranges[rank]
@@ -458,7 +460,7 @@ class ShardRows:
         positions = [i for i, token in enumerate(ids) if start <= token < end]
         if positions:
             rows = torch.tensor(
-                [ids[i] - start for i in positions], device=platform_domain().device_type, dtype=torch.int64
+                [ids[i] - start for i in positions], device=ASCEND.device_type, dtype=torch.int64
             )
             local[positions] = shard.weight.index_select(0, rows).cpu().float()
 
@@ -481,7 +483,7 @@ class EmbeddingRunner(LocalProbe):
         job, output = self.job, self.output
         domain = job["domain"]
         role = domain["worker_roles"][str(rank)]
-        markers = device_runtime().markers(detailed_timing=False)
+        markers = AscendMarkers()
         owner = NativeCallObservation(markers, "null")
         owner.description = {"rank_offset": 0, "pp_size": 1}
         owner.parallel, owner.worker_roles = role["parallel"], domain["worker_roles"]
@@ -498,7 +500,7 @@ class EmbeddingRunner(LocalProbe):
             transport = ShardTransport(output, owner.tensors.auxiliary, communication.local_exchange)
             transport.install_collectives(1)
         communication.cuts.install()
-        HookTable.around(symbols().vocab_parallel_embedding_init, EmbeddingReady.capture)
+        HookTable.around(SYMBOLS.vocab_parallel_embedding_init, EmbeddingReady.capture)
         HookTable.apply()
         site, shard = EmbeddingReady.load(domain, rank)
         ModelScopes(owner).attach(site, "embedding", shard)
@@ -516,7 +518,7 @@ class EmbeddingRunner(LocalProbe):
             owner.active = rank in observed
             with ExitStack() as stack:
                 if owner.active:
-                    stack.enter_context(device_runtime().scoped_tasks.profile(output, rank))
+                    stack.enter_context(ScopedTasks.profile(output, rank))
                     stack.enter_context(markers.window())
                     stack.enter_context(owner.tensors)
 
@@ -534,7 +536,7 @@ class EmbeddingRunner(LocalProbe):
             owner.active = False
 
     def worker(self, rank):
-        parallel_state = resolve(symbols().parallel_state)
+        parallel_state = resolve(SYMBOLS.parallel_state)
         world = self.job["domain"]["parallel"]["logical_tp"]
         staged = self.job["single_device"]
         device = activate_device(rank, world, staged)
@@ -544,7 +546,7 @@ class EmbeddingRunner(LocalProbe):
             ShardTransport.world(world, rank, rendezvous)
         else:
             parallel_state.init_distributed_environment(
-                world, rank, rendezvous, local_rank=device, backend=platform_domain().collective_backend
+                world, rank, rendezvous, local_rank=device, backend=ASCEND.collective_backend
             )
 
         try:

@@ -7,8 +7,9 @@ from itertools import count
 from pathlib import Path
 from typing import Self, TypeAlias
 
+from prologue.common.capture import CapturedWorkers
 from prologue.common.io import read_json
-from prologue.common.observation import CapturedWorkers, DeviceCalibration
+from prologue.common.timing import DeviceCalibration
 from prologue.host.acquisition.recording import PublishedCapture
 from prologue.integrations.runtimes.pytorch.shared import CpuTransfer
 

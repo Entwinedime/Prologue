@@ -1,6 +1,5 @@
 """Choose targeted sampling windows from the original training graph."""
 
-import json
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -14,14 +13,12 @@ from prologue.host.acquisition.rules import EvidenceGap
 from prologue.host.libraries.release import asset_path
 from prologue.host.performance.requirements import WorkPoint
 from prologue.host.runtime.limits import AllowanceExhausted
-from prologue.integrations.bindings import device_runtime, platform_domain
-from prologue.integrations.frameworks.sglang.shared.configuration import (
-    AttentionCatalog,
-)
+from prologue.integrations.frameworks.sglang.shared.lowering import AttentionCatalog
+from prologue.integrations.platforms.ascend.analysis.commands import ScopedTasks
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 from .host_samples import HostCostSamples
 from .recipes.attention import LocalAttention
-from .recipes.models import LocalCopies
 
 
 class HostWindow:
@@ -98,7 +95,7 @@ class SourceRuleWindow:
 class SGLangSampling:
     def __init__(self, launch, source):
         self.launch, self.source = launch, source
-        self.host_points, self.copies, self.attention = set(), {}, {}
+        self.host_points, self.attention = set(), {}
         self.runner_input = AttentionCatalog.runner(launch.job)
         self.single_request_host_points = set()
         self.protocol_services = set()
@@ -119,7 +116,6 @@ class SGLangSampling:
         return widths
 
     def observe(self, rank, target, catalog, demand):
-        card = self.launch.platform.card(rank)
         widths = self.cohort_widths(catalog.graph["scopes"])
         for work, point in demand.observe_graph(target, catalog):
             definition = demand.definitions[point.definition]
@@ -128,9 +124,6 @@ class SGLangSampling:
                 self.host_points.add(point)
                 if widths[work["scope"]] <= 1:
                     self.single_request_host_points.add(point)
-            elif point.transport is not None:
-                if operand := LocalCopies.operand(definition, point.interval, json.loads(point.transport)):
-                    self.copies[point.domain, operand] = card
             elif work["kind"] == "device" and self.runner_input and LocalAttention.matches(demand.work_query(point)):
                 self.attention.setdefault((point.domain, point.definition), len(self.attention))
 
@@ -148,26 +141,14 @@ class SGLangSampling:
                 cut = read_json(asset_path(source.production, path))
             else:
                 cut = AttentionCatalog.extract(source.recording.source, source.projection / "work", rank,
-                    source.identities(rank), self.runner_input, device_runtime().scoped_tasks.source)
+                    source.identities(rank), self.runner_input, ScopedTasks.source)
 
             yield source.recording.attempt_id, cut
 
     def local_windows(self, demand):
         windows = {}
         for point in demand.points:
-            if point.transport is not None:
-                query = demand.work_query(point)
-                operand = LocalCopies.operand(query["definition"], point.interval, query["features"]["transport"])
-                if (card := self.copies.get((point.domain, operand))) is None:
-                    continue
-
-                try:
-                    LocalCopies.point(query)
-                except EvidenceGap:
-                    continue
-
-                name = f"local-copy-card-{card}"
-            elif point.phase == "decode" and (point.domain, point.definition) in self.attention:
+            if point.phase == "decode" and (point.domain, point.definition) in self.attention:
                 lengths = LocalAttention.contexts(dict(point.axes))
                 if not LocalAttention.fits(self.launch.serving.instances[0].configuration, lengths):
                     continue
@@ -218,7 +199,7 @@ class BatchHostReuse:
         if implementation["load_format"] == "dummy":
             implementation["model"] = dict(implementation["model"])
             implementation["model"].pop("_name_or_path", None)
-        return cost_identity([domain[k] for k in ("device", "torch", platform_domain().runtime_domain_key)]
+        return cost_identity([domain[k] for k in ("device", "torch", ASCEND.runtime_domain_key)]
                              + [implementation])
 
     @staticmethod

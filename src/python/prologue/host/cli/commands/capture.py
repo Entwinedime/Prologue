@@ -16,7 +16,6 @@ def register(group):
     observation = capture.add_mutually_exclusive_group()
 
     for flag, description in (("resource-trace", "record resource and input-read evidence"),
-                              ("service-reference", "record structure and same-run CPU activity"),
                               ("latency-only", "record scheduler latency without profiling"),
                               ("batch-timing", "record native scheduler call boundaries for timing diagnosis"),
                               ("host-timing", "measure CPU work and queue cuts"),
@@ -38,8 +37,7 @@ def run(args):
     sites = read_json(args.attention_sites) if args.attention_sites else None
     launch.capture(options(CaptureOptions, args), attention_sites=sites, latency_only=args.latency_only,
                    batch_timing=args.batch_timing, host_timing=args.host_timing,
-                   performance_timing=args.performance_timing,
-                   service_reference=args.service_reference).run()
+                   performance_timing=args.performance_timing).run()
 
 
 def project_capture(args):

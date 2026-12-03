@@ -41,7 +41,7 @@ def write_json(path: Path, value: Any, *, indent: int | None = None, replace: bo
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     temporary = Path(name)
     try:
-        with os.fdopen(descriptor, "w") as stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             if indent is None:
                 stream.write(json.dumps(value, separators=(",", ":"), allow_nan=False))
             else:

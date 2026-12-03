@@ -12,7 +12,7 @@ from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
 from prologue.common.io import write_json
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.communications import (
     DeviceCollectiveCuts,
 )
@@ -26,8 +26,7 @@ from prologue.integrations.frameworks.sglang.observation.window import Observati
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls
 from prologue.integrations.frameworks.sglang.shared.calls import native_implementation
 from prologue.integrations.frameworks.sglang.shared.configuration import ParallelGroups
-from prologue.integrations.frameworks.sglang.shared.metadata_calls import MetadataTransfers
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
+from prologue.integrations.frameworks.sglang.shared.transport import MetadataTransfers, PipelineABI
 from prologue.integrations.runtimes.pytorch.capture import CpuProtocol
 
 
@@ -302,7 +301,7 @@ class NativeHostSamples(ServingCuts):
     def install(self, device_api):
         if self.protocol is not None:
             MetadataTransfers(self, self.protocol).install()
-        HookTable.around(symbols().model_runner_load_model, self.load_model)
+        HookTable.around(SYMBOLS.model_runner_load_model, self.load_model)
         ModelScopes.install_batch_hooks(self)
         self.request_state.install()
         self.communications.install(self.observe_expert_exchange if self.ep_size > 1 else None)
@@ -325,8 +324,8 @@ class NativeHostSamples(ServingCuts):
 
 
 def received_requests(messages):
-    batch_type = resolve(symbols().batch_tokenized_generate_req_input)
-    request_type = resolve(symbols().tokenized_generate_req_input)
+    batch_type = resolve(SYMBOLS.batch_tokenized_generate_req_input)
+    request_type = resolve(SYMBOLS.tokenized_generate_req_input)
     for message in messages or ():
         if isinstance(message, batch_type):
             yield from message
@@ -348,8 +347,8 @@ class RequestTiming:
         return [row for row in self.requests.values() if len(row) > 1]
 
     def install(self) -> None:
-        HookTable.around(symbols().pull_raw_reqs, self.receive)
-        HookTable.around(symbols().sender_wrapper_send_output, self.publish)
+        HookTable.around(SYMBOLS.pull_raw_reqs, self.receive)
+        HookTable.around(SYMBOLS.sender_wrapper_send_output, self.publish)
 
     def receive(self, original, receiver):
         messages = original(receiver)
@@ -362,7 +361,7 @@ class RequestTiming:
         return messages
 
     def publish(self, original, sender, output, *args, **kwargs):
-        BatchTokenIDOutput = resolve(symbols().batch_token_id_output)
+        BatchTokenIDOutput = resolve(SYMBOLS.batch_token_id_output)
 
         result = original(sender, output, *args, **kwargs)
         if sender.socket is None or not isinstance(output, BatchTokenIDOutput) or not output.rids:
@@ -423,7 +422,7 @@ class NativeTiming:
             workers = [{"expert_layers": layers}]
             if self.pipeline_stages > 1:
                 import torch.distributed as distributed
-                get_world_group = resolve(symbols().get_world_group)
+                get_world_group = resolve(SYMBOLS.get_world_group)
 
                 # Every stage loads its model before serving; cache keys need all expert layer identities.
                 group = get_world_group().cpu_group
@@ -504,9 +503,9 @@ class NativeTiming:
         if self.batch_timing is not None:
             self.batch_timing.install()
         if self.routing is not None:
-            HookTable.around(symbols().model_runner_load_model, self.load_routed_model)
+            HookTable.around(SYMBOLS.model_runner_load_model, self.load_routed_model)
             self.routing.install()
 
-        HookTable.around(symbols().scheduler_handle_generate_request, self.request)
-        HookTable.around(symbols().scheduler_flush_cache, self.flush)
-        HookTable.around(symbols().scheduler_on_idle, self.idle)
+        HookTable.around(SYMBOLS.scheduler_handle_generate_request, self.request)
+        HookTable.around(SYMBOLS.scheduler_flush_cache, self.flush)
+        HookTable.around(SYMBOLS.scheduler_on_idle, self.idle)

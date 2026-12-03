@@ -1,13 +1,16 @@
 """Bind native cache and allocator calls to their observed resource layout."""
 
 import inspect
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from functools import partial, update_wrapper
+from typing import Any
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
-from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
 from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
+
+from .calls import CallSegments
 
 
 class CacheInputs:
@@ -17,16 +20,14 @@ class CacheInputs:
     operations = {"cache.finished", "cache.unfinished"}
 
     @staticmethod
-    def native(operation, owner, request):
+    def native(operation: str, owner: Any, request: Any) -> dict[str, int]:
         tokens = len(request.get_fill_ids()) if operation == "cache.unfinished" else request._cache_commit_len()
         return {"page_size": owner.page_size, "cache_tokens": tokens, "protected_tokens": request.cache_protected_len}
 
     @staticmethod
-    def guards(operation, parameters):
+    def guards(operation: str, parameters: dict[str, int]) -> list[list]:
         page, tokens, protected = (parameters[name] for name in CacheInputs.fields)
         aligned = tokens // page * page
-        if not 0 <= protected <= aligned:
-            raise ValueError("native cache inputs have an invalid protected prefix")
 
         extent = ["mul", ["floor_div", "cache_tokens", "page_size"], "page_size"]
         guards = [["eq", extent, 0] if aligned == 0 else ["lt", 0, extent]]
@@ -54,50 +55,22 @@ class ResourceInputs:
     }
 
     @classmethod
-    def bind(cls, operation, values, cache_enabled):
+    def bind(cls, operation: str, values: dict[str, int], cache_enabled: bool) -> dict[str, int]:
         fields = (
             CacheInputs.fields if cache_enabled and operation in CacheInputs.operations else cls.declarations[operation]
         )
         return {name: values[name] for name in fields}
 
-    @classmethod
-    def scopes(cls, scopes, environment):
-
-        # Native records retain the enclosing observation; only formal inputs cross a resource call boundary.
-        owners = {}
-        enabled = not environment["implementation"]["cache"]["disabled"]
-        for scope in scopes:
-            operation = scope["bindings"].get("segment", {}).get("owner")
-            if operation in cls.declarations:
-                owners[scope["id"]] = operation
-                owners[scope["parent"]] = operation
-
-        result = []
-        for scope in scopes:
-            if scope["id"] in owners:
-                operation = owners[scope["id"]]
-                parameters = cls.bind(operation, scope["parameters"], enabled)
-                if enabled and operation in CacheInputs.operations:
-                    scope = {**scope, "guards": CacheInputs.guards(operation, parameters)}
-
-                scope = {**scope, "parameters": parameters,
-                         "constants": {name: value for name, value in scope["constants"].items() if name in parameters},
-                         "arguments": {name: value for name, value in scope["arguments"].items() if name in parameters}}
-
-            result.append(scope)
-
-        return result
-
 
 class ResourceCalls:
     """Use the same semantic resource declarations in observation and virtual control."""
 
-    def __init__(self, calls) -> None:
+    def __init__(self, calls: CallSegments) -> None:
         self.calls = calls
         self.in_resource = ContextVar("native_resource_implementation", default=False)
         self.prefix_split = ContextVar("native_prefix_split", default=None)
 
-    def read(self, description, unit, original, *args, **kwargs):
+    def read(self, description: dict, unit: int, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if not self.calls.enabled or self.in_resource.get():
             return original(*args, **kwargs)
 
@@ -111,23 +84,23 @@ class ResourceCalls:
             query["result"] = int(result) // unit
         return result
 
-    def bind_reader(self, owner, method, description, unit=1):
+    def bind_reader(self, owner: Any, method: str, description: dict, unit: int=1) -> None:
         original = getattr(owner, method)
         setattr(owner, method, update_wrapper(partial(self.read, description, unit, original), original))
 
-    def internal(self, original, *args, **kwargs):
+    def internal(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         previous = self.in_resource.set(True)
         try:
             return original(*args, **kwargs)
         finally:
             self.in_resource.reset(previous)
 
-    def bind_internal(self, owner, methods):
+    def bind_internal(self, owner: Any, methods: Sequence[str]) -> None:
         for method in methods:
             original = getattr(owner, method)
             setattr(owner, method, update_wrapper(partial(self.internal, original), original))
 
-    def allocate(self, allocator, original, decode, *args, **kwargs):
+    def allocate(self, allocator: Any, original: Callable[..., Any], decode: bool, *args: Any, **kwargs: Any) -> Any:
         result = self.internal(original, *args, **kwargs)
         frame = self.calls.current.get()
         if frame is not None and frame.operation == "allocation":
@@ -138,11 +111,11 @@ class ResourceCalls:
             )
         return result
 
-    def bind_field(self, field, allocator):
+    def bind_field(self, field: str, allocator: Any) -> None:
         self.bind_reader(allocator, "available_size", {"kind": "state_slots", "field": field, "operation": "available"})
         self.bind_internal(allocator, ("alloc", "free"))
 
-    def evict(self, original, tree_cache, num_tokens):
+    def evict(self, original: Callable[..., Any], tree_cache: Any, num_tokens: int) -> Any:
         if self.calls.current.get() is None:
             return original(tree_cache, num_tokens)
 
@@ -150,7 +123,10 @@ class ResourceCalls:
         with self.calls.call("eviction", original, parameters={"eviction_tokens": num_tokens}, host_only=True):
             return original(tree_cache, num_tokens)
 
-    def release(self, owner, original, signature, native, *args, **kwargs):
+    def release(
+        self, owner: Any, original: Callable[..., Any], signature: inspect.Signature, native: bool,
+        *args: Any, **kwargs: Any,
+    ) -> None:
         parent = self.calls.current.get()
         if parent is None:
             original(*args, **kwargs)
@@ -189,7 +165,10 @@ class ResourceCalls:
                 frame.condition["release_target_empty"] = destination_empty
                 frame.parameters["released_pages"] = pages
 
-    def invoke(self, operation, owner, original, signature, *args, **kwargs):
+    def invoke(
+        self, operation: str, owner: Any, original: Callable[..., Any], signature: inspect.Signature,
+        *args: Any, **kwargs: Any,
+    ) -> Any:
         parent = self.calls.current.get()
         if parent is None:
             return original(*args, **kwargs)
@@ -230,15 +209,15 @@ class ResourceCalls:
         ):
             return original(*args, **kwargs)
 
-    def record_split(self, prefix, suffix):
+    def record_split(self, prefix: int, suffix: int) -> None:
         if self.prefix_split.get() is not None:
             self.prefix_split.set((prefix, suffix))
 
-    def split_node(self, original, key, child, split_len):
+    def split_node(self, original: Callable[..., Any], key: Any, child: Any, split_len: int) -> Any:
         self.record_split(split_len, len(key) - split_len)
         return original(key, child, split_len)
 
-    def prefix(self, operation, owner, original, params):
+    def prefix(self, operation: str, owner: Any, original: Callable[..., Any], params: Any) -> Any:
         parent = self.calls.current.get()
         if not self.calls.enabled or parent is None:
             return self.internal(original, params)
@@ -283,7 +262,7 @@ class ResourceCalls:
 
         return result
 
-    def bind(self, cache, allocator, slots, *, native=True) -> None:
+    def bind(self, cache: Any, allocator: Any, slots: Any, *, native: bool=True) -> None:
         operations = {"match_prefix": "cache_match"}
         if not cache.disable:
             operations["insert"] = "cache_insert"
@@ -330,130 +309,22 @@ class ResourceCalls:
                 wrapper = partial(self.invoke, operation, owner, original, inspect.signature(original))
                 setattr(owner, name, update_wrapper(wrapper, original))
 
-    def install(self):
-
+    def install(self) -> None:
         # Register before the framework applies hooks; cache objects are bound later during worker construction.
-        HookTable.around(symbols().evict_from_tree_cache, self.evict)
+        HookTable.around(SYMBOLS.evict_from_tree_cache, self.evict)
 
 
 class PoolCoordinates:
     """SGLang reserves native slot and page zero. Core coordinates start at the first usable item."""
 
     @staticmethod
-    def logical(native, reserved=1):
+    def logical(native: Any, reserved: int=1) -> Any:
         return native - reserved
 
     @staticmethod
-    def native(logical):
+    def native(logical: Any) -> Any:
         return logical + 1
 
     @staticmethod
-    def page(token_locations, page_size):
+    def page(token_locations: Any, page_size: int) -> Any:
         return PoolCoordinates.logical(token_locations // page_size)
-
-
-class SourceLayout:
-    relay_ports = {"run_batch": "output", "output_prepare": "input"}
-
-    model_calls = {"launch", "run_batch", "model"}
-    prebuilt_batches = {"prebuilt_prepare", "prebuilt_commit", "prebuilt_result"}
-
-    def __init__(self, environment, platform_layouts):
-
-        # Each entry comes from the native decoder's layout at its observation boundary.
-        self.position_layouts = {
-            symbols().qwen3_decoder_layer: {"prefill", "mixed", "first_decode"},
-            symbols().qwen3_moe_decoder_layer: {"first_decode"},
-            symbols().llama_decoder_layer: {"first_decode"},
-        }
-        self.packed_value_layouts = {
-            symbols().llama_decoder_layer: {"prefill", "mixed"},
-            symbols().qwen2_moe_decoder_layer: {"decode"},
-        }
-        self.layouts = platform_layouts(environment)
-        self.environment = environment
-        self.backend = environment["implementation"]["attention_backend"]
-        self.first_layer = str(environment["parallel"]["layer_range"][0])
-
-    @staticmethod
-    def resource_bindings(facts):
-        resources = facts["resources"]
-        if facts["environment"]["parallel"]["logical_pp"] != 1:
-            return resources
-
-        # Native call markers identify the caller's stream even when collectives also use private streams.
-        lanes = {facts["spans"][port["at"]["span"]]["resource"] for scope in facts["scopes"] for port in scope["ports"]
-                 if port["name"] in {"device.enter", "device.complete"}}
-        if len(lanes) == 1:
-            lane, = lanes
-            if resources[lane]["kind"] == "stream":
-                resources = resources.copy()
-                resources[lane] = resources[lane] | {"binding": "synchronous_caller"}
-
-        return resources
-
-    def layout_operand(self, scope, scopes):
-        direction = self.relay_ports.get(scope["role"])
-        if direction and any(access["field"] == "output_token" and access["access"] == "write"
-                             for access in scope.get("state_accesses", ())):
-
-            # FutureMap writes these values through Python indexed assignment, which strips leading unit axes.
-            return "next_token_ids", direction
-        if (scope["implementation"] == symbols().alloc_for_decode
-                and scope["role"] == "segment" and scope["work"]["continuation"]["exit"] == "call.return"):
-            return "cache_locations", "output"
-
-        role = scope["role"]
-        if role not in {"layer", "attention"} or not self.layouts:
-            return None
-
-        phase = scope["work"]["phase"]
-        if role == "attention":
-            layer = scopes[scope["parent"]]["implementation"]
-            if "packed_value" in self.layouts and phase in self.packed_value_layouts.get(layer, ()):
-
-                # The native packed value slice materializes its row gap only for a multirow cache write.
-                return "argument.v", "input"
-
-            return None
-
-        local_phase = phase
-        if phase == "decode" and scope["site"].rsplit(".", 1)[-1] == self.first_layer:
-            local_phase = "first_decode"
-        if "positions" in self.layouts and local_phase in self.position_layouts.get(scope["implementation"], ()):
-            return "argument.positions", "input"
-
-        return None
-
-    def lower(self, scopes):
-        result = []
-        for scope in ResourceInputs.scopes(scopes, self.environment):
-            guards = list(scope.get("guards", ()))
-            if "page_table" in scope:
-                table = scope["page_table"]
-                BatchTensors.bind_location_rows(scope, table["slots"], table["writes"])
-
-            # Native prebuilt batches prepare KV indices, relay tokens and finish requests one member at a time.
-            if scope["bindings"].get("segment", {}).get("owner") in self.prebuilt_batches:
-                guards.append(["eq", "members", scope["parameters"]["members"]])
-            if scope["role"] in self.model_calls:
-                layout = BatchTensors.attention_layout(self.backend, scope["parameters"], scope["work"]["members"])
-                if layout:
-                    scope = {**scope, "parameters": scope["parameters"] | layout}
-                    if scopes[scope["parent"]]["role"] in self.model_calls:
-                        scope["arguments"] = scope["arguments"] | {name: name for name in layout}
-
-                if scope["role"] == "model":
-                    guards.extend(["eq", name, value] for name, value in layout.items())
-                    guards.extend(BatchTensors.model_padding_guards(scope["parameters"]))
-
-            operand = self.layout_operand(scope, scopes)
-            if operand is not None:
-                tensor, = (port["tensor"] for port in scope["ports"] if (port["name"], port["direction"]) == operand)
-                size = tensor["shape"][0]
-                extent = tensor["shape_rule"][0]
-                guards.append(["eq", extent, 1] if size == 1 else ["lt", 1, extent])
-
-            result.append({**scope, "guards": guards} if guards else scope)
-
-        return result

@@ -6,12 +6,12 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
-from prologue.common.interfaces import Deployment
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import CaptureOptions
 from prologue.host.runtime.docker import OwnedContainers
 from prologue.host.runtime.limits import AllowanceExhausted, OperationLimit, Usage
 from prologue.host.runtime.workspace import TaskWorkspace, file_lock
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 
 
 class NativeAttempt:
@@ -39,7 +39,7 @@ class NativeAttempt:
         options,
         worker_options,
         mounts,
-        runtime: type[Deployment],
+        runtime: type[AscendDeployment],
         limit=None,
     ):
         self.entrypoint = runtime.capture_entrypoint()

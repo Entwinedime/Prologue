@@ -9,12 +9,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from prologue.common.capture import ProfileWindow
 from prologue.common.io import write_json
-from prologue.common.observation import ProfileWindow
-from prologue.integrations.bindings import device_runtime
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmissions
+from prologue.integrations.platforms.ascend.placement import WorkerPlacement
+from prologue.integrations.platforms.ascend.runtime.export import AscendExport
+from prologue.integrations.platforms.ascend.runtime.profiling import npu_api
 
 
 class ObservationWindow:
@@ -125,7 +127,6 @@ class NativeProfiles:
         self.protocol = CpuProtocol(
             observation.description["native_participants"], observation.calls.communicating,
             capture.current, capture.runtime.service_scope,
-            transport_timing=observation.description["service_reference"],
         )
 
     @staticmethod
@@ -151,7 +152,7 @@ class NativeProfiles:
             time.sleep(0.05)
 
     def request(self, original: Any, manager: Any, request: Any) -> Any:
-        ProfileReqType = resolve(symbols().profile_req_type)
+        ProfileReqType = resolve(SYMBOLS.profile_req_type)
 
         owner = self.observation
         if request.req_type == ProfileReqType.START_PROFILE:
@@ -187,7 +188,7 @@ class NativeProfiles:
                 # Non-exporting participants still join the native profiler's stop consensus.
                 distributed.barrier(manager.dp_tp_cpu_group)
 
-            result = resolve(symbols().profile_req_output)(success=True, message="Worker has no assigned observation")
+            result = resolve(SYMBOLS.profile_req_output)(success=True, message="Worker has no assigned observation")
 
         if request.req_type == ProfileReqType.START_PROFILE and result.success:
             self.protocol.begin()
@@ -216,7 +217,7 @@ class NativeProfiles:
         return result
 
     def install(self) -> None:
-        manager = symbols().scheduler_profiler_manager + "."
+        manager = SYMBOLS.scheduler_profiler_manager + "."
         HookTable.group({
             manager + "_profile": self.request,
             manager + "_init_profile": self.start,
@@ -355,19 +356,19 @@ class LocalProbe:
 
 def activate_device(rank, world, staged):
     device = 0 if staged else rank
-    runtime = device_runtime()
-    runtime.bind_worker(device)
+    WorkerPlacement.bind_worker(device)
 
-    if runtime.api.device_count() != (1 if staged else world):
+    npu = npu_api()
+    if npu.device_count() != (1 if staged else world):
         raise ValueError("visible device count differs from the requested placement")
-    runtime.api.set_device(device)
+    npu.set_device(device)
     return device
 
 
 def publish_facts(directory, rank, raw, sdk, name):
     from prologue.integrations.frameworks.sglang.observation.layout import observed_graph
 
-    device_runtime().export.run(directory, rank, sdk)
+    AscendExport.run(directory, rank, sdk)
     facts = observed_graph(directory, rank, raw, sdk / "trace.json", evidence=False).document()
     write_json(directory / name, facts)
 

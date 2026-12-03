@@ -4,6 +4,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from prologue.common.workload import is_integer
+
 from ..placement import WorkerPlacement
 
 
@@ -28,8 +30,6 @@ class AscendDeployment:
         return mode == "single_device"
 
     def __init__(self, source: dict, workers: int, transfer: bool) -> None:
-        if source.keys() - {"acquisition_mode", "physical_devices", "store_url", "transfer_protocol", "compiler_cache"}:
-            raise ValueError("Ascend deployment contains unsupported fields")
         self.single_device = self.is_single_device(source)
         self.compiler_cache = source.get("compiler_cache")
         if self.compiler_cache is not None and not (
@@ -40,12 +40,11 @@ class AscendDeployment:
         # Local shard peers share a container. Only physical groups and PD need the host fabric or store.
         self.network = "bridge" if self.single_device and not transfer else "host"
         devices = source["physical_devices"]
-        if any(type(device) is not int or device < 0 for device in devices) or devices != sorted(set(devices)):
+        if any(not is_integer(device) or device < 0 for device in devices) or devices != sorted(set(devices)):
             raise ValueError("Ascend physical_devices must be distinct nonnegative integers in increasing order")
-        if self.single_device and len(devices) != 1:
-            raise ValueError("single-device acquisition requires exactly one physical device")
-        if not self.single_device and len(devices) < workers:
-            raise ValueError(f"native protocol requires {workers} physical devices, got {len(devices)}")
+        if self.single_device and len(devices) != 1 or not self.single_device and len(devices) < workers:
+            required = "exactly one" if self.single_device else f"at least {workers}"
+            raise ValueError(f"Ascend capture requires {required} physical devices")
 
         self.source = source
         self.devices = devices if self.single_device else devices[:workers]
@@ -53,27 +52,22 @@ class AscendDeployment:
         # The container runtime mounts only the selected card; the native worker then sees device zero.
         visibility = "ASCEND_VISIBLE_DEVICES" if self.single_device else "ASCEND_RT_VISIBLE_DEVICES"
         self.environment = {visibility: ",".join(map(str, self.devices)), "OMP_NUM_THREADS": "1"}
-        if transfer and not source.get("store_url"):
-            raise ValueError("Ascend PD capture needs a reachable store_url")
-        if "transfer_protocol" in source and "store_url" not in source:
-            raise ValueError("transfer_protocol needs a store_url")
+        url = source.get("store_url")
+        protocol = source.get("transfer_protocol", "sdma")
+        if (transfer or "transfer_protocol" in source) and not url:
+            raise ValueError("Ascend PD transfer and explicit protocols require a reachable store_url")
 
-        if "store_url" in source:
-            protocol = source.get("transfer_protocol", "sdma")
-
-            # The native engine silently falls back to SDMA for an unknown protocol.
-            if protocol not in ("sdma", "device_rdma"):
-                raise ValueError("Ascend transfer_protocol must be sdma or device_rdma")
-
-            if transfer:
-                self.environment["ASCEND_MF_STORE_URL"] = source["store_url"]
-                self.environment["ASCEND_MF_TRANSFER_PROTOCOL"] = protocol
+        # The native engine silently falls back to SDMA for an unknown protocol.
+        if url and protocol not in ("sdma", "device_rdma"):
+            raise ValueError("Ascend transfer_protocol must be sdma or device_rdma")
+        if transfer:
+            self.environment.update(ASCEND_MF_STORE_URL=url, ASCEND_MF_TRANSFER_PROTOCOL=protocol)
 
     def card(self, logical_rank: int) -> int:
         return self.devices[0 if self.single_device else logical_rank]
 
     def options(
-        self, *, detailed_timing: bool = False, host_timing: bool = False, latency_only: bool = False,
+        self, *, host_timing: bool = False, latency_only: bool = False,
         performance_timing: bool = False,
     ) -> list[str]:
         placement = WorkerPlacement.select(self.devices)
@@ -90,7 +84,7 @@ class AscendDeployment:
 
             # Docker's default seccomp profile allows NUMA memory policy with SYS_NICE.
             arguments.extend(["--cap-add", "SYS_NICE"])
-            if detailed_timing or host_timing:
+            if host_timing:
                 arguments.extend(["--cap-add", "PERFMON", "--ulimit", "memlock=-1:-1"])
 
         # Offline placement comparison needs only the declaration. Native execution needs the driver mounts.

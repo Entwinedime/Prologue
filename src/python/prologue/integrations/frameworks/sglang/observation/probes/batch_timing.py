@@ -4,7 +4,7 @@ from functools import partial
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns, process_time_ns, thread_time_ns
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
 
 from . import CaptureProbe
@@ -63,9 +63,9 @@ class BatchTiming:
 
     def install(self):
         HookTable.group({
-            symbols().scheduler_get_next_batch_to_run: self.select,
-            symbols().scheduler_run_batch: partial(self.invoke, "run_batch"),
-            symbols().scheduler_process_batch_result: partial(self.invoke, "process_result"),
+            SYMBOLS.scheduler_get_next_batch_to_run: self.select,
+            SYMBOLS.scheduler_run_batch: partial(self.invoke, "run_batch"),
+            SYMBOLS.scheduler_process_batch_result: partial(self.invoke, "process_result"),
         }).install()
 
     def document(self):

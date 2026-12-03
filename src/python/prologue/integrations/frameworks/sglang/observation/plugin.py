@@ -5,14 +5,20 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import device_runtime, platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
+from prologue.integrations.platforms.ascend.runtime.profiling import (
+    AscendHostProfile,
+    AscendLightweightProfile,
+    AscendMarkers,
+    AscendProfiling,
+    AscendSpecializations,
+)
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 def install(description):
-    runtime = device_runtime()
-    device_api = f"torch.{platform_domain().device_type}"
+    device_api = f"torch.{ASCEND.device_type}"
     shard_transport = None
 
     if description["local_shards"]:
@@ -26,10 +32,10 @@ def install(description):
 
 
         if description["performance_timing"]:
-            timing = NativeTiming(description, lightweight_profile=runtime.lightweight_profile,
-                                  specializations=runtime.specializations())
+            timing = NativeTiming(description, lightweight_profile=AscendLightweightProfile,
+                                  specializations=AscendSpecializations())
         elif description["host_timing"]:
-            timing = NativeTiming(description, host_profile=runtime.host_profile)
+            timing = NativeTiming(description, host_profile=AscendHostProfile)
         elif "attention_sites" in description:
             from prologue.integrations.frameworks.sglang.observation.model_samples import (
                 DecodeAttentionObservation,
@@ -39,7 +45,7 @@ def install(description):
         else:
             if getattr(ctypes.CDLL(None), "prologue_set_runtime_enabled", None) is not None:
                 raise ValueError("latency measurement requires the native observer to be unloaded")
-            timing = NativeTiming(description, specializations=runtime.specializations())
+            timing = NativeTiming(description, specializations=AscendSpecializations())
 
         if shard_transport is not None:
             auxiliary = timing.host.auxiliary if timing.host is not None else nullcontext
@@ -51,8 +57,8 @@ def install(description):
 
     from prologue.integrations.frameworks.sglang.observation.observers import SGLangObservation
 
-    HookTable.group(runtime.profiling.hooks()).install()
-    markers = runtime.markers(detailed_timing=description["service_reference"])
+    HookTable.group(AscendProfiling.hooks()).install()
+    markers = AscendMarkers()
     observation = SGLangObservation(description, markers)
     observation.install(device_api, shard_transport)
 
@@ -74,4 +80,4 @@ def install(description):
             window += 1
         return result
 
-    HookTable.around(symbols().scheduler_flush_cache, publish_timing)
+    HookTable.around(SYMBOLS.scheduler_flush_cache, publish_timing)

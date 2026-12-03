@@ -4,13 +4,14 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from prologue.common.capture import CapturedWorkers
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_features
 from prologue.common.io import read_json, write_json
-from prologue.common.observation import CapturedWorkers
 from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
-from prologue.integrations.bindings import platform_backend
+from prologue.integrations.platforms.ascend.host.collectives import CollectiveServices
+from prologue.integrations.platforms.ascend.host.services import AscendTransportProfile, ObservedServices
 
-from .contracts import CopyOperand, WorkerDomain, embedding_rule, scheduler_batch_rule
+from .contracts import WorkerDomain, embedding_rule, scheduler_batch_rule
 from .host_calls import PdNotificationSamples
 from .readback import BatchReadback, WorkerCapture
 
@@ -48,7 +49,7 @@ class CostSamples:
                 self.facts.update((rank, self.read_facts(rank)) for rank in observed if rank not in self.facts)
             self.sources = dict.fromkeys(self.facts, self.recording.source)
             if collective:
-                self.collectives = platform_backend().collectives(self.facts, self.sources, ranks)
+                self.collectives = CollectiveServices(self.facts, self.sources, ranks)
 
             if pd:
                 peers = {rank: body["measurements"]["pd_protocol"] for rank, body in self.facts.items()}
@@ -83,7 +84,7 @@ class CostSamples:
     def product(cls, recording, query):
         rank = WorkerDomain.rank(query["domain"])
         if query["work"] in {"device", "transfer"}:
-            if cls.structural_rank(recording) == rank and not CopyOperand.matches(query):
+            if cls.structural_rank(recording) == rank:
                 return "derived/device-services"
             return None
 
@@ -133,7 +134,7 @@ class CostSamples:
 
     @classmethod
     def worker_table(cls, facts, catalog):
-        services = platform_backend().observed_services(catalog.graph, facts, {}, physical_peers=False)
+        services = ObservedServices(catalog.graph, facts, {}, physical_peers=False)
         samples, absent = cls.local_samples(catalog, services)
         return samples.document(absent)
 
@@ -159,16 +160,15 @@ class CostSamples:
         if recording.inputs["deployment"].get("acquisition_mode", "full") != "full":
             raise ValueError("transport calibration requires the full physical deployment")
         peers = {actor: WorkerCapture.observed_facts(source, actor, traces[actor]) for actor, source in sources.items()}
-        backend = platform_backend()
-        clocks = backend.collectives(peers, sources, sorted(ranks))
+        clocks = CollectiveServices(peers, sources, sorted(ranks))
 
         for rank in sorted(ranks):
             worker = directory / str(rank)
             worker.mkdir()
             catalog = WorkerCapture.project_work(peers[rank], model, worker)
-            services = backend.observed_services(catalog.graph, peers[rank], clocks.samples[rank], physical_peers=True)
+            services = ObservedServices(catalog.graph, peers[rank], clocks.samples[rank], physical_peers=True)
             origin = {"native_recording": recording.attempt_id, "rank": rank}
-            profile = backend.transport_profile(sources, peers, traces[rank], origin,
+            profile = AscendTransportProfile(sources, peers, traces[rank], origin,
                                                 recording.inputs["image"], recording.inputs["deployment"])
             samples, absent = profile.samples(catalog, services)
             report = samples.document(absent) | {"transport_profile": profile.qualification}
@@ -181,7 +181,7 @@ class CostSamples:
         observation = {"production": str(self.production), "rank": rank}
         facts = self.facts[rank] if self.joint else self.read_facts(rank)
         collective_services = self.collectives.samples[rank] if self.collectives is not None else {}
-        services = platform_backend().observed_services(
+        services = ObservedServices(
             catalog.graph, facts, collective_services, physical_peers=self.joint
         )
         notifications = list(self.notifications.intervals(rank)) if self.notifications is not None else []
@@ -189,7 +189,7 @@ class CostSamples:
         if transport_only:
             if self.collectives is None and self.notifications is None:
                 raise ValueError("a transport profile requires a joint physical observation of the peer group")
-            profile = platform_backend().transport_profile(self.sources, self.facts,
+            profile = AscendTransportProfile(self.sources, self.facts,
                         self.work / f"{rank}-sdk/trace.json", observation,
                         self.recording.inputs["image"], self.recording.inputs["deployment"])
 

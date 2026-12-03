@@ -6,7 +6,9 @@ from tempfile import TemporaryDirectory
 from prologue.common.cost import WorkCatalog
 from prologue.common.io import read_json, write_json
 from prologue.host.libraries.release import asset_path
-from prologue.integrations.bindings import device_runtime, platform_domain
+from prologue.integrations.platforms.ascend.analysis.commands import tensor_layouts
+from prologue.integrations.platforms.ascend.analysis.observation import AscendObservation
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 from .reference import observed_scopes
 
@@ -57,8 +59,8 @@ class WorkerCapture:
     @staticmethod
     def observed_facts(source, rank, trace):
         raw = read_json(source / f"rank-{rank}.json")
-        raw["scopes"] = observed_scopes(raw, device_runtime().tensor_layouts)
-        return device_runtime().observation(source, rank, raw, trace, evidence=True).document()
+        raw["scopes"] = observed_scopes(raw, tensor_layouts)
+        return AscendObservation(source, rank, raw, trace, evidence=True).document()
 
     @staticmethod
     def project_work(facts, model, directory):
@@ -108,7 +110,7 @@ class BatchReadback:
     @classmethod
     def check_model(cls, bounds, facts):
         native = cls.output(bounds)
-        if native["device"] != platform_domain().device_type:
+        if native["device"] != ASCEND.device_type:
             raise ValueError("each sampled device token must reach its original native request slot")
 
         scopes = facts["scopes"]

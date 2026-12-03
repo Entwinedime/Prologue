@@ -1,11 +1,6 @@
-"""Serve the control protocol through the framework declared by the native image."""
+"""Run the native SGLang control worker."""
 
-from prologue.workers.registry import entry
-
-
-def main():
-    entry("control.entry").main()
-
+from prologue.integrations.frameworks.sglang.control.entry import main
 
 if __name__ == "__main__":
     main()

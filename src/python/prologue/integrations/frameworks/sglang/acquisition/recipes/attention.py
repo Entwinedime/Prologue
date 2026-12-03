@@ -5,15 +5,15 @@ from math import prod
 
 from prologue.common.cost import ServiceSamples, cost_features
 from prologue.host.acquisition.rules import EvidenceGap
-from prologue.integrations.bindings import RuleName, platform_backend
 from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 
-from ..contracts import CopyOperand, LocalCut, LocalRule, WorkerDomain, batch_cost_axes
+from ..contracts import LocalCut, LocalRule, WorkerDomain, batch_cost_axes, runtime_identity
 from ..endpoints import outside_edges
 
 
 class LocalAttention(LocalRule):
-    name = RuleName("decode_attention")
+    name = "sglang.ascend.decode_attention"
     worker = "--local-attention"
     priority = 10
     source_window = True
@@ -71,7 +71,7 @@ class LocalAttention(LocalRule):
         if world != domain["parallel"]["logical_tp"]:
             raise EvidenceGap("attention_runner_topology_changed")
 
-        card = platform_backend().deployment(deployment, world, False).card(rank)
+        card = AscendDeployment(deployment, world, False).card(rank)
         revision = domain["implementation"]["framework_revision"]
         job = {"runner": runner, "site": cut["site"], "rank": rank,
                "contexts": [list(batch) for batch in sorted(contexts)]}
@@ -97,7 +97,7 @@ class LocalAttention(LocalRule):
         same_worker = (record["rank"] == WorkerDomain.rank(domain) and record["model"] == native["model"]
                        and recording.manifest["model_runner_starts"] == domain["parallel"]["logical_tp"]
                        and record["load_format"] == native["load_format"]
-                       and CopyOperand.runtime(record["runtime"]) == CopyOperand.runtime(domain))
+                       and runtime_identity(record["runtime"]) == runtime_identity(domain))
         calls = defaultdict(list)
 
         for call in record["calls"]:

@@ -6,9 +6,9 @@ from functools import partial, update_wrapper
 from inspect import signature
 from typing import Any
 
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.configuration import ParallelGroups
-from prologue.integrations.frameworks.sglang.shared.kv_layout import MhaKvLayout
+from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
 
 
 class LayerCommunication:
@@ -17,7 +17,7 @@ class LayerCommunication:
 
     @classmethod
     def read(cls, module):
-        LayerCommunicator = resolve(symbols().layer_communicator)
+        LayerCommunicator = resolve(SYMBOLS.layer_communicator)
 
         native = getattr(module, "layer_communicator", None)
         return cls(native) if isinstance(native, LayerCommunicator) else None
@@ -40,7 +40,7 @@ class LayerCommunication:
     def observe_hidden(owner, rows, original, hidden_states, *args, **kwargs):
         if owner.active and owner.selected:
             import torch
-            get_attn_tp_context = resolve(symbols().get_attn_tp_context)
+            get_attn_tp_context = resolve(SYMBOLS.get_attn_tp_context)
 
             # The ordinary layer ABI owns a flat token axis and a fixed hidden width on this shard.
             with owner.tensors.metadata():
@@ -89,7 +89,7 @@ class ModuleStructure:
     @classmethod
     def read(cls, module: Any, layers: dict[int, int], storages: dict[int, int]) -> Any:
         import torch
-        PPMissingLayer = resolve(symbols().pp_missing_layer)
+        PPMissingLayer = resolve(SYMBOLS.pp_missing_layer)
 
         if isinstance(module, PPMissingLayer):
             return None
@@ -166,12 +166,12 @@ class NativeWorkerLayout:
     """Read the same initialized worker at a serving or a local acquisition boundary."""
 
     def __init__(self, runner, revision, rank_offset):
-        RadixAttention = resolve(symbols().radix_attention)
+        RadixAttention = resolve(SYMBOLS.radix_attention)
 
         self.model = runner.model
         self.rank_offset = rank_offset
         self.groups = ParallelGroups()
-        topology = resolve(symbols().get_parallel)()
+        topology = resolve(SYMBOLS.get_parallel)()
         layers = [m.layer_id for m in self.model.modules() if isinstance(m, RadixAttention)]
         self.parallel = {
             "rank": rank_offset + runner.pp_rank * runner.tp_size + runner.tp_rank,
@@ -224,7 +224,7 @@ class NativeWorkerLayout:
 class WorkerRolePlan:
     def __init__(self, model: Any, facts: dict[str, Any], observation_conditions) -> None:
         import torch.distributed as distributed
-        get_world_group = resolve(symbols().get_world_group)
+        get_world_group = resolve(SYMBOLS.get_world_group)
 
         parallel = facts["parallel"]
         identity = parallel["rank"]

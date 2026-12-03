@@ -10,7 +10,7 @@ from math import inf
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, TypeAlias, cast
 
-from prologue.common.observation import DeviceCalibration
+from prologue.common.timing import DeviceCalibration
 
 from .common import JsonObject
 

@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from prologue.common.io import write_json
-from prologue.common.observation import DeviceCalibration
+from prologue.common.timing import DeviceCalibration
 from prologue.host.libraries.release import LibraryRelease
 
 from .autonomous import PredictionSeal, compare_request_metrics

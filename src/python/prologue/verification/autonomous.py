@@ -8,8 +8,8 @@ from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, TypeAlias
 
+from prologue.common.capture import CapturedWorkers
 from prologue.common.io import content_id, read_json
-from prologue.common.observation import CapturedWorkers
 from prologue.host.libraries.release import LibraryRelease, TemplateCatalog
 from prologue.host.runtime.workspace import file_digest
 from prologue.host.workflow.latency import RequestLatency, percentile95
@@ -146,7 +146,7 @@ class AutonomousVerification:
     def qualify_reference(self, report: JsonObject) -> VerificationStatus | None:
         recording = self.recording
         recorded, instances = recording.inputs, recording.manifest["instances"]
-        timed = ("host_timing", "batch_timing", "performance_timing", "service_reference")
+        timed = ("host_timing", "batch_timing", "performance_timing")
         if (not recorded.get("latency_only") or any(recorded.get(flag) for flag in timed)
                 or "attention_sites" in recorded["job"] or not all("latency" in instance for instance in instances)):
             return VerificationStatus.REFERENCE_REQUIRES_LATENCY_CAPTURE

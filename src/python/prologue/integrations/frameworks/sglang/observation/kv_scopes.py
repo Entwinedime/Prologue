@@ -6,7 +6,7 @@ from functools import partial
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 
 
 class ObservedExecutor:
@@ -159,7 +159,7 @@ class NativeKvScopes:
             self.request.reset(previous)
 
     def enqueue(self, original, queue, item):
-        TransferKVChunk = resolve(symbols().transfer_kv_chunk)
+        TransferKVChunk = resolve(SYMBOLS.transfer_kv_chunk)
 
         owner = self.observation
         if not self.calls.enabled or not isinstance(item, TransferKVChunk):
@@ -336,19 +336,19 @@ class NativeKvScopes:
 
     def install(self):
         HookTable.group({
-            symbols().req_to_metadata_idx_allocator_init: self.metadata_allocator,
-            symbols().connect_to_bootstrap_server: self.connect_reservation,
-            symbols().mooncake_kv_sender_poll: self.poll,
-            symbols().mooncake_kv_receiver_poll: self.poll,
-            symbols().scheduler_send_kv_chunk: self.send_chunk,
-            symbols().mooncake_kv_receiver_send_metadata: self.reserve,
-            symbols().fast_queue_put: self.enqueue,
-            symbols().fast_queue_get: self.dequeue,
-            symbols().mooncake_kv_manager_init: self.manager_init,
+            SYMBOLS.req_to_metadata_idx_allocator_init: self.metadata_allocator,
+            SYMBOLS.connect_to_bootstrap_server: self.connect_reservation,
+            SYMBOLS.mooncake_kv_sender_poll: self.poll,
+            SYMBOLS.mooncake_kv_receiver_poll: self.poll,
+            SYMBOLS.scheduler_send_kv_chunk: self.send_chunk,
+            SYMBOLS.mooncake_kv_receiver_send_metadata: self.reserve,
+            SYMBOLS.fast_queue_put: self.enqueue,
+            SYMBOLS.fast_queue_get: self.dequeue,
+            SYMBOLS.mooncake_kv_manager_init: self.manager_init,
         }).install()
 
-        manager = resolve(symbols().device_kv_manager)
-        mooncake = resolve(symbols().mooncake_kv_manager)
+        manager = resolve(SYMBOLS.device_kv_manager)
+        mooncake = resolve(SYMBOLS.mooncake_kv_manager)
         for cls, method in (
             (manager, "send_kvcache"),
             (mooncake, "send_kvcache_slice"),
@@ -361,8 +361,8 @@ class NativeKvScopes:
 
         if self.observation is not None:
             HookTable.group({
-                symbols().common_kv_manager_update_status: self.update_status,
-                symbols().transfer_info_from_zmq: self.receive_reservation,
-                symbols().metadata_buffers_set_buf: self.metadata,
-                symbols().mooncake_transfer_engine_batch_transfer_sync: self.transfer_data,
+                SYMBOLS.common_kv_manager_update_status: self.update_status,
+                SYMBOLS.transfer_info_from_zmq: self.receive_reservation,
+                SYMBOLS.metadata_buffers_set_buf: self.metadata,
+                SYMBOLS.mooncake_transfer_engine_batch_transfer_sync: self.transfer_data,
             }).install()

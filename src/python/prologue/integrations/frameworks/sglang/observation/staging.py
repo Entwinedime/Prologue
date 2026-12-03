@@ -13,11 +13,12 @@ import torch
 import torch.distributed as distributed
 
 from prologue.common.io import write_json
-from prologue.integrations.bindings import device_runtime, platform_domain
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
 from prologue.integrations.frameworks.sglang.observation.window import activate_device
+from prologue.integrations.platforms.ascend.runtime.profiling import load_weight_bridge, move_weight, npu_api
+from prologue.integrations.platforms.ascend.spec import ASCEND
 
 
 class LayerWeights:
@@ -31,9 +32,9 @@ class LayerWeights:
             if not to_device:
 
                 # Kernels on other native streams can still be reading this layer after forward returns.
-                device_runtime().api.synchronize()
+                npu_api().synchronize()
             for tensor, backing in self.storage:
-                device_runtime().move_weight(tensor, backing, to_device)
+                move_weight(tensor, backing, to_device)
 
     def forward(self, original, *args, **kwargs):
         self.move(True)
@@ -57,7 +58,7 @@ class ShardWeights:
         weights = {
             t.untyped_storage()._cdata: t
             for t in model.parameters()
-            if t.device.type == platform_domain().device_type and t.numel()
+            if t.device.type == ASCEND.device_type and t.numel()
         }
         footprint = sum(t.untyped_storage().nbytes() for t in weights.values())
 
@@ -84,7 +85,7 @@ class ShardWeights:
                 if owner in layers:
                     groups[owner].append(tensor)
 
-        device_runtime().load_weight_bridge()
+        load_weight_bridge()
         parked = 0
         for name, tensors in groups.items():
             residence = LayerWeights(tensors, self.auxiliary)
@@ -134,7 +135,7 @@ class StagedWork:
 class ShardTransport:
     @staticmethod
     def world(size, rank, rendezvous):
-        parallel_state = resolve(symbols().parallel_state)
+        parallel_state = resolve(SYMBOLS.parallel_state)
 
         # SGLang reuses this host group for real logical shards placed together on device zero.
         distributed.init_process_group("gloo", init_method=rendezvous, world_size=size, rank=rank)
@@ -156,7 +157,7 @@ class ShardTransport:
         with self.auxiliary():
 
             # All streams from this segment finish before a different worker can use the card.
-            device_runtime().api.synchronize()
+            npu_api().synchronize()
             fcntl.flock(self.lease, fcntl.LOCK_UN)
         self.lease = None
 
@@ -272,19 +273,19 @@ class ShardTransport:
 
         self.install_collectives(description["ep_size"])
         weights = ShardWeights(Path(description["instance_directory"]), description["worker_count"], self.auxiliary)
-        HookTable.around(symbols().model_runner_init_torch_distributed, weights.measure)
+        HookTable.around(SYMBOLS.model_runner_init_torch_distributed, weights.measure)
 
         # Park loaded layers before granting the device to another loader or entering the model runner's cross-rank
         # barrier.
         for target in (
-            symbols().default_model_loader_load_model,
-            symbols().dummy_model_loader_load_model,
+            SYMBOLS.default_model_loader_load_model,
+            SYMBOLS.dummy_model_loader_load_model,
         ):
             HookTable.around(target, partial(self.compute, weights.load))
 
         for target in (
-            symbols().model_runner_forward,
-            symbols().model_runner_sample,
+            SYMBOLS.model_runner_forward,
+            SYMBOLS.model_runner_sample,
         ):
             HookTable.around(target, self.compute)
 
@@ -296,5 +297,5 @@ def run_staged_scheduler(server_args, port_args, gpu_id, tp_rank, attn_cp_rank, 
     device = activate_device(rank, world_size, staged=True)
     ShardTransport.world(world_size, rank, "env://")
 
-    resolve(symbols().run_scheduler_process)(server_args, port_args, device, tp_rank, attn_cp_rank, moe_dp_rank,
+    resolve(SYMBOLS.run_scheduler_process)(server_args, port_args, device, tp_rank, attn_cp_rank, moe_dp_rank,
                                              moe_ep_rank, pp_rank, dp_rank, pipe_writer)

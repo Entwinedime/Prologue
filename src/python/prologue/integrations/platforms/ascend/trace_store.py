@@ -1,7 +1,5 @@
 """Read SDK clocks, intervals, queue slots and event generations from native evidence."""
 
-from __future__ import annotations
-
 import csv
 import json
 import sqlite3
@@ -16,8 +14,6 @@ from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
 from typing import Generic, Literal, TypeVar
-
-from prologue.common.io import read_jsonl
 
 from .clock import AscendClock, HostCounter
 
@@ -47,7 +43,7 @@ class DeviceTaskIntervals:
                 if begin > end or self.ends.setdefault(identity, end) != end:
                     raise ValueError(f"invalid or conflicting native device interval: {identity}")
 
-    def interval(self, task: SdkTask) -> tuple[int, int]:
+    def interval(self, task: "SdkTask") -> tuple[int, int]:
         return self.lookup(task.stream, task.task, task.subtask, task.timestamp)
 
     def lookup(self, stream: int, task: int, subtask: int, timestamp: Decimal) -> tuple[int, int]:
@@ -64,15 +60,15 @@ class DeviceTaskIntervals:
 
 
 def clock_values(path: Path) -> dict[str, int]:
-    return {key.strip(): int(value.strip()) for line in path.read_text().splitlines()
+    return {key.strip(): int(value.strip()) for line in path.read_text(encoding="utf-8").splitlines()
             if ":" in line for key, value in [line.split(":", 1)]}
 
 
 def read_ascend_clock(device: Path, samples: list[dict]) -> AscendClock:
     physical = device.name.removeprefix("device_")
-    start = json.loads((device / f"start_info.{physical}").read_text())
+    start = json.loads((device / f"start_info.{physical}").read_text(encoding="utf-8"))
     offset_ns = Decimal(str(start["collectionTimeBegin"])) * 1000 - int(start["clockMonotonicRaw"])
-    info = json.loads((device / f"info.json.{physical}").read_text())
+    info = json.loads((device / f"info.json.{physical}").read_text(encoding="utf-8"))
     frequency = Decimal(info["DeviceInfo"][0]["hwts_frequency"]) * 1_000_000
     host = clock_values(device / f"host_start.log.{physical}")
     native = clock_values(device / f"dev_start.log.{physical}")
@@ -86,9 +82,9 @@ def read_host_counter(profile: Path) -> HostCounter:
     host, = profile.glob("PROF_*/host/host_start.log")
     device, = profile.glob("PROF_*/device_*")
     info = device / f"info.json.{device.name.removeprefix('device_')}"
-    start_info = json.loads(start.read_text())
+    start_info = json.loads(start.read_text(encoding="utf-8"))
     anchor = clock_values(host)
-    info_fields = json.loads(info.read_text())
+    info_fields = json.loads(info.read_text(encoding="utf-8"))
     frequency = Decimal(info_fields["CPU"][0]["Frequency"]) * 1_000_000
     framework = anchor["clock_monotonic_raw"]
     cann = framework + round(Decimal(anchor["cntvct_diff"]) * 1_000_000_000 / frequency)
@@ -100,7 +96,6 @@ HOST_WAITS = frozenset({
     "aclrtSynchronizeStream", "aclrtSynchronizeStreamWithTimeout", "aclrtSynchronizeEvent",
     "aclrtSynchronizeEventWithTimeout", "aclrtSynchronizeDeviceWithTimeout",
 })
-_SDK_HOST_TIME = object()
 
 
 Record = TypeVar("Record")
@@ -113,7 +108,7 @@ class Interval(Generic[Record]):
     thread: int
     record: Record
 
-    def contains(self, other: Interval) -> bool:
+    def contains(self, other: "Interval") -> bool:
         return self.thread == other.thread and self.begin <= other.begin and other.end <= self.end
 
 
@@ -129,7 +124,7 @@ class SdkTask:
     timestamp: Decimal
 
     @classmethod
-    def read(cls, row: dict) -> SdkTask:
+    def read(cls, row: dict) -> "SdkTask":
         args = row["args"]
         return cls(
             int(args["Physic Stream Id"]), int(args["Batch Id"]), int(args["Task Id"]), int(args["Subtask Id"]),
@@ -210,11 +205,9 @@ class NativeCall:
     service: int = -1
 
     @classmethod
-    def read(cls, row: dict) -> NativeCall:
+    def read(cls, row: dict) -> "NativeCall":
         api = row["api"]
         tasks = row["tasks"] if api == "halSqTaskSend" else row.get("tasks", 0)
-        if type(tasks) is not int or tasks < 0:
-            raise ValueError("driver queue posting requires an observed nonnegative SQE count")
         return cls(
             api, row["result"], row["thread"], row.get("begin_counter", 0), row.get("end_counter", 0),
             row["begin_raw_ns"], row["end_raw_ns"], row.get("device", -1), row.get("task_system", -1),
@@ -341,7 +334,6 @@ def driver_submissions(runtime: Iterable[NativeInterval]) -> Iterator[tuple[int,
 
 
 STREAM_WAITS = frozenset({"aclrtStreamWaitEvent", "aclrtStreamWaitEventWithTimeout"})
-EVENT_WAITS = STREAM_WAITS | {"aclrtSynchronizeEvent", "aclrtSynchronizeEventWithTimeout"}
 
 
 def sdk_evidence(row: dict) -> bool:
@@ -430,9 +422,13 @@ def device_streams(
     return streams
 
 
+PhysicalSlot = tuple[tuple[int, int], set[int | None]]
+SlotIndex = tuple[list[PhysicalSlot], dict[int | None, list[int]]]
+
+
 def physical_slots(
     tasks: Iterable[SdkTask], flips: set[tuple[int, int, int]],
-) -> dict[int, tuple[list[tuple[tuple[int, int], set[int | None]]], dict[int | None, list[int]]]]:
+) -> dict[int, SlotIndex]:
     streams = defaultdict(lambda: defaultdict(set))
     for task in tasks:
         slot = task.batch, task.task
@@ -482,7 +478,7 @@ class QueueSlots:
         return contained
 
     @cached_property
-    def slots(self):
+    def slots(self) -> dict[int, SlotIndex]:
         return physical_slots(self.tasks, self.flips)
 
     def posts(self, connection: int, stream: int) -> list[NativeInterval]:
@@ -493,7 +489,7 @@ class QueueSlots:
                    for left, right in pairwise(posts))
 
     @staticmethod
-    def consecutive(slots):
+    def consecutive(slots: Iterable[PhysicalSlot]) -> bool:
         return all(
             (batch == following and successor == task + 1) or (following == batch + 1 and owners == {None})
             for ((batch, task), _), ((following, successor), owners) in pairwise(slots)
@@ -532,7 +528,6 @@ class QueueSlots:
     def prove_group(
         self, connection: int, stream: int, posts: list[NativeInterval],
     ) -> dict[tuple[int, int], NativeInterval]:
-
         # Each candidate interval consumes exactly the recorded SQE count, including proven batch flips.
         slots, by_owner = self.slots[stream]
         tagged = by_owner[connection]
@@ -580,170 +575,3 @@ class QueueSlots:
                 return posts[0]
             self.resolved[key] = self.prove_group(connection, stream, posts)
         return self.resolved[key][task.batch, task.task]
-
-
-class RawTraceIndex:
-    """Index the SDK and native recorder independently for each projection or reference reader."""
-
-    def __init__(
-        self, profile: Path, runtime: Path, raw: dict, trace: Path, flips: set[tuple[int, int, int]],
-    ) -> None:
-        self.cann, = profile.glob("PROF_*")
-        device, = self.cann.glob("device_*")
-        self.clock = read_ascend_clock(device, raw["device_clock"])
-        self.task_times = DeviceTaskIntervals(trace.parent)
-        self._host_times = defaultdict(dict)
-        self.apis: dict[int, ApiInterval] = {}
-        self.origins: dict[tuple[int, int, int], QueueInterval | None] = {}
-        self.host_counter = read_host_counter(profile)
-        self.sdk_trace = read_sdk_trace(trace, self.host_counter)
-
-        for interval in (*self.sdk_trace.apis, *self.sdk_trace.enqueue, *self.sdk_trace.dequeue):
-            times = self._host_times[f"thread/{interval.thread}"]
-            times[interval.begin] = _SDK_HOST_TIME
-            times[interval.end] = _SDK_HOST_TIME
-        for interval in self.sdk_trace.apis:
-            key = interval.record.connection_id
-            if key in self.apis:
-                raise ValueError(f"duplicate native API connection: {key}")
-            self.apis[key] = interval
-
-        self.enqueue = self.queue_index(self.sdk_trace.enqueue)
-        self.dequeue = self.queue_index(self.sdk_trace.dequeue)
-        self.enqueue_ranges = ThreadIntervals(self.sdk_trace.enqueue)
-        self.dequeue_ranges = ThreadIntervals(self.sdk_trace.dequeue)
-        self.api_ranges = ThreadIntervals(self.sdk_trace.apis)
-
-        # Native samples override the SDK clock conversion at their own counter coordinates.
-        markers, windows = raw["host_observation"], []
-        self.signals = {i for i, point in enumerate(raw["points"]) if point["side"] == "signal"}
-        self.scopes, self.points, self.excluded = {}, {}, []
-        for row in markers["intervals"]:
-            interval = self.native_interval(row)
-            name = row["name"]
-            if name == "prologue.window":
-                windows.append(interval)
-            elif name.startswith(("prologue.scope/", "prologue.point/")):
-                prefix, number = name.split("/")
-                identity = int(number)
-                index = self.scopes if prefix == "prologue.scope" else self.points
-
-                if identity in index:
-                    raise ValueError(f"duplicate native marker: {name}")
-                index[identity] = interval
-                if index is self.points and identity not in self.signals:
-                    self.excluded.append(interval)
-            elif name in {"prologue.observer", "prologue.auxiliary"}:
-                self.excluded.append(interval)
-
-        if len(windows) != 1:
-            raise ValueError("native recording requires one closed observation window")
-        self.window, = windows
-
-        # A closed service contributes its own host interval, outside the physical marker owner index.
-        self.marker_ranges = ThreadIntervals(list(self.scopes.values()))
-        self.closed_scopes = set()
-        for scope in raw["scopes"]:
-            identity = scope["id"]
-            if "service" in scope:
-                if identity in self.scopes:
-                    raise ValueError(f"service has two competing host observations: {identity}")
-                self.scopes[identity] = self.native_interval({
-                    **scope["host_interval"], "thread": scope["thread"], "name": f"prologue.scope/{identity}",
-                })
-
-            if "service" in scope or scope["parent"] in self.closed_scopes:
-                self.closed_scopes.add(identity)
-
-        if set(self.scopes) != set(range(1, len(raw["scopes"]))):
-            raise ValueError("native scope metadata and recorded CPU markers differ")
-        self.scope_ranges = ThreadIntervals(list(self.scopes.values()))
-        self.excluded_ranges = ThreadIntervals(self.excluded)
-
-        self.runtime: list[NativeInterval] = []
-        for row in read_jsonl(runtime / f"{markers['process']}.jsonl"):
-            call = NativeCall.read(row)
-            if call.result != 0:
-                raise RuntimeError(f"native runtime call failed: {call.api} ({call.result})")
-            interval = native_interval(call)
-            self.index_native_times(interval, call.begin_raw_ns, call.end_raw_ns)
-            self.runtime.append(interval)
-
-        self.runtime_ranges = ThreadIntervals(self.runtime)
-        self.queues = QueueSlots(self.runtime, self.apis, self.sdk_trace.tasks, flips)
-
-    def native_interval(self, row: dict) -> Interval[HostMarker]:
-        marker = HostMarker(row.get("name", ""), row["begin_raw_ns"], row["end_raw_ns"])
-        interval = Interval(row["begin_counter"], row["end_counter"], row["thread"], marker)
-        self.index_native_times(interval, marker.begin_raw_ns, marker.end_raw_ns)
-        return interval
-
-    def index_native_times(self, interval: Interval, begin: int, end: int) -> None:
-        for resource in (f"thread/{interval.thread}", f"service/{interval.thread}"):
-            times = self._host_times[resource]
-            times[interval.begin] = begin
-            times[interval.end] = end
-
-    @staticmethod
-    def queue_index(intervals: Iterable[QueueInterval]) -> dict[int, QueueInterval]:
-        result = {}
-        for interval in intervals:
-            correlation = interval.record.correlation_id
-            if correlation in result:
-                raise ValueError(f"duplicate native queue correlation: {correlation}")
-            result[correlation] = interval
-        return result
-
-    def origin(self, interval: Interval) -> Interval:
-        # Both SDK and interposer records use this queue index on the same counter grid.
-        key = interval.thread, interval.begin, interval.end
-        if key not in self.origins:
-            dequeue = self.dequeue_ranges.enclosing(interval)
-            self.origins[key] = None if dequeue is None else self.enqueue[dequeue.record.correlation_id]
-        origin = self.origins[key]
-        return interval if origin is None else origin
-
-    def native_api(self, native: NativeInterval) -> ApiInterval:
-        calls = [api for api in self.api_ranges.inside(native) if api.record.api_id == native.record.api]
-        if len(calls) != 1:
-            raise ValueError(f"native call does not identify one profiler API: {native.record.api}")
-        return calls[0]
-
-    def reserved_host_intervals(self, repeated_host_waits: set[tuple[int, int]]) -> Iterator[tuple[int, int, int]]:
-        for interval in self.runtime:
-            call = interval.record
-            identity = call.thread, call.begin_counter
-            if identity in repeated_host_waits:
-                continue
-            if call.api in HOST_WAITS or (call.api == "aclrtMemcpy" and call.bytes):
-                yield call.thread, call.begin_raw_ns, call.end_raw_ns
-
-    def point_api(self, identity: int) -> ApiInterval:
-        marker = self.points[identity]
-        queues = self.enqueue_ranges.inside(marker)
-        if len(queues) != 1:
-            raise ValueError(f"device point {identity} does not have one native enqueue")
-        dequeue = self.dequeue[queues[0].record.correlation_id]
-        calls = [api for api in self.api_ranges.inside(dequeue) if api.record.api_id == "aclrtRecordEvent"]
-        if len(calls) != 1:
-            raise ValueError(f"device point {identity} does not identify one record API")
-        return calls[0]
-
-    def host_interval(self, interval):
-        resource = f"thread/{interval.thread}"
-        return interval.thread, self.host_time(resource, interval.begin), self.host_time(resource, interval.end)
-
-    def host_time(self, resource, position):
-        times = self._host_times[resource]
-        measured = times[position]
-
-        # SDK boundaries retain their counter keys. Convert only the coordinates a consumer actually uses.
-        if measured is _SDK_HOST_TIME:
-            measured = self.host_counter.timestamp(position)
-            times[position] = measured
-        return measured
-
-    def dequeued_intervals(self):
-        for identity, dequeue in self.dequeue.items():
-            observer_owned = self.excluded_ranges.enclosing(self.enqueue[identity]) is not None
-            yield self.host_interval(dequeue), observer_owned

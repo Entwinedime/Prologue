@@ -1,36 +1,58 @@
 """Record native markers, thread activity and calibrated host service windows."""
 
-from __future__ import annotations
-
 import ctypes
 import os
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
+from functools import cache
 from inspect import signature
 from pathlib import Path
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 from typing import Any
 
-import torch
-import torch_npu
-
 from prologue.common.io import read_jsonl, write_json
+from prologue.common.timing import DeviceClockSample
 from prologue.integrations.platforms.ascend.clock import HostClockCalibration, HostClockSample
 
 
-def native_function(library, symbol, result, *operands):
+@cache
+def npu_api() -> Any:
+    import torch
+    import torch_npu  # noqa: F401 -- registers the native torch namespace
+
+    return torch.npu
+
+
+def load_weight_bridge() -> None:
+    import torch
+
+    torch.ops.load_library("/opt/prologue/lib/libprologue_ascend_weights.so")
+
+
+def move_weight(tensor: Any, backing: Any, to_device: bool) -> None:
+    import torch
+
+    torch.ops.prologue_ascend.move_weight_(tensor, backing, to_device)
+
+
+def native_function(library: ctypes.CDLL, symbol: str, result: type, *operands: type) -> Any:
     function = getattr(library, symbol)
     function.argtypes, function.restype = operands, result
     return function
 
 
+def check_status(status: int, operation: str) -> None:
+    if status:
+        raise RuntimeError(f"{operation} failed ({status})")
+
+
 class AscendThreadActivity:
-    def __init__(self):
+    def __init__(self) -> None:
         bridge = ctypes.PyDLL(None)
         self.open = native_function(
             bridge, "prologue_thread_activity_start", ctypes.c_void_p,
@@ -41,24 +63,15 @@ class AscendThreadActivity:
             ctypes.c_void_p, ctypes.c_char_p,
         )
 
-    def start(self):
+    def start(self) -> None:
         selected = [int(task.name) for task in Path("/proc/self/task").iterdir()]
         threads = (ctypes.c_int * len(selected))(*selected)
         self.handle = self.open(threads, len(threads))
         if not self.handle:
             raise RuntimeError("cannot open CPU activity observation for the native worker")
 
-    def finish(self, output):
-        if self.close(self.handle, os.fsencode(output)):
-            raise RuntimeError("cannot publish native CPU activity evidence")
-
-    @contextmanager
-    def record(self, output):
-        self.start()
-        try:
-            yield
-        finally:
-            self.finish(output)
+    def finish(self, output: Path) -> None:
+        check_status(self.close(self.handle, os.fsencode(output)), "publish native CPU activity")
 
 
 class AscendSpecializations:
@@ -66,15 +79,13 @@ class AscendSpecializations:
         from triton.runtime.jit import JITFunction
 
         self.runtime = JITFunction
-        self.started = False
         self.loads = []
 
     def start(self) -> None:
         self.previous_hook = self.runtime.cache_hook
         self.runtime.cache_hook = self.loaded
-        self.started = True
 
-    def loaded(self, **event):
+    def loaded(self, **event: Any) -> bool:
         function = event["fn"]
         self.loads.append({
             "kernel": f"{function.module}.{function.name}",
@@ -105,22 +116,22 @@ class NativeBridge:
         self.service_scope = native_function(bridge, "prologue_set_service_scope", ctypes.c_int64, ctypes.c_int64)
 
     def enable_structure(self, enabled: int) -> None:
-        if self.runtime_enabled(enabled):
-            raise RuntimeError("native runtime structure recording failed")
+        check_status(self.runtime_enabled(enabled), "change native structure recording")
 
     def sample_host_clock(self) -> HostClockSample:
         values = (ctypes.c_uint64 * 3)()
-        if self.host_clock(values):
-            raise RuntimeError("cannot sample the native host clock")
+        check_status(self.host_clock(values), "sample native host clock")
         return HostClockSample(*values)
 
 
 class ClockCheckpoints:
-    def __init__(self, host: Callable[[], HostClockSample], device: Callable[[], dict] | None = None) -> None:
+    def __init__(
+        self, host: Callable[[], HostClockSample], device: Callable[[], DeviceClockSample] | None = None,
+    ) -> None:
         self.host = host
         self.device = device
         self.host_samples: list[HostClockSample] = []
-        self.device_samples: list[dict] = []
+        self.device_samples: list[DeviceClockSample] = []
         self.done = threading.Event()
         self.error: Exception | None = None
 
@@ -228,8 +239,7 @@ class AscendHostProfile:
         with ExitStack() as cleanup:
             self.checkpoints.start()
             cleanup.callback(self.checkpoints.stop)
-            if self.bridge.timing_start():
-                raise RuntimeError("cannot start native host timing")
+            check_status(self.bridge.timing_start(), "start native host timing")
             cleanup.callback(self.stop_runtime)
             self.profiler.start()
             cleanup.callback(self.profiler.stop)
@@ -244,9 +254,11 @@ class AscendHostProfile:
             self.cleanup = cleanup.pop_all()
 
     def stop_runtime(self) -> None:
-        if self.bridge.timing_stop(os.fsencode(self.directory / "runtime-timing.jsonl"),
-                                   os.fsencode(self.directory / "queue-mark-spans.jsonl")):
-            raise RuntimeError("cannot publish native runtime timing evidence")
+        status = self.bridge.timing_stop(
+            os.fsencode(self.directory / "runtime-timing.jsonl"),
+            os.fsencode(self.directory / "queue-mark-spans.jsonl"),
+        )
+        check_status(status, "publish native runtime timing")
 
     def finish(self) -> dict:
         self.cleanup.close()
@@ -331,7 +343,7 @@ class AscendLightweightProfile:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self.bridge = NativeBridge()
-        device = torch_npu.npu.current_device()
+        device = npu_api().current_device()
         self.checkpoints = ClockCheckpoints(self.bridge.sample_host_clock, lambda: AscendMarkers.sample_clock(device))
 
     def start(self) -> None:
@@ -356,7 +368,7 @@ class AscendLightweightProfile:
 
     def finish(self) -> dict[str, str]:
         try:
-            torch_npu.npu.synchronize()
+            npu_api().synchronize()
         finally:
             try:
                 self.profiler.stop()
@@ -370,17 +382,14 @@ class AscendLightweightProfile:
 
 class AscendMarkers:
     @staticmethod
-    def sample_clock(user_device: int) -> dict:
+    def sample_clock(user_device: int) -> DeviceClockSample:
         acl = ctypes.CDLL("libascendcl.so")
         device_id = native_function(
             acl, "aclrtGetLogicDevIdByUserDevId", ctypes.c_int,
             ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
         )
         device = ctypes.c_int32()
-        status = device_id(user_device, ctypes.byref(device))
-
-        if status:
-            raise RuntimeError(f"Ascend clock device mapping failed: {status}")
+        check_status(device_id(user_device, ctypes.byref(device)), "map Ascend clock device")
 
         sample = native_function(
             ctypes.CDLL(None), "prologue_sample_device", ctypes.c_int,
@@ -389,13 +398,11 @@ class AscendMarkers:
         values = (ctypes.c_uint64 * 3)()
 
         # The native helper brackets only the actual queries; Python releases the GIL outside that interval.
-        status = sample(device.value, values)
-        if status:
-            raise RuntimeError(f"Ascend native clock acquisition failed: {status}")
+        check_status(sample(device.value, values), "sample Ascend device clock")
         counter, begin, end = values
         return {"device": device.value, "counter": counter, "begin_raw_ns": begin, "end_raw_ns": end}
 
-    def __init__(self, *, detailed_timing: bool) -> None:
+    def __init__(self) -> None:
         self.points: list[dict[str, Any]] = []
         self.stream_events: dict[Any, Any] = {}
         self.lock = threading.Lock()
@@ -403,8 +410,6 @@ class AscendMarkers:
         self.clock_samples = []
         self.observing = False
         self.intervals = []
-        self.activity = None
-        self.specializations = AscendSpecializations() if detailed_timing else None
 
         bridge = NativeBridge()
         self.enable_native = bridge.enable_structure
@@ -413,48 +418,38 @@ class AscendMarkers:
         self.native_service = bridge.service_scope
 
     @contextmanager
-    def window(self, activity=None):
-        observer = nullcontext() if activity is None else AscendThreadActivity().record(activity)
-        if self.specializations is not None:
-            self.specializations.start()
-
+    def window(self) -> Iterator[None]:
+        device = npu_api().current_device()
+        self.clock_samples.append(self.sample_clock(device))
+        self.observing = True
         try:
-            with observer:
-                self.clock_samples.append(self.sample_clock(torch_npu.npu.current_device()))
-                self.observing = True
+            with self.scope("prologue.window"):
+                self.enable_native(1)
                 try:
-                    with self.scope("prologue.window"):
-                        self.enable_native(1)
-                        try:
-                            yield
-                        finally:
-                            self.enable_native(0)
+                    yield
                 finally:
-                    self.observing = False
-                    self.clock_samples.append(self.sample_clock(torch_npu.npu.current_device()))
+                    self.enable_native(0)
         finally:
-            if self.specializations is not None:
-                self.specializations.finish()
-
-        self.activity = activity
+            self.observing = False
+            self.clock_samples.append(self.sample_clock(device))
 
     @staticmethod
-    def synchronize():
-        torch_npu.npu.synchronize()
+    def synchronize() -> None:
+        npu_api().synchronize()
 
     @staticmethod
-    def environment():
+    def environment() -> dict[str, Any]:
+        import torch
+        import torch_npu
+
         return {"torch": torch.__version__, "torch_npu": torch_npu.__version__,
-                "device": torch_npu.npu.get_device_name(), "device_index": torch_npu.npu.current_device()}
+                "device": npu_api().get_device_name(), "device_index": npu_api().current_device()}
 
-    def timing_evidence(self):
-
+    def timing_evidence(self) -> dict:
         # A submitted operation can finish after the host window closes. Every caller exports after its device fence.
-        drained = self.sample_clock(torch_npu.npu.current_device())
-        result = {"device_clock": [*self.clock_samples, drained], "host_observation": self.host_observation()}
-        if self.specializations is not None:
-            result["specialization_loads"] = self.specializations.loads
-        return result
+        drained = self.sample_clock(npu_api().current_device())
+        return {"device_clock": [*self.clock_samples, drained],
+                "host_observation": {"process": os.getpid(), "intervals": self.intervals}}
 
     def checkpoint(self) -> None:
         if not self.observing:
@@ -465,22 +460,15 @@ class AscendMarkers:
 
         # Sampling cadence controls observation overhead; the actual independent snapshots define the clock segments.
         with self.scope("prologue.observer"):
-            self.clock_samples.append(self.sample_clock(torch_npu.npu.current_device()))
+            self.clock_samples.append(self.sample_clock(npu_api().current_device()))
 
-    def timestamp(self, record, side):
+    def timestamp(self, record: dict[str, Any], side: str) -> None:
         sample = (ctypes.c_uint64 * 2)()
-        if self.host_sample(sample):
-            raise RuntimeError("cannot sample native marker time")
+        check_status(self.host_sample(sample), "sample native marker time")
         record[f"{side}_counter"], record[f"{side}_raw_ns"] = sample
 
-    def host_observation(self):
-        result = {"process": os.getpid(), "intervals": self.intervals}
-        if self.activity is not None:
-            result["activity"] = self.activity.name
-        return result
-
     @contextmanager
-    def scope(self, name: str):
+    def scope(self, name: str) -> Iterator[None]:
         if not self.observing:
             yield
             return
@@ -490,8 +478,7 @@ class AscendMarkers:
             yield
 
     @contextmanager
-    def service_scope(self, interval):
-
+    def service_scope(self, interval: dict[str, Any]) -> Iterator[None]:
         # Ordering uses the same CPU counter as SDK enqueue/API records; measurements stay in RAW time.
         self.timestamp(interval, "begin")
         try:
@@ -500,8 +487,7 @@ class AscendMarkers:
             self.timestamp(interval, "end")
 
     @contextmanager
-    def service_execution(self, scope: int, execution: dict):
-
+    def service_execution(self, scope: int, execution: dict) -> Iterator[None]:
         # Driver submissions carry the caller identity even on native executor threads without Torch callbacks.
         previous = self.native_service(scope)
         execution["thread"] = threading.get_native_id()
@@ -512,7 +498,7 @@ class AscendMarkers:
             self.native_service(previous)
 
     @contextmanager
-    def native_point(self, scope: int, side: str):
+    def native_point(self, scope: int, side: str) -> Iterator[int]:
         with self.lock:
             identity = len(self.points)
             self.points.append({"scope": scope, "side": side})
@@ -523,14 +509,14 @@ class AscendMarkers:
         finally:
             self.recording.reset(token)
 
-    def point(self, scope: int, side: str, stream=None) -> int:
-        stream = torch_npu.npu.current_stream() if stream is None else stream
+    def point(self, scope: int, side: str, stream: Any = None) -> int:
+        stream = npu_api().current_stream() if stream is None else stream
 
         # Nobody waits on observer handles; each repeated record has its own SDK measurement and point identity.
         with self.native_point(scope, side) as identity, self.lock:
             event = self.stream_events.get(stream)
             if event is None:
-                event = torch_npu.npu.Event()
+                event = npu_api().Event()
                 self.stream_events[stream] = event
             event.record(stream)
         return identity
@@ -542,22 +528,23 @@ class AscendMarkers:
 
 class AscendProfiling:
     @staticmethod
-    def configuration(original, configuration, *args, **kwargs):
+    def configuration(original: Callable, configuration: Any, *args: Any, **kwargs: Any) -> Any:
+        from torch_npu import profiler
+
         arguments = signature(original).bind(configuration, *args, **kwargs)
 
         # Keep the native trace level and HCCL/API data; no structural consumer reads AI Core counters.
-        arguments.arguments["aic_metrics"] = torch_npu.profiler.AiCMetrics.AiCoreNone
+        arguments.arguments["aic_metrics"] = profiler.AiCMetrics.AiCoreNone
         return original(*arguments.args, **arguments.kwargs)
 
     @staticmethod
-    def handler(original, directory, *args, **kwargs):
-
+    def handler(original: Callable, directory: str, *args: Any, **kwargs: Any) -> Any:
         # Native recording must close before CPU-only SDK export and graph production begin.
         kwargs["analyse_flag"] = False
         return original(directory, *args, **kwargs)
 
     @classmethod
-    def hooks(cls):
+    def hooks(cls) -> dict[str, Callable]:
         return {
             "torch_npu.profiler._ExperimentalConfig.__init__": cls.configuration,
             "torch_npu.profiler.tensorboard_trace_handler": cls.handler,

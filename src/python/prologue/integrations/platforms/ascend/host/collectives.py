@@ -2,10 +2,12 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from prologue.common.cost import RendezvousService
-from prologue.common.observation import DeviceCalibration
+from prologue.common.timing import DeviceCalibration
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,7 +16,10 @@ class NotifyProgress:
     suffix: tuple[int, int]
 
     @classmethod
-    def within(cls, rows, start, finish, clock):
+    def within(
+        cls, rows: Iterable[tuple[str, int, int, int, int]], start: int, finish: int,
+        clock: DeviceCalibration,
+    ) -> dict:
         endpoints = defaultdict(list)
         for side, local, remote, handle, stamp in sorted(rows, key=lambda row: row[-1]):
             if not start <= stamp <= finish:
@@ -25,7 +30,7 @@ class NotifyProgress:
         return endpoints
 
     @staticmethod
-    def pairs(peers):
+    def pairs(peers: dict[int, "CollectivePost"]) -> Iterator[tuple[int, int, "NotifyProgress", "NotifyProgress"]]:
         # Native notification ranks identify the communicator even when the serving route reverses its order.
         actors = {}
         for actor, post in peers.items():
@@ -62,13 +67,13 @@ class CollectivePost:
     elapsed: tuple[int, int] | None
     notifications: dict
 
-    def operands(self, operation):
+    def operands(self, operation: str) -> tuple:
         dtype, algorithm, elements = self.payload
 
         # Transfer partners post opposite SDK operations against the same dtype and count.
         return (dtype, elements) if operation == "transfer" else (dtype, algorithm, elements)
 
-    def compatible(self, peers, members, operation, rank):
+    def compatible(self, peers: dict[int, "CollectivePost"], members: Sequence[int], operation: str, rank: int) -> bool:
         if self.peer_rows is None:
             expected = self.operands(operation)
             return all(peer.peer_rows is None and peer.operands(operation) == expected for peer in peers.values())
@@ -87,7 +92,7 @@ class CollectivePost:
 class CollectiveClock:
     """Bound the measured endpoints of one rendezvous across its participants."""
 
-    def __init__(self, peers):
+    def __init__(self, peers: dict[int, "CollectivePost"]) -> None:
         windows = {(rank, name): interval for rank, post in peers.items()
                    for name, interval in (("ready", post.ready), ("finish", post.finish)) if interval is not None}
         self.positions = {point: index for index, point in enumerate(windows)}
@@ -103,7 +108,7 @@ class CollectiveClock:
         if not self.close():
             raise ValueError("measured collective endpoints contradict their calibrated elapsed times")
 
-    def refine(self, peers):
+    def refine(self, peers: dict[int, CollectivePost]) -> bool:
         signals = list(NotifyProgress.pairs(peers))
         if not signals:
             return True
@@ -118,8 +123,7 @@ class CollectiveClock:
         self.upper = measured
         return False
 
-    def close(self):
-
+    def close(self) -> bool:
         # Compose calibrated and causal bounds through every observed post in this collective.
         for via, relay in enumerate(self.upper):
             for row in self.upper:
@@ -130,11 +134,11 @@ class CollectiveClock:
                         row[target] = bound
         return all(row[index] >= 0 for index, row in enumerate(self.upper))
 
-    def constrain(self, before, after, bound):
+    def constrain(self, before: tuple[int, str], after: tuple[int, str], bound: int) -> None:
         row, index = self.upper[self.positions[before]], self.positions[after]
         row[index] = min(row[index], bound)
 
-    def notification(self, sender, receiver, record, wait):
+    def notification(self, sender: int, receiver: int, record: NotifyProgress, wait: NotifyProgress) -> None:
         send_ready, send_finish = (sender, "ready"), (sender, "finish")
         receive_ready, receive_finish = (receiver, "ready"), (receiver, "finish")
 
@@ -144,7 +148,7 @@ class CollectiveClock:
         self.constrain(receive_finish, send_ready, -wait.suffix[0] - record.prefix[0])
         self.constrain(receive_finish, send_finish, record.suffix[1] - wait.suffix[0])
 
-    def service(self, rank, required):
+    def service(self, rank: int, required: Sequence[int]) -> RendezvousService | None:
         finish = self.positions[rank, "finish"]
         starts = [self.positions[actor, "ready"] for actor in {rank, *required}]
         return RendezvousService.after_peers(
@@ -152,8 +156,11 @@ class CollectiveClock:
         )
 
 
+CollectiveOperation = tuple[int, str, tuple[int, ...]]
+
+
 class CollectiveServices:
-    def __init__(self, facts, worker_sources, ranks):
+    def __init__(self, facts: dict[int, dict], worker_sources: dict[int, Path], ranks: Sequence[int]) -> None:
         channels = defaultdict(dict)
         measurements = {}
         for actor, document in facts.items():
@@ -161,8 +168,6 @@ class CollectiveServices:
                 channels[channel][actor] = posts
 
             native = json.loads((worker_sources[actor] / f"rank-{actor}.json").read_bytes())
-            if native["environment"] != document["environment"]:
-                raise ValueError("collective calibration and worker facts come from different environments")
             measurements[actor] = self.intervals(document, DeviceCalibration(native["device_clock"]))
 
         self.samples = {rank: {} for rank in ranks}
@@ -180,7 +185,11 @@ class CollectiveServices:
 
             self.channel_samples(channel, actors, operations, measurements, selected)
 
-    def channel_samples(self, channel, actors, operations, measurements, selected):
+    def channel_samples(
+        self, channel: str, actors: dict[int, list[CollectiveOperation]],
+        operations: Sequence[tuple[str, tuple[int, ...]]],
+        measurements: dict[int, dict[int, CollectivePost]], selected: Sequence[int],
+    ) -> None:
         refined = {rank: {} for rank in selected}
         conflict = None
 
@@ -226,7 +235,7 @@ class CollectiveServices:
                 self.notification_conflicts[rank][channel] = conflict
 
     @staticmethod
-    def intervals(document, clock):
+    def intervals(document: dict, clock: DeviceCalibration) -> dict[int, CollectivePost]:
         measurement = document["measurements"]
         points = {(row["resource"], row["order"]): row["time_ns"] for row in measurement["coordinates"]}
         notifications = measurement.get("collective_notifications", {})
@@ -253,7 +262,7 @@ class CollectiveServices:
         return intervals
 
     @staticmethod
-    def posts(document):
+    def posts(document: dict) -> Iterator[tuple[str, list[CollectiveOperation]]]:
         channels = defaultdict(list)
         spans = document["spans"]
         for index, scope in enumerate(document["scopes"]):

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
 from prologue.integrations.frameworks.sglang.observation.call_ports import enabled_hook
 from prologue.integrations.frameworks.sglang.observation.tensor_transfers import HostTransfers, NativeTransfers
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI, PipelineMessages
+from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI, PipelineMessages
 from prologue.integrations.runtimes.pytorch.capture import NativeSignals
 
 
@@ -32,7 +32,7 @@ class PipelineCuts:
     def install(self, device_api):
         self.messages.install()
         self.transfers.install()
-        scheduler = symbols().scheduler + "."
+        scheduler = SYMBOLS.scheduler + "."
         hooks = {"_pp_launch_batch": self.launch, "_pp_prep_batch_result": self.prepare,
                  "_pp_make_skip_output_result": self.skip_output}
         HookTable.group({

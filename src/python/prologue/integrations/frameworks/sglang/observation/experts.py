@@ -10,19 +10,19 @@ import torch
 
 from prologue.common.workload import ExpertRoutes, RoutedContent, WorkloadContent
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation.worker_layout import ModuleStructure
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RoutedCacheKeys
-from prologue.integrations.frameworks.sglang.shared.expert_layout import ExpertBatch
+from prologue.integrations.frameworks.sglang.shared.layouts import ExpertBatch
 
 
 class ExpertScopes:
     def __init__(self, observation, modules) -> None:
         import os
 
-        MaybeTboDeepEPDispatcher = resolve(symbols().maybe_tbo_deep_ep_dispatcher)
-        DeepEPDispatcher = resolve(symbols().deep_ep_dispatcher)
-        StandardDispatcher = resolve(symbols().standard_dispatcher)
+        MaybeTboDeepEPDispatcher = resolve(SYMBOLS.maybe_tbo_deep_ep_dispatcher)
+        DeepEPDispatcher = resolve(SYMBOLS.deep_ep_dispatcher)
+        StandardDispatcher = resolve(SYMBOLS.standard_dispatcher)
 
         self.observation = observation
         self.sites = []
@@ -121,8 +121,8 @@ class NativeExpertRoutes:
         self.members: list[dict[str, Any]] | None = None
 
     def configure(self, experts: dict, layers: list[dict], model_layers: int) -> None:
-        get_moe_ep_group = resolve(symbols().get_moe_ep_group)
-        get_parallel = resolve(symbols().get_parallel)
+        get_moe_ep_group = resolve(SYMBOLS.get_moe_ep_group)
+        get_parallel = resolve(SYMBOLS.get_parallel)
 
         if any(module.moe_ep_size != self.size for module in experts.values()):
             raise ValueError("injected routes must match the native expert group")
@@ -130,10 +130,7 @@ class NativeExpertRoutes:
         self.conditions = ExpertRoutes(
             self.source, self.input["requests"], layers, model_layers, get_parallel().attn_tp_size - 1
         )
-        args = resolve(symbols().get_global_server_args)()
-        self.geometry = ExpertBatch(
-            self.conditions, self.size, get_moe_ep_group().rank_in_group, args.moe_a2a_backend, args.deepep_mode
-        )
+        self.geometry = ExpertBatch(self.conditions, self.size, get_moe_ep_group().rank_in_group)
 
         # A module pre-hook runs before the observation wrapper snapshots the expert's input ports.
         for module in experts.values():
@@ -166,7 +163,7 @@ class NativeExpertRoutes:
 
         # DeepEP partitions padded tokens; a local expert group retains the entire token vector.
         with self.auxiliary():
-            group = resolve(symbols().get_moe_ep_group)()
+            group = resolve(SYMBOLS.get_moe_ep_group)()
             rows = self.conditions.batch_rows(
                 self.members, experts.layer_id, result.topk_ids.shape[0] * group.world_size
             )
@@ -176,17 +173,17 @@ class NativeExpertRoutes:
             ]
             selected = selected.to(result.topk_ids.device)
             location = (
-                resolve(symbols().expert_location_dispatch_info).init_new(experts.layer_id)
-                if resolve(symbols().get_global_server_args)().ep_dispatch_algorithm is not None
+                resolve(SYMBOLS.expert_location_dispatch_info).init_new(experts.layer_id)
+                if resolve(SYMBOLS.get_global_server_args)().ep_dispatch_algorithm is not None
                 else None
             )
 
             if location is not None:
-                selected = resolve(symbols().topk_ids_logical_to_physical)(selected, location)
+                selected = resolve(SYMBOLS.topk_ids_logical_to_physical)(selected, location)
             result.topk_ids.copy_(selected)
 
     def install(self) -> None:
-        HookTable.around(symbols().scheduler_run_batch, self.run_batch)
+        HookTable.around(SYMBOLS.scheduler_run_batch, self.run_batch)
 
 
 class NativeContent(RoutedCacheKeys):
@@ -249,8 +246,8 @@ class NativeContent(RoutedCacheKeys):
         return result
 
     def install(self) -> None:
-        HookTable.around(symbols().scheduler_run_batch, self.run_batch)
-        HookTable.around(symbols().model_runner_sample, self.sample)
+        HookTable.around(SYMBOLS.scheduler_run_batch, self.run_batch)
+        HookTable.around(SYMBOLS.model_runner_sample, self.sample)
         if self.route_assignments is not None:
-            HookTable.around(symbols().req_init, self.request)
+            HookTable.around(SYMBOLS.req_init, self.request)
             self.install_cache_keys()

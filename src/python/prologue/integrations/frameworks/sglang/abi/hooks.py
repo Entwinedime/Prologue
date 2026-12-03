@@ -1,14 +1,21 @@
 """Install process-wide native hooks at plugin load, or scope a replacement to one call."""
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import partial
 from inspect import getattr_static
 from types import ModuleType
+from typing import Any, Self
 
-from prologue.integrations.frameworks.sglang.abi.registry import abi, resolve
+from .symbols import SYMBOLS, resolve
+
+
+class HookMode(StrEnum):
+    AROUND = "around"
+    REPLACE = "replace"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,54 +24,43 @@ class HookSpec:
 
     target: str
     callback: Callable
-    mode: str = "around"
-
-    def __post_init__(self):
-        if self.mode not in {"around", "replace"} or not callable(self.callback):
-            raise ValueError(f"invalid {self.mode} hook for {self.target}")
-        if not all(part.isidentifier() for part in self.target.split(".")):
-            raise ValueError(f"invalid native hook target {self.target!r}")
+    mode: HookMode = HookMode.AROUND
 
 
 class HookTable:
-    """Install the set of hooks supported by the selected upstream ABI as one profile."""
+    """Register hooks on the pinned upstream ABI."""
 
-    def __init__(self, *specs):
+    def __init__(self, *specs: HookSpec) -> None:
         self.specs = specs
 
     @classmethod
-    def group(cls, callbacks):
+    def group(cls, callbacks: Mapping[str, Callable]) -> Self:
         return cls(*(HookSpec(target, callback) for target, callback in callbacks.items()))
 
-    def install(self):
-        profile = abi()
-        if "native_hooks" not in profile.capabilities:
-            raise ValueError(f"native hooks are unavailable in revision {profile.revision}")
-        registry = resolve(profile.symbols.hook_registry)
-        modes = resolve(profile.symbols.hook_type)
+    def install(self) -> None:
+        registry = resolve(SYMBOLS.hook_registry)
+        modes = resolve(SYMBOLS.hook_type)
 
         # Native plugin loading defers target imports until all plugins have registered.
         for spec in self.specs:
-            target = profile.hook_paths.get(spec.target, spec.target)
-            registry.register(target, spec.callback, modes(spec.mode))
+            registry.register(spec.target, spec.callback, modes(spec.mode))
 
     @classmethod
-    def around(cls, target, callback):
+    def around(cls, target: str, callback: Callable) -> None:
         cls(HookSpec(target, callback)).install()
 
     @classmethod
-    def replace(cls, target, callback):
-        cls(HookSpec(target, callback, "replace")).install()
+    def replace(cls, target: str, callback: Callable) -> None:
+        cls(HookSpec(target, callback, HookMode.REPLACE)).install()
 
     @staticmethod
-    def apply(*, indexed=False):
-        symbols = abi().symbols
-        registry = resolve(symbols.hook_registry)
+    def apply(*, indexed: bool = False) -> None:
+        registry = resolve(SYMBOLS.hook_registry)
         if not indexed:
             registry.apply_hooks()
             return
 
-        module, name = symbols.hook_propagation.rsplit(".", 1)
+        module, name = SYMBOLS.hook_propagation.rsplit(".", 1)
         owner = resolve(module)
         propagate = getattr(owner, name)
         setattr(owner, name, ModuleAliases(propagate, registry._hooks))
@@ -75,8 +71,7 @@ class HookTable:
 
     @staticmethod
     @contextmanager
-    def scoped(instance, *specs):
-
+    def scoped(instance: Any, *specs: HookSpec) -> Iterator[None]:
         # Restoring an inherited method means removing the instance override.
         with ExitStack() as restore:
             for spec in specs:
@@ -84,7 +79,7 @@ class HookTable:
                 original = getattr(instance, name)
                 local = vars(instance).get(name)
                 inherited = name not in vars(instance)
-                callback = spec.callback if spec.mode == "replace" else partial(spec.callback, original)
+                callback = spec.callback if spec.mode == HookMode.REPLACE else partial(spec.callback, original)
                 setattr(instance, name, callback)
 
                 if inherited:
@@ -98,13 +93,13 @@ class HookTable:
 class ModuleAliases:
     """Index the native registry's identity-based propagation for one child startup."""
 
-    def __init__(self, original_lookup, targets):
+    def __init__(self, original_lookup: Callable[..., int], targets: Mapping[str, object]) -> None:
         self.original_lookup = original_lookup
         self.targets = tuple(target.split(".") for target in targets)
         self.modules = ()
         self.bindings = {}
 
-    def loaded_targets(self):
+    def loaded_targets(self) -> Iterator[Callable]:
         for parts in self.targets:
             for end in range(len(parts) - 1, 0, -1):
                 owner = sys.modules.get(".".join(parts[:end]))
@@ -120,7 +115,7 @@ class ModuleAliases:
                     yield owner
                 break
 
-    def refresh(self, original):
+    def refresh(self, original: Callable) -> None:
         modules = tuple(sys.modules.values())
         if modules == self.modules:
             return
@@ -134,7 +129,7 @@ class ModuleAliases:
                     if (binding := self.bindings.get(id(value))) is not None:
                         binding[1].append((module, name))
 
-    def __call__(self, original, wrapper, source):
+    def __call__(self, original: Any, wrapper: Callable, source: ModuleType | type) -> int:
         if not callable(original):
             self.modules = ()
             return self.original_lookup(original, wrapper, source)
@@ -159,6 +154,7 @@ class ModuleAliases:
             updated.append((module, name))
             replaced += 1
 
-        if isinstance(source, ModuleType):
-            updated.extend((source, name) for name, value in vars(source).items() if value is wrapper)
+        match source:
+            case ModuleType():
+                updated.extend((source, name) for name, value in vars(source).items() if value is wrapper)
         return replaced

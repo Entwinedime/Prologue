@@ -11,27 +11,27 @@ from typing import Any
 
 import torch
 
-from prologue.common.observation import SemanticCapture
-from prologue.integrations.bindings import platform_domain
-from prologue.integrations.frameworks.sglang.abi.registry import resolve, symbols
+from prologue.common.capture import SemanticCapture
+from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors, RequestStateCalls
 from prologue.integrations.frameworks.sglang.shared.calls import native_implementation
-from prologue.integrations.frameworks.sglang.shared.kv_layout import MhaKvLayout
-from prologue.integrations.frameworks.sglang.shared.pipeline_calls import PipelineABI
+from prologue.integrations.frameworks.sglang.shared.layouts import MhaKvLayout
+from prologue.integrations.frameworks.sglang.shared.transport import PipelineABI
+from prologue.integrations.platforms.ascend.spec import ASCEND
 from prologue.integrations.runtimes.pytorch.capture import TensorBoundaries
 
 
 class LocalModel:
     def __init__(self, domain, page_size, **options):
         impl = domain["implementation"]
-        self.args = resolve(symbols().server_args)(
+        self.args = resolve(SYMBOLS.server_args)(
             model_path=impl["model"]["_name_or_path"], dtype=impl["dtype"].removeprefix("torch."),
-            device=platform_domain().device_type, tp_size=domain["parallel"]["logical_tp"], page_size=page_size,
+            device=ASCEND.device_type, tp_size=domain["parallel"]["logical_tp"], page_size=page_size,
             attention_backend=impl["attention_backend"], load_format=impl["load_format"], skip_tokenizer_init=True,
             disable_cuda_graph=True, disable_overlap_schedule=True, **options,
         )
-        resolve(symbols().set_global_server_args_for_scheduler)(self.args)
-        self.config = resolve(symbols().model_config).from_server_args(self.args)
+        resolve(SYMBOLS.set_global_server_args_for_scheduler)(self.args)
+        self.config = resolve(SYMBOLS.model_config).from_server_args(self.args)
         self.document = json.loads(self.config.hf_config.to_json_string(use_diff=False))
         self.matches = self.document == impl["model"] and str(self.config.dtype) == impl["dtype"]
 
@@ -167,7 +167,7 @@ class NativeModelObservation(NativeCallObservation):
             return tokens
 
     def forward(self, original: Any, runner: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
-        LogitsProcessorOutput = resolve(symbols().logits_processor_output)
+        LogitsProcessorOutput = resolve(SYMBOLS.logits_processor_output)
 
         # The initialized native registry owns these allocations across calls; a module path does not.
         with self.tensors.metadata():
@@ -215,7 +215,7 @@ class AttentionCachePorts:
 
         self.tensors = tensors
         self.layer = module.layer_id
-        pool = resolve(symbols().get_attn_backend)().token_to_kv_pool
+        pool = resolve(SYMBOLS.get_attn_backend)().token_to_kv_pool
         local = self.layer - pool.start_layer
         self.layout = MhaKvLayout.from_pool(pool)
 
@@ -271,7 +271,7 @@ def tensor_ports(value: Any, path: str, proxy_type=None) -> Iterator[tuple[str, 
         yield path, value
         return
 
-    proxy_type = proxy_type or resolve(symbols().pp_proxy_tensors)
+    proxy_type = proxy_type or resolve(SYMBOLS.pp_proxy_tensors)
     if isinstance(value, proxy_type):
         yield from tensor_ports(value.tensors, path, proxy_type)
     elif is_dataclass(value) and not isinstance(value, type):
