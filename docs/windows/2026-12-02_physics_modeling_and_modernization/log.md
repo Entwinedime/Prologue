@@ -90,3 +90,12 @@
 - **Layer 2**：Phase 2 5,695 点物理等价性（`2,566/2,566` 0 ns + `3,129` 缺口一致 + `7/7` 契约）、7 拓扑 + PD `receiver.json` 归档样本 + 16 子命令对照、`residual`（8/8）/`primitive`（4/4）/`external`（3/3）展开重查、实时 1,102 动作 `verify structure`（`full_node_coverage=True`, `unconsumed=0`）与实时 512-token `long-decode-c1` 0-gap（`completed_ns=52,369,057,121` 相对 `0b441f0` 0 ns 偏差，中位墙钟 `-8.6%`、user CPU `-31.1%`）全绿。
 
 **结论与交接：** Phase 4（Closure C）正式收官，显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 5（Closure D：Python 公共底座与 SGLang 框架适配闭包）**。
+
+## 2026-12-03 — 中期复盘：确立四层审查宪法并重建全仓 `src/` 后续闭包矩阵（Phase 5 → 6 → 7A → 7B → 8）
+
+**背景与复盘：** Phase 4 封版（`54b2658`）后对全仓体量与防御代码密度复盘发现，`src/` + `example/` 净增 `+8,618` 行且 `src/engine/` 非测试 `throw` 反增至 `551`，根因在于旧审查规程缺少正向优先级，默认退化为“网络安全审计式”找畸形边界反例与保历史负例兼容；同时旧 Phase 5（17.6k 行）与 Phase 6（20.0k 行）单块过大。
+
+**改动：**
+- **升级 [swarm-workflow.md](swarm-workflow.md) §4 为四层评判宪法**：① 顶层架构与物理/业务主线正确性 → ② 高门槛功能/支线/接口删减（坚决零历史兼容）→ ③ 底层代码精简度与清除防御噪音（残留冗余防御/样板膨胀列为反向硬阻塞）→ ④ 现代 C++23 / Python 3.11 设计美感与充足段落空行可读性；严禁把规划与审查异化为安全审计。
+- **重划全 `src/` 后续闭包并同步 [outline.md](outline.md)、[status.md](status.md) 与 `phases/`**：按无双轨依赖序重建为 **Phase 5（`verification/` + `example/` 清场重建）→ Phase 6（C++ 引擎/探针/共享层全量瘦身与 18 原语接缝）→ Phase 7A（Python 底座/平台/运行时与 SGLang 控制面重建）→ Phase 7B（SGLang 观察层 18 原语直出与采集配方重建）→ Phase 8（Host 编排、`--collect-gaps` 批量三档补采闭环、`host/performance/` 润色与 `docs/design/` 同步）**，大范围实证顺延为 **Phase 9**（停止屏障设于 Phase 8 PASS 之后）。
+- **保持独立规划纪律**：回滚按旧规程起草的 `phase5/plan.md` 初稿，后续每个 Phase 的详细 `plan.md` 均由短命规划 Agent 基于实时代码树独立起草。
