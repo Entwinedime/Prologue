@@ -49,7 +49,7 @@ docs/windows/2026-12-02_physics_modeling_and_modernization/
 | **`pX-plan-gemini`** | `gemini-4-neon-xhigh` | 单步短命，完即 `kill` | 基于宏观指导 `phases/phase-X-*.md`、当前源码/环境与前序事实，起草详尽可落地的 `phaseX/plan.md` | 仅写 `phaseX/plan.md` |
 | **`pX-plan-suggest-gpt`** | `gpt-6.2-sol` (`xhigh`) | 单步短命，完即 `kill` | 只读核对源码调用链、接口细节与实测路径，审阅 `phaseX/plan.md` 并将具体修改建议写入独立临时文档 `phaseX/plan.gpt-suggestions.md`（不改主文档） | 仅写 `phaseX/plan.gpt-suggestions.md` |
 | **`pX-plan-merge-gemini`** | `gemini-4-neon-xhigh` | 单步短命，完即 `kill` | 独立核验 `phaseX/plan.gpt-suggestions.md`，只将真正有价值的建议补充整合进 `phaseX/plan.md` 定稿（拦截兄弟猜忌防御、过早抽象、硬指标绑架与范围蔓延），完成后**删除 `phaseX/plan.gpt-suggestions.md`** | 改 `phaseX/plan.md` 并删 `phaseX/plan.gpt-suggestions.md` |
-| **`pX-impl-gpt-rN`** | `gpt-6.2-sol` (`xhigh`) | 单轮短命，完即 `kill` | 严格按定稿 `phaseX/plan.md`（及重做轮次的定稿审查报告 `phaseX/reviews/review-r(N-1).md`）完成实现、构建与实证自检 | 仓库源码/实验资产（**严禁自行 `git commit`/`push`**） |
+| **`pX-impl-gemini-rN`** | `gemini-4-neon-xhigh` | 单轮短命，完即 `kill` | 严格按定稿 `phaseX/plan.md`（及重做轮次的定稿审查报告 `phaseX/reviews/review-r(N-1).md`）与四层宪法完成实现、构建与实证自检（自 Phase 5 起改为原生 `gemini-4-neon-xhigh` 实施） | 仓库源码/实验资产（**严禁自行 `git commit`/`push`**） |
 | **`pX-review-gemini-rN`** | `gemini-4-neon-xhigh` | 单轮短命，完即 `kill` | 独立穿透审查代码改动、物理诚实性与验证证据，撰写详尽的 `phaseX/reviews/review-rN.md` | 源码只读；仅写 `phaseX/reviews/review-rN.md` |
 | **`pX-review-suggest-gpt-rN`** | `gpt-6.2-sol` (`xhigh`) | 单轮短命，完即 `kill` | 全新独立无盘会话，核验代码/实证与 `review-rN.md`，将补充漏审、误判纠偏与精修建议写入独立临时文档 `phaseX/reviews/review-rN.gpt-suggestions.md`（不改 `review-rN.md`） | 源码与 `review-rN.md` 只读；仅写 `phaseX/reviews/review-rN.gpt-suggestions.md` |
 | **`pX-review-merge-gemini-rN`** | `gemini-4-neon-xhigh` | 单轮短命，完即 `kill` | 独立核验 `review-rN.gpt-suggestions.md` 中每条建议（对照源码/实证、剔除臆断与兄弟猜忌防御），将真正有用的建议整合进 `phaseX/reviews/review-rN.md` 定稿，随后**删除 `phaseX/reviews/review-rN.gpt-suggestions.md`** | 源码只读；改 `phaseX/reviews/review-rN.md` 并删 `phaseX/reviews/review-rN.gpt-suggestions.md` |
@@ -72,7 +72,7 @@ Step 3 [Gemini: pX-plan-merge-gemini]       核验建议，仅吸收真正有用
   │
   ▼
 [实现与审查循环（N = 1, 2, ...）]
-Step 4 [GPT: pX-impl-gpt-rN]                按定稿 phaseX/plan.md（重做时结合终版 review-r(N-1).md）实施、构建与自检
+Step 4 [Gemini: pX-impl-gemini-rN]          按定稿 phaseX/plan.md（重做时结合终版 review-r(N-1).md）与四层宪法实施、构建与自检
   │
   ▼
 Step 5 [Gemini: pX-review-gemini-rN]        独立穿透审查代码、物理诚实性与验证证据 ──▶ 撰写详细 phaseX/reviews/review-rN.md
@@ -153,7 +153,7 @@ Step 8 [权威 Coordinator (Gemini)]           依据终版 phaseX/reviews/revie
 3. `swarm add` 派生 `pX-plan-suggest-gpt`（model: `gemini-4-hydrogen-low`，薄壳调用 `codex exec --ephemeral --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_reasoning_effort=xhigh`），只读核验源码与 `phaseX/plan.md`，把修改建议写入临时文档 `phaseX/plan.gpt-suggestions.md`；完成后 `swarm kill pX-plan-suggest-gpt`；
 4. `swarm add` 派生 `pX-plan-merge-gemini`（model: `gemini-4-neon-xhigh`），核验临时建议并将真正有用的内容吸收补充进 `phaseX/plan.md` 定稿，然后删除 `phaseX/plan.gpt-suggestions.md`；完成后 `swarm kill pX-plan-merge-gemini`；
 5. 进入实现-审查循环（`N = 1, 2, ...`）：
-   - 派生 `pX-impl-gpt-rN`（薄壳调用 `gpt-6.2-sol xhigh`）实施并自检 → 完成后 `swarm kill`；
+   - 派生 `pX-impl-gemini-rN`（model: `gemini-4-neon-xhigh`）实施并自检 → 完成后 `swarm kill`；
    - 派生 `pX-review-gemini-rN`（model: `gemini-4-neon-xhigh`）独立审查并产出 `phaseX/reviews/review-rN.md` → 完成后 `swarm kill`；
    - 派生 `pX-review-suggest-gpt-rN`（薄壳调用 `gpt-6.2-sol xhigh`）独立核验并把补充/纠偏建议写入临时文档 `phaseX/reviews/review-rN.gpt-suggestions.md` → 完成后 `swarm kill`；
    - 派生 `pX-review-merge-gemini-rN`（model: `gemini-4-neon-xhigh`）核验建议、将真正有用的内容整合进 `phaseX/reviews/review-rN.md` 定稿并删除 `phaseX/reviews/review-rN.gpt-suggestions.md` → 完成后 `swarm kill`；
