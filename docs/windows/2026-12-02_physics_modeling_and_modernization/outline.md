@@ -28,7 +28,7 @@
 | **Phase 5** | [验证层与示例清场重建](phases/phase-5-verification-examples-rebuild.md) | `phase5/` | `verification/` + `example/` + `host/cli/commands/verify.py` | 整删 `fixed/`、自审模块、`scipy`/`sympy` LP 与过时示例；收敛为极简 `structure` + `autonomous` 双主线 |
 | **Phase 6** | [C++ 引擎与探针全量瘦身提纯](phases/phase-6-cpp-engine-probes-diet.md) | `phase6/` | `src/engine/` + `src/probes/` + `src/shared/` + 根 `CMakeLists.txt` | 删零调用/旧轨 CLI 与探针钩子、移除 `OpenSSL`、大砍冗余 `throw` 与 `*_io` 样板、补空行并开放 18 原语接缝 |
 | **Phase 7A** | [Python 底座、平台与 SGLang 控制面重建](phases/phase-7a-python-core-platform-control-rebuild.md) | `phase7a/` | `common/` + `workers/` + `integrations/{bindings,platforms,runtimes}` + `sglang/{abi,shared,control}` + `control` Dockerfile | 拆全部单实现动态路由；删 `ascend/reference/` 与 `--service-reference`；压平控制面与清除兄弟防御 |
-| **Phase 7B** | [SGLang 观察层 18 原语与采集配方重建](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | `phase7b/` | `sglang/{observation,acquisition}` + `sglang` Dockerfile | **打通 18 原语原生直出**；删旧 attention/embedding/copy 配方与碎目录；高门槛审视 `--local-shards` |
+| **Phase 7B** | [SGLang 观察层 18 原语与采集配方重建](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | `phase7b/` | `sglang/{observation,acquisition}` + `sglang` Dockerfile | **打通 18 原语原生直出**；删旧 attention/embedding/copy 配方与碎目录；**保留并精简 `--local-shards` 单卡模拟能力** |
 | **Phase 8** | [宿主编排、批量补采与静态文档收口](phases/phase-8-host-orchestration-docs-closure.md) | `phase8/` | `host/`（全量含 `host/performance/` 润色）+ `prologue/__main__` + `docs/design/` | 贯通 `--collect-gaps` 三档批量补采；删 `host/registry.py`、`local_core` 与双库自查；同步静态设计文档 |
 | **Phase 9** | [大范围实验验证与跨配置实证](phases/phase-9-large-scale-validation.md) | `phase9/` | *全系统实证收官（停止屏障之后）* | 真实生产长流、多维参数外推扫描、跨模型/跨拓扑选型排序与全维度瘦身总账 |
 
