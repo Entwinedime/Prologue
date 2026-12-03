@@ -239,6 +239,13 @@ class HostCostSamples:
             local_pairs = {scope: local_pairs[scope] for scope in local.scopes}
 
         evidence = graph["evidence"]["events"]
+        bursts = {}
+        for index, atoms in graph["evidence"].get("work_bursts", {}).items():
+            piece = graph["work"][int(index)]
+            bursts[piece["start"], piece["finish"]] = tuple(
+                (atom["start_order"], atom["finish_order"]) for atom in atoms
+            )
+        burst_qualification = Counter({"candidates": len(bursts), "exact": 0, "local": 0, "missing": 0})
         samples = ServiceSamples(catalog.domain, catalog.definitions)
         measured, missing = Counter(), Counter()
         copies = Counter()
@@ -286,17 +293,23 @@ class HostCostSamples:
                     continue
 
                 submission = resource["role"] == "submission"
-                duration = exact.duration(source, thread, begin, end, submission)
-                direct = (thread, begin, end) in exact.direct_reads
+                sub_intervals = bursts.get((piece["start"], piece["finish"]))
+                duration = exact.duration(source, thread, begin, end, submission, sub_intervals=sub_intervals)
+                direct = sub_intervals is None and (thread, begin, end) in exact.direct_reads
+                paired_path = "exact"
 
                 if duration is None and local_pairs and source in local_pairs:
                     if (sample_features := source_calls.local_features(scope, features, observed_calls, local_pairs)):
-                        duration = local.duration(source, thread, begin, end, submission)
+                        duration = local.duration(source, thread, begin, end, submission, sub_intervals=sub_intervals)
                         if duration is not None:
+                            paired_path = "local"
                             self.qualification["locally_matched_work"] += 1
                             self.qualification["measured_batch_coordinates"] += sample_features != features
                             features = sample_features
-                            direct = (thread, begin, end) in local.direct_reads
+                            direct = sub_intervals is None and (thread, begin, end) in local.direct_reads
+
+                if sub_intervals is not None:
+                    burst_qualification[paired_path if duration is not None else "missing"] += 1
 
             if duration is None:
                 missing[key] += 1
@@ -316,6 +329,7 @@ class HostCostSamples:
         counts = {"detailed": len(batches), "host": sum(s["role"] == "run_batch" for s in probe["scopes"]),
                   "matched": sum(i in pairs for i in batches)}
         report["qualification"] = {
+            "host_bursts": dict(burst_qualification),
             "native_batches": counts,
             "excluded_cold_scopes": sorted(cold[rank]),
             "queue_correction_ns": queues["raw_correction_ns"],

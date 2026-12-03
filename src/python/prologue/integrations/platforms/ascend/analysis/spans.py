@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict
 
 from prologue.integrations.platforms.ascend.analysis.commands import (
     NativeStreamCall,
@@ -15,7 +17,60 @@ from prologue.integrations.platforms.ascend.analysis.trace import (
     SynchronousCopy,
     uses_peer_service,
 )
-from prologue.integrations.platforms.ascend.trace_store import HOST_WAITS, Interval, ThreadIntervals
+from prologue.integrations.platforms.ascend.trace_store import HOST_WAITS, Interval, NativeInterval, ThreadIntervals
+
+
+class AnchorRef(TypedDict):
+    span: int
+    order: int
+
+
+class Dependency(TypedDict):
+    source: AnchorRef
+    target: AnchorRef
+    kind: str
+
+
+@dataclass(slots=True)
+class SpanDraft:
+    scope: int
+    resource: int
+    begin: int
+    end: int
+    kind: str
+    copy: dict | None = None
+    operand_bytes: int | None = None
+    protocol_operand: dict | None = None
+
+    def document(self) -> dict:
+        result = {
+            "scope": self.scope, "resource": self.resource, "begin": self.begin, "end": self.end, "kind": self.kind,
+        }
+        if self.copy is not None:
+            result.update(copy=self.copy, operand_bytes=self.operand_bytes)
+        if self.protocol_operand is not None:
+            result["protocol_operand"] = self.protocol_operand
+        return result
+
+
+@dataclass(slots=True)
+class ResourceSlot:
+    kind: str
+    rank: int
+    role: str
+    identity: str
+    serial: bool
+    payload: list[tuple[int, int]] = field(default_factory=list)
+
+    def document(self) -> dict:
+        payload: list[list[int]] = []
+        for begin, end in sorted(self.payload):
+            if payload and begin <= payload[-1][1]:
+                payload[-1][1] = max(payload[-1][1], end)
+            elif begin < end:
+                payload.append([begin, end])
+        return {"kind": self.kind, "rank": self.rank, "role": self.role, "identity": self.identity,
+                "serial": self.serial, "observed": True, "payload": payload}
 
 
 class ObservedSpans:
@@ -29,11 +84,11 @@ class ObservedSpans:
             interval.thread for scope, interval in self.trace.scopes.items() if "service" not in raw["scopes"][scope]
         }
 
-        self.resources = []
+        self.resources: list[ResourceSlot] = []
         self.resource_ids = {}
         self.stream_names = {}
-        self.spans = []
-        self.dependencies = []
+        self.spans: list[SpanDraft] = []
+        self.dependencies: list[Dependency] = []
 
         self.host = {}
         self.callers = {}
@@ -45,7 +100,7 @@ class ObservedSpans:
         self.host_copies = []
         self.work_completions = {}
         self.peer_services = {}
-        self.staged_boundaries: dict[tuple[int, int], dict[str, int]] = {}
+        self.staged_boundaries: dict[tuple[int, int], AnchorRef] = {}
 
         self.waited_work = {
             scope["id"]: port["producer"]
@@ -102,17 +157,7 @@ class ObservedSpans:
                 role = self.stream_names.get(identity, role)
 
             self.resource_ids[key] = len(self.resources)
-            self.resources.append(
-                {
-                    "kind": kind,
-                    "rank": self.rank,
-                    "role": role,
-                    "identity": f"{kind}/{identity}",
-                    "serial": serial,
-                    "observed": True,
-                    "payload": [],
-                }
-            )
+            self.resources.append(ResourceSlot(kind, self.rank, role, f"{kind}/{identity}", serial))
 
         return self.resource_ids[key]
 
@@ -120,51 +165,51 @@ class ObservedSpans:
         if begin > end:
             raise ValueError(f"reversed native {kind} interval in scope {scope}")
         identity = len(self.spans)
-        self.spans.append({"scope": scope, "resource": resource, "begin": begin, "end": end, "kind": kind})
+        self.spans.append(SpanDraft(scope, resource, begin, end, kind))
         return identity
 
     @staticmethod
-    def at(span: int, order: int) -> dict[str, int]:
+    def at(span: int, order: int) -> AnchorRef:
         return {"span": span, "order": order}
 
-    def endpoint(self, span: int, side: str) -> dict[str, int]:
-        return self.at(span, self.spans[span][side])
+    def endpoint(self, span: int, side: Literal["begin", "end"]) -> AnchorRef:
+        return self.at(span, getattr(self.spans[span], side))
 
-    def edge(self, source: dict, target: dict, kind: str) -> None:
+    def edge(self, source: AnchorRef, target: AnchorRef, kind: str) -> None:
         if source != target:
             self.dependencies.append({"source": source, "target": target, "kind": kind})
 
-    def host_anchor(self, interval: Interval, side: str = "begin") -> dict[str, int]:
+    def host_anchor(self, interval: Interval, side: Literal["begin", "end"] = "begin") -> AnchorRef:
         position = getattr(interval, side)
         boundary = self.host_index.enclosing(Interval(position, position, interval.thread, {}))
         if boundary is None:
             raise ValueError(f"required host endpoint has no observed scope: thread {interval.thread} at {position}")
-        return self.at(boundary.record["span"], position)
+        return self.at(boundary.record, position)
 
     def span_index(self, kind: str) -> ThreadIntervals:
         intervals = []
         for identity, span in enumerate(self.spans):
-            resource = self.resources[span["resource"]]
-            if resource["kind"] == kind:
-                coordinate = int(resource["identity"].split("/")[1])
-                intervals.append(Interval(span["begin"], span["end"], coordinate, {"span": identity}))
+            resource = self.resources[span.resource]
+            if resource.kind == kind:
+                coordinate = int(resource.identity.split("/")[1])
+                intervals.append(Interval(span.begin, span.end, coordinate, identity))
         return ThreadIntervals(intervals)
 
-    def host_transfer(self, scope: int, interval: Interval, direction: int, operand: dict | None = None) -> None:
+    def host_transfer(self, scope: int, interval: NativeInterval, direction: int, operand: dict | None = None) -> None:
         resource = self.resource("thread", interval.thread, "native")
         span = self.span(scope, resource, interval.begin, interval.end, "transfer")
-        self.resources[resource]["payload"].append([interval.begin, interval.end])
+        self.resources[resource].payload.append((interval.begin, interval.end))
         self.host_copies.append((scope, span, interval, direction))
         if operand is not None:
-            self.spans[span]["copy"] = operand
-            self.spans[span]["operand_bytes"] = interval.record["bytes"]
+            self.spans[span].copy = operand
+            self.spans[span].operand_bytes = interval.record.bytes
 
-    def work_end(self, producer: int) -> dict:
+    def work_end(self, producer: int) -> AnchorRef:
         if producer in self.peer_services:
             return self.endpoint(self.peer_services[producer], "end")
         return self.task_anchor(self.work_completions[producer])
 
-    def staged_boundary(self, scope: int, point: DevicePoint) -> dict[str, int]:
+    def staged_boundary(self, scope: int, point: DevicePoint) -> AnchorRef:
 
         # Retain the observed marker without charging a device operation.
         position = self.streams.task(point.task).end
@@ -173,7 +218,7 @@ class ObservedSpans:
         self.staged_boundaries[point.stream, position] = boundary
         return boundary
 
-    def task_anchor(self, task: StreamCommand, side: str = "end") -> dict[str, int]:
+    def task_anchor(self, task: StreamCommand, side: Literal["begin", "end"] = "end") -> AnchorRef:
         stream = task.stream
         position = getattr(task, side)
         if staged := self.staged_boundaries.get((stream, position)):
@@ -181,7 +226,7 @@ class ObservedSpans:
         boundary = self.device_index.enclosing(Interval(position, position, stream, {}))
         if boundary is None:
             raise ValueError(f"required device endpoint has no semantic coverage: stream {stream} at {position}")
-        return self.at(boundary.record["span"], position)
+        return self.at(boundary.record, position)
 
     def service_spans(self) -> None:
         for scope, raw in enumerate(self.raw["scopes"]):
@@ -194,7 +239,7 @@ class ObservedSpans:
             # A synchronous service joins its private workers; their incidental dispatch is not an external interface.
             span = self.span(scope, resource, interval.begin, interval.end, service["kind"])
             if interval.begin < interval.end:
-                self.resources[resource]["payload"].append([interval.begin, interval.end])
+                self.resources[resource].payload.append((interval.begin, interval.end))
             self.services[scope] = span
             self.edge(self.endpoint(self.host[scope], "begin"), self.endpoint(span, "begin"), "submission")
             self.edge(self.endpoint(span, "end"), self.endpoint(self.host[scope], "end"), "signal")
@@ -206,11 +251,11 @@ class ObservedSpans:
     def transfer_times(self) -> list:
         samples = [
             [
-                self.spans[span]["resource"],
+                self.spans[span].resource,
                 interval.begin,
                 interval.end,
-                interval.record["end_raw_ns"] - interval.record["begin_raw_ns"],
-                interval.record["bytes"],
+                interval.record.end_raw_ns - interval.record.begin_raw_ns,
+                interval.record.bytes,
                 direction,
             ]
             for _, span, interval, direction in self.host_copies
@@ -228,9 +273,9 @@ class ObservedSpans:
             # Queue attribution already checked the private submissions. Its synchronous return joins the workers.
             samples.append(
                 [
-                    span["resource"],
-                    span["begin"],
-                    span["end"],
+                    span.resource,
+                    span.begin,
+                    span.end,
                     stamps["end_raw_ns"] - stamps["begin_raw_ns"],
                     payload["bytes"],
                     payload["direction"],
@@ -279,7 +324,7 @@ class ObservedSpans:
                 continue
 
             # A successful driver transfer is caller work, not a queued device command.
-            self.host_transfer(source.scope, source.completion, source.native.record["direction"])
+            self.host_transfer(source.scope, source.completion, source.native.record.direction)
 
         for scope, transfer, _, _ in self.host_copies:
 
@@ -291,12 +336,12 @@ class ObservedSpans:
                 boundary = self.spans[span]
 
                 # Preserve the actual return fence as a join; never retarget CPU completion to an earlier device task.
-                self.span(scope, boundary["resource"], boundary["end"], boundary["end"], "boundary")
+                self.span(scope, boundary.resource, boundary.end, boundary.end, "boundary")
                 self.edge(self.endpoint(transfer, "end"), self.endpoint(span, "end"), "signal")
 
         for task in self.streams.payload:
             source = task.source
-            kind = source.record["args"]["Task Type"]
+            kind = source.record.task_type
             if kind in {"EVENT_RECORD", "EVENT_WAIT", "PROFILING_ENABLE", "PROFILING_DISABLE"}:
                 continue
             if source.service is not None or self.trace.auxiliary(source) or self.trace.outside_window(source):
@@ -308,17 +353,17 @@ class ObservedSpans:
                 raise ValueError(f"native payload has no semantic stream coverage: stream {stream} at {task.begin}")
 
             self.payload.append(task)
-            self.resources[resource]["payload"].append([task.begin, task.end])
+            self.resources[resource].payload.append((task.begin, task.end))
 
     def collective_spans(self) -> None:
         groups = defaultdict(dict)
         for task in self.payload:
-            api = self.trace.apis.get(task.source.record["args"]["connection_id"])
+            api = self.trace.apis.get(task.source.record.connection_id)
             if api is None:
                 continue
 
             queue = self.trace.dequeue_ranges.enclosing(api)
-            if queue is None or not queue.record["name"].startswith("Dequeue@Hccl"):
+            if queue is None or not queue.record.name.startswith("Dequeue@Hccl"):
                 continue
             scope = self.trace.owner(self.trace.origin(api))
 
@@ -330,12 +375,12 @@ class ObservedSpans:
             if raw.get("asynchronous", False) and raw["communication"]["operation"] != "transfer":
                 continue
 
-            groups[scope].setdefault(queue.record["args"]["correlation_id"], []).append(task)
+            groups[scope].setdefault(queue.record.correlation_id, []).append(task)
 
         spans = defaultdict(list)
         for span in self.spans:
-            if span["kind"] == "communication" and self.resources[span["resource"]]["kind"] == "stream":
-                spans[span["scope"]].append(span)
+            if span.kind == "communication" and self.resources[span.resource].kind == "stream":
+                spans[span.scope].append(span)
 
         self.local_peer_services(spans)
 
@@ -352,26 +397,26 @@ class ObservedSpans:
 
             if limit is None:
                 continue
-            enclosing = self.spans[limit.record["span"]]
-            if enclosing["scope"] != scope or enclosing["kind"] != "communication":
+            enclosing = self.spans[limit.record]
+            if enclosing.scope != scope or enclosing.kind != "communication":
                 continue
 
             # Keep caller-stream work such as the gather transpose outside the peer-gated service.
             for span in spans[scope]:
-                span["kind"] = "device"
-            resource = enclosing["resource"]
-            if (enclosing["begin"], enclosing["end"]) == (begin, end):
-                enclosing["kind"] = "collective"
+                span.kind = "device"
+            resource = enclosing.resource
+            if (enclosing.begin, enclosing.end) == (begin, end):
+                enclosing.kind = "collective"
             else:
                 self.span(scope, resource, begin, end, "collective")
 
             self.collectives[scope] = (resource, begin, end, self.trace.dequeue[correlation])
-            if self.evidence and (signals := self.trace.notifications.observed(tasks, self.trace.clock)):
+            if self.evidence and (signals := self.trace.notifications.observed(tasks, self.trace.device_interval)):
                 self.collective_notifications[str(scope)] = signals
 
         self.device_index = self.span_index("stream")
 
-    def local_peer_services(self, spans) -> None:
+    def local_peer_services(self, spans: dict[int, list[SpanDraft]]) -> None:
         first_wait = {}
         for waiter, producer in self.waited_work.items():
             if self.raw["scopes"][producer].get("local_exchanges"):
@@ -382,10 +427,10 @@ class ObservedSpans:
             if "local_exchanges" not in raw:
                 continue
             kind = "collective" if uses_peer_service(raw) else "communication"
-            resource = self.spans[self.device[scope]]["resource"]
+            resource = self.spans[self.device[scope]].resource
 
             for span in spans[scope]:
-                span["kind"] = "device"
+                span.kind = "device"
             for call in raw["local_exchanges"]:
                 first, last = (self.trace.device_points[call[key]] for key in ("begin", "end"))
                 if first.stream != last.stream or self.resource("stream", first.stream, "execution") != resource:
@@ -415,10 +460,10 @@ class ObservedSpans:
                     begin, end = self.streams.task(first.task).end, self.streams.task(last.task).end
                     service = self.span(scope, resource, begin, end, kind)
 
-                self.spans[service]["protocol_operand"] = {key: call[key] for key in ("operation", "bytes", "dtype")}
+                self.spans[service].protocol_operand = {key: call[key] for key in ("operation", "bytes", "dtype")}
 
                 ready = self.endpoint(service, "begin")
-                if self.spans[service]["resource"] != resource:
+                if self.spans[service].resource != resource:
                     operand = self.staged_boundary(scope, first)
                     self.edge(operand, ready, "data")
                     ready = operand
@@ -443,7 +488,7 @@ class ObservedSpans:
             else:
                 if source.service is not None or self.trace.auxiliary(source) or self.trace.outside_window(source):
                     continue
-                api = self.trace.apis.get(source.record["args"]["connection_id"])
+                api = self.trace.apis.get(source.record.connection_id)
                 owner = None if api is None else self.trace.owner(self.trace.origin(api))
 
             stream = task.stream
@@ -458,7 +503,7 @@ class ObservedSpans:
             key = owner, stream
 
             if pending is not None and pending[0] == key:
-                self.spans[pending[1]]["end"] = task.end
+                self.spans[pending[1]].end = task.end
             else:
                 communication = "communication" in self.raw["scopes"][owner]
                 span = self.span(owner, resource, task.begin, task.end, "communication" if communication else "device")
@@ -498,7 +543,7 @@ class ObservedSpans:
             if self.trace.owner(self.trace.origin(api)) != producer:
                 continue
 
-            (task,) = self.trace.tasks[api.record["args"]["connection_id"]]
+            (task,) = self.trace.tasks[api.record.connection_id]
             task = self.streams.task(task)
             previous = self.work_completions.setdefault(producer, task)
             if previous is not task:
@@ -522,7 +567,7 @@ class ObservedSpans:
             if "communication" in raw and "device_entry" not in raw:
                 kind = "collective" if uses_peer_service(raw) else "communication"
                 if interval.begin < interval.end:
-                    self.resources[resource]["payload"].append([interval.begin, interval.end])
+                    self.resources[resource].payload.append((interval.begin, interval.end))
 
             self.host[scope] = self.span(scope, resource, interval.begin, interval.end, kind)
             if scope in queries:
@@ -532,12 +577,12 @@ class ObservedSpans:
 
                 # The actual read returns before observer bookkeeping; retain its caller envelope without charging it.
                 self.callers[scope] = self.host[scope]
-                self.spans[self.host[scope]]["kind"] = "boundary"
+                self.spans[self.host[scope]].kind = "boundary"
                 self.host[scope] = self.span(scope, resource, read.begin, read.end, "host")
 
         self.host_index = self.span_index("thread")
         for dequeue in sorted(self.trace.dequeue.values(), key=lambda value: (value.thread, value.begin)):
-            enqueue = self.trace.enqueue[dequeue.record["args"]["correlation_id"]]
+            enqueue = self.trace.enqueue[dequeue.record.correlation_id]
             if self.trace.excluded_ranges.enclosing(enqueue) is not None:
                 continue
 
@@ -548,9 +593,9 @@ class ObservedSpans:
             # Handle maintenance remains lifecycle evidence, not an extra submission segment between business tasks.
             apis = self.trace.api_ranges.inside(dequeue)
             if not any(
-                self.trace.tasks.get(api.record["args"]["connection_id"])
-                or api.record["args"]["connection_id"] in self.streams.stream_calls
-                or api.record["args"]["id"] in HOST_WAITS | {"aclrtMemcpy", "aclrtMemcpyAsync"}
+                self.trace.tasks.get(api.record.connection_id)
+                or api.record.connection_id in self.streams.stream_calls
+                or api.record.api_id in HOST_WAITS | {"aclrtMemcpy", "aclrtMemcpyAsync"}
                 for api in apis
             ):
                 continue
@@ -562,7 +607,7 @@ class ObservedSpans:
             self.edge(self.host_anchor(enqueue), self.endpoint(span, "begin"), "submission")
 
         for native in self.trace.runtime:
-            if native.record["api"] != "aclrtMemcpy" or native.record["bytes"] == 0:
+            if native.record.api != "aclrtMemcpy" or native.record.bytes == 0:
                 continue
 
             # The observation window covers every worker thread, not only its opening caller.
@@ -577,6 +622,6 @@ class ObservedSpans:
                 and self.trace.excluded_ranges.enclosing(origin) is None
             ):
                 operand = SynchronousCopy.operand(native.record, self.raw["scopes"][owner])
-                self.host_transfer(owner, native, native.record["direction"], operand)
+                self.host_transfer(owner, native, native.record.direction, operand)
 
         self.host_index = self.span_index("thread")

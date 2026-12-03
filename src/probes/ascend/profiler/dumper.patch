@@ -54,7 +54,7 @@
          return;
      }
 -    data_chunk_buf_.Push(std::move(data));
-+    const bool observe = prologue_ascend_queue_mark_recorded && data->tag == "torch.op_mark";
++    const bool observe = prologue_ascend_queue_mark_recorded && prologue_ascend_host_timing_active && prologue_ascend_host_timing_active() && data->tag == "torch.op_mark";
 +    const auto counter = observe ? static_cast<const OpMarkData &>(*data).time_ns : 0;
 +    if (data_chunk_buf_.Push(std::move(data)) && observe) {
 +        prologue_ascend_queue_mark_recorded(counter);

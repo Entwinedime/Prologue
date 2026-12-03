@@ -1,7 +1,7 @@
 """Build every native worker from its recording and qualify the projected execution graph."""
 
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from gc import disable
@@ -93,12 +93,25 @@ class SourceEvidence:
             if anchor["time_ns"] != times[key[:2]]:
                 raise ValueError(f"event {index} changes source measurement")
 
+        folded = {}
+        count = len(graph["events"])
+        for index, anchor in enumerate(evidence["folded_events"], count):
+            key = self.coordinate(anchor)
+            self.require(key not in coordinates and key[2] is None,
+                         "folded event repeats a retained or nonserial coordinate")
+            coordinates[key] = index
+            folded[index] = anchor
+
         required = set()
+        protected = set()
 
         def resolve(anchor):
             coordinate = self.coordinate(anchor)
             required.add(coordinate)
-            return coordinates[coordinate]
+            event = coordinates[coordinate]
+            self.require(event < count, "projection folded a named port or state boundary")
+            protected.add(event)
+            return event
 
         # Source endpoints are coordinates; after resolving them both declarations share one comparison.
         for index, (native, projected) in enumerate(zip(facts["scopes"], graph["scopes"], strict=True)):
@@ -112,12 +125,25 @@ class SourceEvidence:
         edges = {(edge["source"], edge["target"], edge["kind"]) for edge in graph["edges"]}
         native_edges = set()
         for edge in facts["dependencies"]:
-            source, target = resolve(edge["source"]), resolve(edge["target"])
+            ends = tuple(self.coordinate(edge[key]) for key in ("source", "target"))
+            required.update(ends)
+            source, target = (coordinates[key] for key in ends)
             if source != target:
                 native_edges.add((source, target, edge["kind"]))
 
-        orders = self.validate_coverage(coordinates, required)
-        self.require(edges == native_edges | orders, "projected dependencies omit or add source/serial relations")
+        orders, moved, tails = self.validate_coverage(coordinates, required, folded, native_edges, protected)
+        expected = set()
+        for source, target, relation in native_edges:
+            if relation == "submission":
+                head = moved.get(source, source)
+                if source in tails:
+                    self.require(target not in folded, "burst tail order loses its original submission target")
+                    expected.add((source, target, "order"))
+                expected.add((head, moved.get(target, target) if target in folded else target, relation))
+            else:
+                self.require(source not in folded and target not in folded, "burst crosses a native dependency")
+                expected.add((source, target, relation))
+        self.require(edges == expected | orders, "projected dependencies omit or add source/serial relations")
         self.require(len(edges) == len(graph["edges"]), "projected dependencies repeat")
 
     @staticmethod
@@ -154,7 +180,7 @@ class SourceEvidence:
 
         return declaration
 
-    def validate_coverage(self, coordinates, required):
+    def validate_coverage(self, coordinates, required, folded, native_edges, protected):
         parents = []
         for index, scope in enumerate(self.facts["scopes"]):
             parent = scope["parent"]
@@ -179,12 +205,94 @@ class SourceEvidence:
 
         expected, orders = Counter(), set()
         for key, points in boundaries.items():
-            self.partition_lane(key, points, spans[key], touching, parents, expected, orders)
+            self.partition_lane(key, points, spans[key], touching, parents, expected, orders, folded)
 
-        # Compare the whole partition, not just the pieces that survived projection.
-        actual = Counter((span, work["scope"], work["resource"], work["kind"], work["start"], work["finish"],
-                          json.dumps(work["copy"], sort_keys=True) if "copy" in work else None)
-                         for span, work in zip(self.evidence["work_spans"], self.graph["work"], strict=True))
+        actual = Counter()
+        bursts = self.evidence["work_bursts"]
+        events = self.evidence["events"]
+        graph = self.graph
+        work = graph["work"]
+        incoming, outgoing = defaultdict(set), defaultdict(set)
+        signaled = {target for _, target, kind in native_edges if kind == "signal"}
+        for source, target, kind in native_edges:
+            if kind == "submission":
+                incoming[target].add(source)
+                outgoing[source].add(target)
+
+        reserved = {event for scope in graph["scopes"] for port in scope["ports"]
+                    if (event := port.get("wait", {}).get("begin")) is not None}
+        by_burst = defaultdict(dict)
+        for identity, anchor in folded.items():
+            by_burst[anchor["work"]][anchor["order"]] = identity
+        moved, tails, removed_orders = {}, set(), set()
+        burst_order = sorted(
+            map(int, bursts), key=lambda index: graph["resources"][work[index]["resource"]]["role"] == "submission",
+        )
+        for index in burst_order:
+            piece = work[index]
+            lane, scope, start, finish = (piece[field] for field in ("resource", "scope", "start", "finish"))
+            resource = graph["resources"][lane]
+            atoms = bursts[str(index)]
+            self.require(
+                piece["kind"] == "host" and "copy" not in piece and resource["kind"] == "thread" and resource["serial"]
+                and len(atoms) > 1 and atoms[0]["span"] == self.evidence["work_spans"][index],
+                "burst has no serial host partition",
+            )
+
+            begin, end = events[start]["order"], events[finish]["order"]
+            interior = by_burst.pop(index, {})
+            self.require(all(begin < order < end and folded[event]["head_event"] == start
+                             and folded[event]["tail_event"] == finish and self.coordinate(folded[event])[0] == lane
+                             for order, event in interior.items()), "folded event lies outside its declared burst")
+            chain = {begin: start, **interior, end: finish}
+            lane_points = boundaries[lane, None]
+            first_point = bisect_left(lane_points, begin, key=lambda point: point[0])
+            last_point = bisect_right(lane_points, end, lo=first_point, key=lambda point: point[0])
+            self.require(
+                set(chain) == {position for position, _ in lane_points[first_point:last_point]},
+                "burst crosses an independently retained host event",
+            )
+            covered = set()
+            for atom in atoms:
+                first, last = (chain[atom[field]] for field in ("start_order", "finish_order"))
+                actual[atom["span"], scope, lane, "host", first, last, None] += 1
+                covered.add((first, last))
+
+            positions = sorted(chain)
+            for left, right in zip(positions, positions[1:], strict=False):
+                segment = chain[left], chain[right]
+                if segment not in covered:
+                    witness = (*segment, "order")
+                    self.require(resource["role"] == "submission" and witness in orders,
+                                 "burst crosses work in another scope or an ineligible idle interval")
+                    removed_orders.add(witness)
+
+            def roots(event):
+                return {moved.get(root, root) for root in incoming[event]}
+
+            emitting_inside = [event for event in interior.values() if outgoing[event]]
+            emits = bool(emitting_inside or (outgoing[start] and outgoing[finish] and start not in tails))
+            for event in interior.values():
+                if incoming[event]:
+                    self.require(emits and (outgoing[event] or resource["role"] == "submission")
+                                 and roots(event) == roots(start), "burst changes submission roots")
+                moved[event] = start
+            if emits:
+                self.require(outgoing[start] and outgoing[finish] and start not in reserved and start not in tails
+                             and (resource["role"] == "control" or roots(start)),
+                             "submission burst does not match its release anchors")
+                for event in (*emitting_inside, finish):
+                    self.require(not outgoing[event] & signaled and roots(event) == roots(start),
+                                 "burst moves an elided wait or changes its submission roots")
+                moved[finish] = start
+                tails.add(finish)
+
+        self.require(not by_burst and not protected.intersection(folded), "folded coordinates have no eligible burst")
+        for index, (span, piece) in enumerate(zip(self.evidence["work_spans"], work, strict=True)):
+            if str(index) not in bursts:
+                actual[span, piece["scope"], piece["resource"], piece["kind"], piece["start"], piece["finish"],
+                       json.dumps(piece["copy"], sort_keys=True) if "copy" in piece else None] += 1
+
         self.require(
             actual == expected,
             f"source work coverage differs: {sum((expected - actual).values())} missing, "
@@ -193,7 +301,7 @@ class SourceEvidence:
         self.coverage = {"native_spans": len(self.facts["spans"]), "work_intervals": sum(expected.values()),
                          "ordering_intervals": len(orders)}
 
-        return orders
+        return orders - removed_orders, moved, tails
 
     @staticmethod
     def scope_owner(parents, owners):
@@ -208,7 +316,7 @@ class SourceEvidence:
                     other = parents[other]
         return owner
 
-    def partition_lane(self, key, points, spans, touching, parents, expected, orders):
+    def partition_lane(self, key, points, spans, touching, parents, expected, orders, folded):
         """Rebuild the native partition and check every shared boundary's semantic owner."""
 
         resource = self.facts["resources"][key[0]]
@@ -243,7 +351,8 @@ class SourceEvidence:
             if not owners:
                 raise ValueError(f"event {start} has no source semantic owner")
             self.require(
-                self.graph["events"][start]["scope"] == self.scope_owner(parents, owners),
+                (self.graph["work"][folded[start]["work"]]["scope"] if start in folded
+                 else self.graph["events"][start]["scope"]) == self.scope_owner(parents, owners),
                 f"event {start} changes source semantic owner",
             )
             preceding = span["scope"] if span is not None else None

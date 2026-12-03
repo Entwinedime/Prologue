@@ -345,8 +345,8 @@ class GlooTiming:
     def __init__(self):
         runtime = CDLL(None)
         signatures = (
-            ("begin_window", (), None), ("begin_post", (c_int,), c_uint64), ("end_post", (), None),
-            ("capture", (POINTER(c_uint64), c_size_t, POINTER(GlooSample)), None),
+            ("begin_window", (), c_int), ("begin_post", (c_int,), c_uint64), ("end_post", (), None),
+            ("capture", (POINTER(c_uint64), c_size_t, POINTER(GlooSample)), c_int),
         )
         for name, parameters, result in signatures:
             function = getattr(runtime, "prologue_gloo_" + name)
@@ -357,7 +357,8 @@ class GlooTiming:
         size = len(posts)
         tickets = (c_uint64 * size)(*(post.pop("transport_ticket", 0) for post in posts))
         samples = (GlooSample * size)()
-        self.capture(tickets, size, samples)
+        if self.capture(tickets, size, samples):
+            raise RuntimeError("cannot read native Gloo observation")
         for post, sample in zip(posts, samples, strict=True):
             post["transport"] = sample.document()
 
@@ -404,7 +405,8 @@ class CpuProtocol:
             self.start = list(self.positions.items())
             self.posts = {}
             if self.timing is not None:
-                self.timing.begin_window()
+                if self.timing.begin_window():
+                    raise RuntimeError("cannot start native Gloo observation")
             self.active = True
 
     def publish(self, post, consumed=None):

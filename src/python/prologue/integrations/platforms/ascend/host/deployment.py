@@ -69,10 +69,13 @@ class AscendDeployment:
                 self.environment["ASCEND_MF_STORE_URL"] = source["store_url"]
                 self.environment["ASCEND_MF_TRANSFER_PROTOCOL"] = protocol
 
-    def card(self, logical_rank):
+    def card(self, logical_rank: int) -> int:
         return self.devices[0 if self.single_device else logical_rank]
 
-    def options(self, *, detailed_timing=False, host_timing=False, latency_only=False) -> list[str]:
+    def options(
+        self, *, detailed_timing: bool = False, host_timing: bool = False, latency_only: bool = False,
+        performance_timing: bool = False,
+    ) -> list[str]:
         placement = WorkerPlacement.select(self.devices)
         cpus = sorted({cpu for worker in placement for cpu in worker.cpus})
         nodes = sorted({worker.numa_node for worker in placement})
@@ -112,7 +115,7 @@ class AscendDeployment:
 
         for name, value in self.environment.items():
             arguments.extend(["--env", f"{name}={value}"])
-        if latency_only:
+        if latency_only and not performance_timing:
             arguments.extend(("--env", "LD_PRELOAD="))
 
         return arguments

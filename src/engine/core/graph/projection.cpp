@@ -1,5 +1,7 @@
 #include "core/graph/projection.hpp"
 
+#include "core/graph/coarsen.hpp"
+
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -8,15 +10,6 @@
 
 namespace prologue {
 namespace {
-
-struct ProjectionEvidence {
-
-    // Shared serial boundaries may have several anchors; one observed span supplies the same resource coordinate.
-    std::vector<NativeAnchor> events;
-    std::vector<std::size_t> work_spans;
-
-    nlohmann::json document(const NativeObservation & observation) const;
-};
 
 struct Boundary {
     std::vector<std::size_t> entering;
@@ -206,27 +199,6 @@ private:
     std::vector<std::size_t> service_first_;
 };
 
-nlohmann::json ProjectionEvidence::document(const NativeObservation & observation) const {
-    if (!observation.measurements) throw std::invalid_argument("projection evidence requires interpreted boundary measurements");
-    const auto & measurements = *observation.measurements;
-    nlohmann::json result{
-        {      "clock",                                           measurements.clock },
-        {  "window_ns", { measurements.window_begin_ns, measurements.window_end_ns } },
-        {     "events",                                      nlohmann::json::array() },
-        { "work_spans",                                                   work_spans }
-    };
-    for (const auto & event : events) {
-        const auto resource = observation.spans[event.span].resource;
-        const auto time = measurements.time(resource, event.order);
-        result["events"].push_back({
-            {    "span",                                             event.span },
-            {   "order",                                            event.order },
-            { "time_ns", time ? nlohmann::json(*time) : nlohmann::json(nullptr) }
-        });
-    }
-    return result;
-}
-
 } // namespace
 
 ProjectedGraph CoarseProjection::project(NativeObservation observation, bool include_evidence) {
@@ -236,12 +208,23 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     // Resource projection needs only the parent hierarchy to decide which scope owns an interval.
     graph.scopes.resize(observation.scopes.size());
     for (std::size_t i = 0; i < graph.scopes.size(); ++i) graph.scopes[i].info.parent = observation.scopes[i].info.parent;
-    ProjectionEvidence anchors;
-    ResourceProjection projection(observation, graph, include_evidence ? &anchors : nullptr);
+    if (include_evidence) {
+        if (!observation.measurements) throw std::invalid_argument("projection evidence requires interpreted boundary measurements");
+        result.evidence.emplace();
+        const auto & measurements = *observation.measurements;
+        result.evidence->clock = measurements.clock;
+        result.evidence->window_begin_ns = measurements.window_begin_ns;
+        result.evidence->window_end_ns = measurements.window_end_ns;
+    }
+    auto * evidence = result.evidence ? &*result.evidence : nullptr;
+    ResourceProjection projection(observation, graph, evidence);
     projection.project();
-    if (include_evidence) result.evidence = anchors.document(observation);
+    if (evidence) {
+        for (auto & event : evidence->events)
+            event.time_ns = observation.measurements->time(observation.spans[event.span].resource, event.order);
+    }
 
-    graph.environment = std::make_shared<const nlohmann::json>(std::move(observation.environment));
+    graph.environment = std::move(observation.environment);
     for (std::size_t scope = 0; scope < observation.scopes.size(); ++scope) {
         graph.scopes[scope].info = std::move(observation.scopes[scope].info);
         graph.scopes[scope].communication = std::move(observation.scopes[scope].communication);
@@ -266,6 +249,7 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     for (auto & resource : observation.resources) graph.resources.push_back(std::move(resource.descriptor));
     std::ranges::sort(graph.edges);
     graph.edges.erase(std::unique(graph.edges.begin(), graph.edges.end()), graph.edges.end());
+    coarsen_host_bursts(graph, evidence);
     graph.validate();
     return result;
 }

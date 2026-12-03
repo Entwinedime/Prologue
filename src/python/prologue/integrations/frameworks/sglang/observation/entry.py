@@ -15,6 +15,7 @@ serving_modes = {
     "resource-trace": "observe resources and input reads for independent comparison",
     "service-reference": "observe structure, resources and same-run CPU activity",
     "latency-only": "record scheduler ingress and token publication only",
+    "performance-timing": "record scheduler and NPU-only device timing",
     "host-timing": "sample native call cuts and CPU-only queue activity",
     "attention": "measure selected native Decode attention calls",
 }

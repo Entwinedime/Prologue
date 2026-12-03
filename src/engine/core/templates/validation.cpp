@@ -1,4 +1,5 @@
 #include "core/templates/library.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>

@@ -9,14 +9,12 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {
-
-class JsonValue;
 
 using NativeOrder = std::int64_t;
 
@@ -105,14 +103,13 @@ struct NativeMeasurements {
 
 // The adapter summarizes native payload presence; no kernel graph or operator ownership table is required.
 struct NativeObservation {
-    nlohmann::json environment;
+    std::shared_ptr<const nlohmann::json> environment;
     std::vector<NativeResource> resources;
     std::vector<NativeScope> scopes;
     std::vector<NativeSpan> spans;
     std::vector<NativeDependency> dependencies;
     std::optional<NativeMeasurements> measurements;
 
-    static NativeObservation read(JsonValue source);
 };
 
 } // namespace prologue

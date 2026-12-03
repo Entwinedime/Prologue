@@ -1,4 +1,5 @@
 #include "core/templates/library.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -142,7 +143,7 @@ nlohmann::json TemplateLibrary::local_contract(const TemplateFrame & frame, cons
         // The recipient keeps its rank binding when importing a closed body from another observed participant.
         communication = { { "operation", group.operation }, { "size", group.members.size() }, { "required", std::move(required) } };
         if (frame.bindings.contains("required_peers")) communication.erase("required");
-        if (!group.agreements.empty()) communication["agreements"] = group.document().at("agreements");
+        if (!group.agreements.empty()) communication["agreements"] = graph_json(group).at("agreements");
     }
     return { { "interface", interface.document() },
              { "bindings", frame.bindings }, { "constants", frame.constants }, { "tensors", std::move(tensors) },

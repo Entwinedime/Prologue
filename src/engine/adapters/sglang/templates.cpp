@@ -1,4 +1,5 @@
 #include "adapters/sglang/templates.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -219,19 +220,22 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         const auto & communication = observed.communication;
         if (observed.info.role == "expert_compute" || (communication && (communication->operation == "dispatch" || communication->operation == "combine"))) {
             const auto & owner = graph.scopes.at(observed.info.parent.value()).info;
-            observed.info.bindings["local_implementation"] = owner.bindings.at("local_implementation");
+            auto bindings = *observed.info.bindings;
+            bindings["local_implementation"] = owner.bindings->at("local_implementation");
+            observed.info.bindings = std::make_shared<const nlohmann::json>(std::move(bindings));
         }
     }
 
     for (std::size_t scope = 0; scope < graph.scopes.size(); ++scope) {
         declare_payload_agreements(graph.scopes[scope]);
         auto & info = graph.scopes[scope].info;
-        auto bindings = std::move(info.bindings);
+        const auto original_bindings = std::move(info.bindings);
+        const auto & bindings = *original_bindings;
 
         // Entry selection is separate from per-worker model and collective bindings.
-        info.bindings = nlohmann::json::object();
+        auto worker_bindings = nlohmann::json::object();
         for (const auto name : { "weights", "collective_group", "local_implementation", "required_peers" }) {
-            if (bindings.contains(name)) info.bindings[name] = std::move(bindings.at(name));
+            if (bindings.contains(name)) worker_bindings[name] = bindings.at(name);
         }
 
         if (info.role == "kv_transfer") {
@@ -246,9 +250,11 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
                 if (peers.size() != 1) throw std::invalid_argument("native transport service requires one destination pool");
                 auto & ordered = transfer_peers[info.parent.value()];
                 const auto position = ordered.try_emplace(*peers.begin(), ordered.size()).first->second;
-                info.bindings["state_input"] = std::string(graph.scopes[scope].kv_accesses.empty() ? "slot/" : "kv/") + std::to_string(position);
+                worker_bindings["state_input"] = std::string(graph.scopes[scope].kv_accesses.empty() ? "slot/" : "kv/") + std::to_string(position);
             }
         }
+
+        info.bindings = std::make_shared<const nlohmann::json>(std::move(worker_bindings));
 
         // Native selection can run between PD caller segments while remaining an independently submitted action.
         const bool action = info.role == "segment" || bindings.value("action", false) || (info.parent == 0 && info.role != "invocation");

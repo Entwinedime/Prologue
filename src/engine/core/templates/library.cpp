@@ -1,4 +1,5 @@
 #include "core/contracts/json_io.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/templates/library.hpp"
 
 #include <map>
@@ -64,7 +65,7 @@ TemplateGuard TemplateGuard::read(const nlohmann::json & source) {
 StateBindings StateBindings::read(const nlohmann::json & source) {
     StateBindings result;
     for (const auto & value : source.at("kv"))
-        result.kv.push_back({ value.at("pool").get<std::string>(), static_cast<std::int64_t>(index(value.at("layer"))), KvSlice::read(value.at("slice")) });
+        result.kv.push_back({ value.at("pool").get<std::string>(), static_cast<std::int64_t>(index(value.at("layer"))), read_kv_slice(value.at("slice")) });
     result.slots = source.at("slots").get<std::vector<std::string>>();
     return result;
 }
@@ -72,7 +73,7 @@ StateBindings StateBindings::read(const nlohmann::json & source) {
 nlohmann::json StateBindings::document() const {
     nlohmann::json result{{ "kv", nlohmann::json::array() }, { "slots", slots }};
     for (const auto & value : kv)
-        result["kv"].push_back({{ "pool", value.pool }, { "layer", value.layer }, { "slice", value.slice.document() }});
+        result["kv"].push_back({{ "pool", value.pool }, { "layer", value.layer }, { "slice", graph_json(value.slice) }});
     return result;
 }
 
@@ -95,7 +96,7 @@ nlohmann::json TemplatePort::operand(const std::map<std::string, Expression> & a
         { "direction", direction_name(direction) },
         {       "use",        port_use_name(use) },
         {  "relation",   relation_name(relation) },
-        {    "tensor", tensor ? tensor->document(arguments) : nlohmann::json(nullptr) }
+        {    "tensor", tensor ? graph_json(*tensor, arguments) : nlohmann::json(nullptr) }
     };
 }
 
@@ -123,7 +124,7 @@ TemplateInterface TemplateInterface::read(const nlohmann::json & source) {
                               source.at("ports"),
                               {} };
     for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>())
-        result.resources.push_back(ResourceClass::read(resource));
+        result.resources.push_back(read_resource_class(resource));
     for (const auto & relation : source.at("causality")) result.causality.emplace_back(index(relation.at(0)), index(relation.at(1)));
     return result;
 }
@@ -141,7 +142,7 @@ nlohmann::json TemplateInterface::document() const {
         {      "causality",               causality },
         {      "resources", nlohmann::json::array() }
     };
-    for (const auto & resource : resources) result["resources"].push_back(resource.document());
+    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
     return result;
 }
 
@@ -163,17 +164,17 @@ TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
                                          access.value("publication", std::string{}) });
     for (const auto & access : source.at("kv_accesses").get_ref<const nlohmann::json::array_t &>())
         result.kv_accesses.push_back({ state_access(access.at("access").get<std::string>()),
-                                       TokenRangeRule::read(access.at("rule")),
+                                       read_token_range_rule(access.at("rule")),
                                        TemplateReference::read(access.at("start")),
                                        TemplateReference::read(access.at("finish")) });
     for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>())
-        result.resources.push_back(ResourceClass::read(resource));
+        result.resources.push_back(read_resource_class(resource));
 
     for (const auto & piece : source.at("work").get_ref<const nlohmann::json::array_t &>())
         result.work.push_back({ index(piece.at("resource")),
                                 work_kind(piece.at("kind").get<std::string>()),
                                 TemplateReference::read(piece.at("start")),
-                                TemplateReference::read(piece.at("finish")), TensorCopy::read(piece) });
+                                TemplateReference::read(piece.at("finish")), read_tensor_copy(piece) });
     for (const auto & edge : source.at("edges").get_ref<const nlohmann::json::array_t &>())
         result.edges.push_back(
             { TemplateReference::read(edge.at("source")), TemplateReference::read(edge.at("target")), relation_kind(edge.at("kind").get<std::string>()) });
@@ -186,13 +187,13 @@ TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
             const auto & wait = port.at("wait");
             boundary.wait = StreamWait<TemplateReference>{ index(wait.at("resource")), TemplateReference::read(wait.at("begin")) };
         }
-        if (!port.at("tensor").is_null()) boundary.tensor = TensorRule::read(port.at("tensor"));
+        if (!port.at("tensor").is_null()) boundary.tensor = read_tensor_rule(port.at("tensor"));
         if (port.contains("rendezvous")) boundary.rendezvous = TemplateReference::read(port.at("rendezvous"));
         result.ports.push_back(std::move(boundary));
     }
     for (const auto & child : source.at("children").get_ref<const nlohmann::json::array_t &>()) {
         TemplateCall call{ TemplateInterface::read(child.at("contract")), {}, {} };
-        if (child.contains("row_call")) call.row = std::make_shared<RowCall>(RowCall::read(child.at("row_call")));
+        if (child.contains("row_call")) call.row = std::make_shared<RowCall>(read_row_call(child.at("row_call")));
         const auto & arguments = child.at("arguments").get_ref<const nlohmann::json::object_t &>();
         for (const auto & [name, expression] : arguments) call.arguments.emplace(name, Expression::read(expression));
         for (const auto & imported : child.at("imports").get_ref<const nlohmann::json::array_t &>()) call.imports.push_back(TemplateReference::read(imported));
@@ -233,11 +234,11 @@ nlohmann::json TemplateDefinition::document() const {
     for (const auto & access : kv_accesses)
         result["kv_accesses"].push_back({
             { "access", state_access_name(access.access) },
-            {   "rule",           access.rule.document() },
+            {   "rule",           graph_json(access.rule) },
             {  "start",          access.start.document() },
             { "finish",         access.finish.document() }
         });
-    for (const auto & resource : resources) result["resources"].push_back(resource.document());
+    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
     for (const auto & piece : work) {
         result["work"].push_back({
             { "resource",          piece.resource },
@@ -246,7 +247,7 @@ nlohmann::json TemplateDefinition::document() const {
             {   "finish", piece.finish.document() }
         });
 
-        if (piece.copy) result["work"].back()["copy"] = piece.copy->document();
+        if (piece.copy) result["work"].back()["copy"] = graph_json(*piece.copy);
     }
     for (const auto & edge : edges)
         result["edges"].push_back({
@@ -266,7 +267,7 @@ nlohmann::json TemplateDefinition::document() const {
             { "arguments",      std::move(arguments) },
             {   "imports",   std::move(imports_json) }
         });
-        if (child.row) result["children"].back()["row_call"] = child.row->document();
+        if (child.row) result["children"].back()["row_call"] = graph_json(*child.row);
     }
     return result;
 }
@@ -284,7 +285,7 @@ TemplateFrame read_frame(const nlohmann::json & source, const std::map<std::size
 
     result.definition = found->second;
     result.guard = TemplateGuard::read(source.at("guard"));
-    if (source.contains("communication")) result.communication = CommunicationGroup::read(source.at("communication"));
+    if (source.contains("communication")) result.communication = read_communication_group(source.at("communication"));
     result.site = source.at("site").get<std::string>();
     result.bindings = source.at("bindings");
     result.constants = read_parameters(source.at("constants"));
@@ -337,7 +338,7 @@ nlohmann::json TemplateFrame::local_document() const {
     };
     for (const auto & tensor : tensors) result["tensors"].push_back(tensor ? tensor->document() : nlohmann::json(nullptr));
     if (!allocations.empty()) result["allocations"] = allocations;
-    if (communication) result["communication"] = communication->document();
+    if (communication) result["communication"] = graph_json(*communication);
     return result;
 }
 
@@ -363,7 +364,7 @@ TemplateLibrary TemplateLibrary::decode(JsonValue source, const nlohmann::json *
     const auto header = published_header ? JsonValue(*published_header) : source;
     result.domain = header.at("domain").materialize();
     result.local_domain = header.at("local_domain").materialize();
-    for (const auto & resource : header.at("resources").array()) result.resources.push_back(Resource::read(resource.materialize()));
+    for (const auto & resource : header.at("resources").array()) result.resources.push_back(read_resource(resource.materialize()));
 
     std::map<std::size_t, std::size_t> definitions;
     for (const auto & definition : source.at("definitions").array()) {
@@ -402,7 +403,7 @@ nlohmann::json TemplateLibrary::document() const {
         { "definitions", nlohmann::json::array() },
         {     "entries", nlohmann::json::array() }
     };
-    for (const auto & resource : resources) result["resources"].push_back(resource.document());
+    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
     for (const auto & definition : definitions) result["definitions"].push_back(definition->document());
     for (const auto & local : implementations)
         result["implementations"].push_back({ { "contract", local.contract }, { "definition", local.definition }, { "guard", local.guard.document() } });

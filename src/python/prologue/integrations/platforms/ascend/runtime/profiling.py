@@ -7,11 +7,12 @@ import os
 import re
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from fractions import Fraction
+from dataclasses import asdict, dataclass
 from inspect import signature
-from math import ceil
 from pathlib import Path
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 from typing import Any
@@ -20,6 +21,7 @@ import torch
 import torch_npu
 
 from prologue.common.io import read_jsonl, write_json
+from prologue.integrations.platforms.ascend.clock import HostClockCalibration, HostClockSample
 from prologue.integrations.platforms.ascend.placement import WorkerPlacement, read_cpu_list
 
 
@@ -150,35 +152,134 @@ class AscendSpecializations:
         return self.loads
 
 
-class AscendRuntimeTiming:
-    def __init__(self):
+class NativeBridge:
+    def __init__(self) -> None:
         bridge = ctypes.PyDLL(None)
-        self.start = native_function(bridge, "prologue_runtime_timing_start", None)
-        self.stop = native_function(
+        self.timing_start = native_function(bridge, "prologue_runtime_timing_start", ctypes.c_int)
+        self.timing_stop = native_function(
             bridge, "prologue_runtime_timing_stop", ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p,
         )
+        self.host_clock = native_function(
+            bridge, "prologue_sample_host_clock", ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+        )
+        self.runtime_enabled = native_function(bridge, "prologue_set_runtime_enabled", ctypes.c_int, ctypes.c_int)
+        self.host_sample = native_function(
+            bridge, "prologue_sample_host", ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+        )
+        self.service_scope = native_function(bridge, "prologue_set_service_scope", ctypes.c_int64, ctypes.c_int64)
 
-    def finish(self, path, marks):
-        if self.stop(os.fsencode(path), os.fsencode(marks)):
-            raise RuntimeError("cannot publish native runtime timing evidence")
+    def enable_structure(self, enabled: int) -> None:
+        if self.runtime_enabled(enabled):
+            raise RuntimeError("native runtime structure recording failed")
+
+    def sample_host_clock(self) -> HostClockSample:
+        values = (ctypes.c_uint64 * 3)()
+        if self.host_clock(values):
+            raise RuntimeError("cannot sample the native host clock")
+        return HostClockSample(*values)
+
+
+class ClockCheckpoints:
+    def __init__(self, host: Callable[[], HostClockSample], device: Callable[[], dict] | None = None) -> None:
+        self.host = host
+        self.device = device
+        self.host_samples: list[HostClockSample] = []
+        self.device_samples: list[dict] = []
+        self.done = threading.Event()
+        self.error: Exception | None = None
+
+    def sample(self) -> None:
+        self.host_samples.append(self.host())
+        if self.device is not None:
+            self.device_samples.append(self.device())
+
+    def run(self) -> None:
+        try:
+            while not self.done.wait(2.0):
+                self.sample()
+        except Exception as error:
+            self.error = error
+
+    def start(self) -> None:
+        self.sample()
+        self.thread = threading.Thread(target=self.run, name="prologue-clock", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.done.set()
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+        self.sample()
+
+    def document(self) -> dict:
+        calibration = HostClockCalibration(self.host_samples)
+        return {
+            "host_clock": [asdict(sample) for sample in self.host_samples],
+            "host_calibration": calibration.diagnostics(),
+            "device_clock": self.device_samples,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class QueueMark:
+    thread: int
+    correlation: int
+    name: str
+    coordinate: int
+    enqueue: bool
+    start: bool
+
+
+@dataclass(frozen=True, slots=True)
+class QueueInterval:
+    thread: int
+    name: str
+    begin: int
+    finish: int
+
+
+def pair_queue_marks(marks: Iterable[QueueMark]) -> tuple[dict[int, QueueInterval], dict[int, QueueInterval]]:
+    starts: dict[tuple[bool, int, str], int] = {}
+    enqueues: dict[int, QueueInterval] = {}
+    dequeues: dict[int, QueueInterval] = {}
+
+    # SDK pairing consumes the latest start for each direction, thread and name, then clears older starts.
+    for mark in sorted(marks, key=lambda item: item.coordinate):
+        key = mark.enqueue, mark.thread, mark.name
+        if mark.start:
+            starts[key] = mark.coordinate
+        elif (begin := starts.pop(key, None)) is not None:
+            intervals = enqueues if mark.enqueue else dequeues
+            if mark.correlation in intervals:
+                raise ValueError("host queue evidence repeats a native correlation")
+            intervals[mark.correlation] = QueueInterval(mark.thread, mark.name, begin, mark.coordinate)
+    return enqueues, dequeues
+
+
+def decode_queue_marks(profile: Path) -> tuple[bool, list[QueueMark]]:
+    from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
+    from torch_npu.profiler.analysis.prof_bean._op_mark_bean import OpMarkEnum
+    from torch_npu.profiler.analysis.prof_common_func._file_tag import FileTag
+    from torch_npu.profiler.analysis.prof_parse._fwk_file_parser import FwkFileParser
+
+    configuration = ProfilerConfig()
+    configuration.load_info(str(profile))
+    marks = [
+        QueueMark(bean.tid, bean.corr_id, bean.origin_name, bean._constant_data[OpMarkEnum.TIME_NS.value],
+                  bean.is_enqueue, bean.is_enqueue_start or bean.is_dequeue_start)
+        for bean in FwkFileParser(str(profile)).get_file_data_by_tag(FileTag.OP_MARK)
+    ]
+    return configuration._syscnt_enable, marks
 
 
 class AscendHostProfile:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.started = False
         self.specializations = AscendSpecializations()
         self.activity = AscendThreadActivity()
-        self.runtime = AscendRuntimeTiming()
-        self.host_clock = native_function(
-            ctypes.PyDLL(None), "prologue_sample_host_clock", None,
-            ctypes.POINTER(ctypes.c_uint64),
-        )
-
-    def clock_sample(self):
-        values = (ctypes.c_uint64 * 3)()
-        self.host_clock(values)
-        return list(values)
+        self.bridge = NativeBridge()
+        self.checkpoints = ClockCheckpoints(self.bridge.sample_host_clock)
 
     def start(self) -> None:
         from torch.autograd import _enable_record_function
@@ -188,99 +289,147 @@ class AscendHostProfile:
             activities=[profiler.ProfilerActivity.CPU],
             on_trace_ready=profiler.tensorboard_trace_handler(str(self.directory / "host-profile"), analyse_flag=False),
         )
-        self.begin_clock = self.clock_sample()
-        self.runtime.start()
-        self.profiler.start()
+        with ExitStack() as cleanup:
+            self.checkpoints.start()
+            cleanup.callback(self.checkpoints.stop)
+            if self.bridge.timing_start():
+                raise RuntimeError("cannot start native host timing")
+            cleanup.callback(self.stop_runtime)
+            self.profiler.start()
+            cleanup.callback(self.profiler.stop)
 
-        # The SDK still emits queue marks with ATen range callbacks disabled.
-        _enable_record_function(False)
-        self.activity.start()
-        self.specializations.start()
-        self.started = True
+            # Queue marks originate in the native worker even with ATen range callbacks disabled.
+            _enable_record_function(False)
+            cleanup.callback(_enable_record_function, True)
+            self.activity.start()
+            cleanup.callback(self.activity.finish, self.directory / "thread-activity.jsonl")
+            self.specializations.start()
+            cleanup.callback(self.specializations.finish)
+            self.cleanup = cleanup.pop_all()
+
+    def stop_runtime(self) -> None:
+        if self.bridge.timing_stop(os.fsencode(self.directory / "runtime-timing.jsonl"),
+                                   os.fsencode(self.directory / "queue-mark-spans.jsonl")):
+            raise RuntimeError("cannot publish native runtime timing evidence")
 
     def finish(self) -> dict:
-        from torch.autograd import _enable_record_function
-
-        specializations = self.specializations.finish()
-        runtime = self.directory / "runtime-timing.jsonl"
-        activity = self.directory / "thread-activity.jsonl"
-        marks = self.directory / "queue-mark-spans.jsonl"
-        with ExitStack() as cleanup:
-            cleanup.callback(_enable_record_function, True)
-            cleanup.callback(self.runtime.finish, runtime, marks)
-            cleanup.callback(self.activity.finish, activity)
-            self.profiler.stop()
-
+        self.cleanup.close()
+        clocks = self.directory / "host-clock.json"
+        write_json(clocks, self.checkpoints.document(), replace=False)
         profile, = (self.directory / "host-profile").glob("*_ascend_pt")
         queues = self.directory / "host-queues.json"
-        measured = self.queue_intervals(profile, (self.begin_clock, self.clock_sample()), marks)
+        marks = self.directory / "queue-mark-spans.jsonl"
+        measured = self.queue_intervals(profile, self.checkpoints.host_samples, marks)
         write_json(queues, measured, replace=False)
         return {
-            "profile": str(profile.relative_to(self.directory)), "queues": queues.name,
-            "activity": activity.name, "runtime": runtime.name, "queue_marks": marks.name,
-            "specialization_loads": specializations,
+            "profile": str(profile.relative_to(self.directory)), "queues": queues.name, "clocks": clocks.name,
+            "activity": "thread-activity.jsonl", "runtime": "runtime-timing.jsonl", "queue_marks": marks.name,
+            "specialization_loads": self.specializations.loads,
         }
 
     @staticmethod
-    def recorder_intervals(marks, configuration, clock_samples):
-        scale, upper = Fraction(1), 0
-        if configuration._syscnt_enable:
-            scale = Fraction(1000) / Fraction(str(configuration._freq))
-            lower = max(begin - counter * scale for counter, begin, _ in clock_samples)
-            upper = min(end - counter * scale for counter, _, end in clock_samples)
-            if lower > upper:
-                raise ValueError("queue recorder spans have no common RAW clock calibration")
+    def queue_intervals(profile: Path, samples: list[HostClockSample], mark_path: Path) -> dict:
+        counter_enabled, raw_marks = decode_queue_marks(profile)
+        enqueues, dequeues = pair_queue_marks(raw_marks)
+        marks = read_jsonl(mark_path)
+        clock = HostClockCalibration(samples)
+        if counter_enabled:
+            timestamp = clock.timestamp
+            radius = max((sample.end_raw_ns - sample.begin_raw_ns + 1) // 2 for sample in samples)
+            correction = [-radius, radius]
+        else:
+            # This SDK's GetClockTime fallback is CLOCK_MONOTONIC_RAW in integer nanoseconds.
+            lower = samples[0].begin_raw_ns - (samples[1].begin_raw_ns - samples[0].begin_raw_ns)
+            upper = samples[-1].end_raw_ns + (samples[-1].end_raw_ns - samples[-2].end_raw_ns)
+            if any(not lower <= mark.coordinate <= upper for mark in raw_marks):
+                raise ValueError("SDK host timestamps are outside the sampled monotonic RAW clock")
+            timestamp = int
+            correction = [0, 0]
+        del raw_marks
 
-        # The latest possible start excludes only time known to belong to the recorder.
-        spans = [(thread, ceil(counter * scale + upper), end) for thread, counter, end in marks]
-        return [span for span in spans if span[1] < span[2]]
-
-    @classmethod
-    def queue_intervals(cls, profile: Path, clock_samples, mark_path) -> dict:
-        from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
-        from torch_npu.profiler.analysis.prof_parse._fwk_file_parser import FwkFileParser
-
-        configuration = ProfilerConfig()
-        configuration.load_info(str(profile))
-        enqueues, dequeues = FwkFileParser(str(profile)).get_task_queue_data()
-
-        # Queue records use the SDK startup counter pair. Bound its common offset with independent RAW readings.
-        corrections = []
-        for counter, begin, end in clock_samples:
-            sdk_ns = configuration.get_timestamp_from_syscnt(counter)
-            corrections.append((begin - sdk_ns, end - sdk_ns))
-
-        lower = max(begin for begin, _ in corrections)
-        upper = min(end for _, end in corrections)
-        if lower > upper:
-            raise ValueError("CPU queue timestamps have no common host clock calibration")
-
-        offset_ns = configuration.get_local_time(0) - (lower + upper) // 2
-
-        def interval(record):
-            begin_ns = record.ts - offset_ns
-            return [record.tid, begin_ns, begin_ns + record.dur]
-
-        produced = {record.corr_id: record for record in enqueues}
-        consumed = {record.corr_id: record for record in dequeues}
-        if len(produced) != len(enqueues) or len(consumed) != len(dequeues):
-            raise ValueError("host queue evidence repeats a native correlation")
-
-        marks = list(read_jsonl(mark_path))
-        if len(marks) < 2 * (len(produced) + len(consumed)):
+        expected = Counter(
+            (interval.thread, endpoint)
+            for intervals in (enqueues, dequeues)
+            for interval in intervals.values()
+            for endpoint in (interval.begin, interval.finish)
+        )
+        recorder = []
+        for thread, start, end in marks:
+            key = thread, start
+            if (remaining := expected.get(key, 0)) == 1:
+                del expected[key]
+            elif remaining:
+                expected[key] = remaining - 1
+            if counter_enabled:
+                _, begin = clock.bounds(start)
+            else:
+                begin = start
+                if not lower <= begin <= end <= upper:
+                    raise ValueError("SDK recorder timestamps are outside the sampled monotonic RAW clock")
+            if begin < end:
+                recorder.append((thread, begin, end))
+        if expected:
             raise ValueError("host queue evidence is missing recorder boundaries")
+
+        def interval(item: QueueInterval) -> list[int]:
+            return [item.thread, timestamp(item.begin), timestamp(item.finish)]
 
         return {
             "clock": "monotonic_raw_ns",
-            "clock_samples": clock_samples,
-            "raw_correction_ns": [lower, upper],
-            "unpaired": len(produced.keys() ^ consumed.keys()),
-            "observer_intervals": cls.recorder_intervals(marks, configuration, clock_samples),
+            "sdk_clock": "counter" if counter_enabled else "monotonic_raw_ns",
+            "clock_samples": [asdict(sample) for sample in samples],
+            "clock_calibration": clock.diagnostics() if counter_enabled else None,
+            "raw_correction_ns": correction,
+            "unpaired": len(enqueues.keys() ^ dequeues.keys()),
+            "observer_intervals": recorder,
             "commands": [
-                [command.origin_name, interval(produced[key]), interval(command)]
-                for key, command in consumed.items() if key in produced
+                [command.name, interval(enqueues[key]), interval(command)]
+                for key, command in dequeues.items() if key in enqueues
             ],
         }
+
+
+class AscendLightweightProfile:
+    """Collect NPU task timing and clock references with the native structure recorder disabled."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.bridge = NativeBridge()
+        device = torch_npu.npu.current_device()
+        self.checkpoints = ClockCheckpoints(self.bridge.sample_host_clock, lambda: AscendMarkers.sample_clock(device))
+
+    def start(self) -> None:
+        from torch_npu import profiler
+
+        self.bridge.enable_structure(0)
+        self.profiler = profiler.profile(
+            activities=[profiler.ProfilerActivity.NPU],
+            experimental_config=profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level0, aic_metrics=profiler.AiCMetrics.AiCoreNone,
+            ),
+            on_trace_ready=profiler.tensorboard_trace_handler(
+                str(self.directory / "device-profile"), analyse_flag=False,
+            ),
+        )
+        self.checkpoints.start()
+        try:
+            self.profiler.start()
+        except Exception:
+            self.checkpoints.stop()
+            raise
+
+    def finish(self) -> dict[str, str]:
+        try:
+            torch_npu.npu.synchronize()
+        finally:
+            try:
+                self.profiler.stop()
+            finally:
+                self.checkpoints.stop()
+        profile, = (self.directory / "device-profile").glob("*_ascend_pt")
+        clock = self.directory / "clocks.json"
+        write_json(clock, self.checkpoints.document(), replace=False)
+        return {"profile": str(profile.relative_to(self.directory)), "clocks": clock.name}
 
 
 class AscendMarkers:
@@ -321,14 +470,11 @@ class AscendMarkers:
         self.activity = None
         self.specializations = AscendSpecializations() if detailed_timing else None
 
-        bridge = ctypes.CDLL(None)
-        self.enable_native = native_function(bridge, "prologue_set_runtime_enabled", None, ctypes.c_int)
+        bridge = NativeBridge()
+        self.enable_native = bridge.enable_structure
         self.enable_native(0)
-
-        # These bounded CPU-only helpers must not release the GIL just to read a clock or exchange a thread-local value.
-        bridge = ctypes.PyDLL(None)
-        self.host_sample = native_function(bridge, "prologue_sample_host", None, ctypes.POINTER(ctypes.c_uint64))
-        self.native_service = native_function(bridge, "prologue_set_service_scope", ctypes.c_int64, ctypes.c_int64)
+        self.host_sample = bridge.host_sample
+        self.native_service = bridge.service_scope
 
     @contextmanager
     def window(self, activity=None):
@@ -387,7 +533,8 @@ class AscendMarkers:
 
     def timestamp(self, record, side):
         sample = (ctypes.c_uint64 * 2)()
-        self.host_sample(sample)
+        if self.host_sample(sample):
+            raise RuntimeError("cannot sample native marker time")
         record[f"{side}_counter"], record[f"{side}_raw_ns"] = sample
 
     def host_observation(self):

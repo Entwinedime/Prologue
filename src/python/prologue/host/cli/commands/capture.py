@@ -19,7 +19,8 @@ def register(group):
                               ("service-reference", "record structure and same-run CPU activity"),
                               ("latency-only", "record scheduler latency without profiling"),
                               ("batch-timing", "record native scheduler call boundaries for timing diagnosis"),
-                              ("host-timing", "measure CPU work and queue cuts")):
+                              ("host-timing", "measure CPU work and queue cuts"),
+                              ("performance-timing", "record scheduler and NPU-only device timing")):
         observation.add_argument("--" + flag, action="store_true", help=description)
 
     observation.add_argument("--attention-sites", type=Path, help="measure named decode modules")
@@ -37,6 +38,7 @@ def run(args):
     sites = read_json(args.attention_sites) if args.attention_sites else None
     launch.capture(options(CaptureOptions, args), attention_sites=sites, latency_only=args.latency_only,
                    batch_timing=args.batch_timing, host_timing=args.host_timing,
+                   performance_timing=args.performance_timing,
                    service_reference=args.service_reference).run()
 
 

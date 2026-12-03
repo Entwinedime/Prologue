@@ -47,6 +47,7 @@ class ServingObservation:
     latency_only: bool
     batch_timing: bool
     host_timing: bool
+    performance_timing: bool
     attention_sites: dict[str, list[str]] | None
 
     def document(self):
@@ -109,11 +110,36 @@ class NativeServingInstance:
 
     def timing_metrics(self):
         records = {str(rank): self.directory / "timing" / f"rank-{rank}" / "record.json" for rank in self.roles}
-        if self.options.host_timing or self.options.attention_sites:
-            kind = "host_samples" if self.options.host_timing else "attention_samples"
-            return {kind: {rank: str(path.relative_to(self.output)) for rank, path in records.items()}}
+        published = {}
+        if self.options.attention_sites:
+            return {"attention_samples": {rank: str(path.relative_to(self.output)) for rank, path in records.items()}}
+        if self.options.host_timing:
+            published["host_samples"] = {rank: str(path.relative_to(self.output)) for rank, path in records.items()}
+        if not self.options.latency_only:
+            phases = (phase for phase in self.delivery if phase == "capture" or phase.startswith("capture/"))
+            windows = []
+            for index, _ in enumerate(phases):
+                paths = [self.directory / f"request-timing-{index}-{rank}.json" for rank in self.roles]
+                measurements = [json.loads(path.read_text()) for path in paths]
+                windows.append(self.publish_latency(measurements, f"latency-window-{index}.json"))
+            published.update(latency=windows[0], latency_windows=windows)
+            return published
 
         measurements = [json.loads(path.read_text()) for path in records.values()]
+        published["latency"] = self.publish_latency(measurements, "latency.json")
+        if self.options.performance_timing:
+            published["performance_profiles"] = {
+                str(record["rank"]): {
+                    key: str((records[str(record["rank"])].parent / value).relative_to(self.output))
+                    for key, value in record["performance_profile"].items()
+                }
+                for record in measurements
+            }
+        if self.options.batch_timing:
+            published["batch_timing"] = {rank: str(record.relative_to(self.output)) for rank, record in records.items()}
+        return published
+
+    def publish_latency(self, measurements: list[dict], filename: str) -> str:
         requests = {request["id"]: {"id": request["id"]} for request in self.workload["requests"]}
         for record in measurements:
             for row in record["requests"]:
@@ -128,19 +154,16 @@ class NativeServingInstance:
         if any(row.keys() != required for row in requests.values()):
             raise ValueError("native request measurement did not join ingress, first token and final token")
         loads = [
-            {"rank": record["rank"], **event} for record in measurements for event in record["specialization_loads"]
+            {"rank": record["rank"], **event}
+            for record in measurements for event in record.get("specialization_loads", ())
         ]
-        path = self.directory / "latency.json"
+        path = self.directory / filename
         write_json(
             path,
             {"clock": "monotonic_raw_ns", "requests": list(requests.values()), "specialization_loads": loads},
             replace=False,
         )
-
-        published = {"latency": str(path.relative_to(self.output))}
-        if self.options.batch_timing:
-            published["batch_timing"] = {rank: str(record.relative_to(self.output)) for rank, record in records.items()}
-        return published
+        return str(path.relative_to(self.output))
 
     def observe(self, engine, capture, clock, barrier):
         windows = None
@@ -257,7 +280,10 @@ class NativeServingInstance:
         write_json(description, session)
         os.environ.update(rendezvous)
         os.environ["PROLOGUE_GRAPH_SESSION"] = str(description)
-        os.environ["PROLOGUE_NATIVE_RUNTIME_DIR"] = str(self.output / "runtime")
+        if self.options.latency_only:
+            os.environ.pop("PROLOGUE_NATIVE_RUNTIME_DIR", None)
+        else:
+            os.environ["PROLOGUE_NATIVE_RUNTIME_DIR"] = str(self.output / "runtime")
         os.environ["SGLANG_PLUGINS"] = "prologue"
 
         if self.ep > 1:
@@ -283,6 +309,7 @@ class NativeServingInstance:
                 metrics = self.timing_metrics()
             else:
                 selected, windows = self.observe(engine, capture, clock, barrier)
+                metrics.update(self.timing_metrics())
                 if self.local_shards:
                     metrics["profile_windows"] = windows
 
@@ -388,15 +415,17 @@ class NativeServingSession:
         resource_trace = mode == "resource-trace"
         service_reference = mode == "service-reference"
         host_timing = mode == "host-timing"
-        latency_only = mode == "latency-only" or host_timing or bool(attention_sites)
+        performance_timing = mode == "performance-timing"
+        latency_only = mode == "latency-only" or host_timing or performance_timing or bool(attention_sites)
         options = ServingObservation(
             observe_all_workers=serving.observe_all_workers or service_reference,
             local_shards=local_shards,
             resource_trace=resource_trace or service_reference,
             service_reference=service_reference,
             latency_only=latency_only,
-            batch_timing=batch_timing,
+            batch_timing=batch_timing or performance_timing,
             host_timing=host_timing,
+            performance_timing=performance_timing,
             attention_sites=attention_sites,
         )
 

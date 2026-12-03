@@ -334,24 +334,77 @@ def received_requests(messages):
             yield message
 
 
+class RequestTiming:
+    """Measure the same scheduler ingress and publication boundaries in every serving mode."""
+
+    def __init__(self, aliases: dict[str, str]) -> None:
+        self.aliases = aliases
+        self.reset()
+
+    def reset(self) -> None:
+        self.requests = {native: {"id": identity} for native, identity in self.aliases.items()}
+
+    def document(self) -> list[dict]:
+        return [row for row in self.requests.values() if len(row) > 1]
+
+    def install(self) -> None:
+        HookTable.around(symbols().pull_raw_reqs, self.receive)
+        HookTable.around(symbols().sender_wrapper_send_output, self.publish)
+
+    def receive(self, original, receiver):
+        messages = original(receiver)
+        if not messages or receiver.ps.pp_rank != 0:
+            return messages
+        received_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        for request in received_requests(messages):
+            if request.rid in self.requests:
+                self.requests[request.rid].setdefault("ingress_raw_ns", received_ns)
+        return messages
+
+    def publish(self, original, sender, output, *args, **kwargs):
+        BatchTokenIDOutput = resolve(symbols().batch_token_id_output)
+
+        result = original(sender, output, *args, **kwargs)
+        if sender.socket is None or not isinstance(output, BatchTokenIDOutput) or not output.rids:
+            return result
+
+        # Only the actual sending worker has a socket. Record before any serialization of measurements.
+        published_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        for rid, count, finished in zip(output.rids, output.completion_tokens, output.finished_reasons, strict=True):
+            if rid not in self.requests or count <= 0:
+                continue
+            row = self.requests[rid]
+
+            if "output_tokens" in row:
+                raise ValueError(f"invalid native token publication for {rid}")
+            row.setdefault("first_publication_raw_ns", published_ns)
+            if finished is not None:
+                row.update(last_publication_raw_ns=published_ns, output_tokens=count)
+
+        return result
+
+
 class NativeTiming:
-    def __init__(self, description, *, host_profile=None, specializations=None, attention=None):
+    def __init__(
+        self, description, *, host_profile=None, specializations=None, attention=None, lightweight_profile=None,
+    ):
         self.directory = Path(description["instance_directory"]) / "timing"
         self.rank_offset = description["rank_offset"]
         self.pipeline_stages = description["pp_size"]
         self.window = ObservationWindow(Path(description["output"]), description)
         self.content = NativeContent(description)
         self.host = None
+        self.lightweight_profile = lightweight_profile
         self.attention = attention(self.window, description) if attention else None
         self.batch_timing = BatchTiming(self.window, self.content.aliases) if description["batch_timing"] else None
         self.routing = None
+        self.requests = RequestTiming(self.content.aliases) if self.attention is None else None
 
         if host_profile is not None:
             self.host = NativeHostSamples(self.content.aliases, description, host_profile)
             self.content.auxiliary = self.host.auxiliary
         elif self.attention is None:
             self.specializations = specializations
-            self.requests = {native: {"id": identity} for native, identity in self.content.aliases.items()}
 
         if "ep" in description["serving_input"]["configuration"]:
             auxiliary = nullcontext if self.host is None else self.host.auxiliary
@@ -391,38 +444,6 @@ class NativeTiming:
             self.host.enabled = True
         return original(scheduler, request)
 
-    def receive(self, original, receiver):
-        messages = original(receiver)
-        if not messages or receiver.ps.pp_rank != 0:
-            return messages
-        received_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        for request in received_requests(messages):
-            if request.rid in self.requests:
-                self.requests[request.rid].setdefault("ingress_raw_ns", received_ns)
-        return messages
-
-    def publish(self, original, sender, output, *args, **kwargs):
-        BatchTokenIDOutput = resolve(symbols().batch_token_id_output)
-
-        result = original(sender, output, *args, **kwargs)
-        if sender.socket is None or not isinstance(output, BatchTokenIDOutput) or not output.rids:
-            return result
-
-        # Only the actual sending worker has a socket. Record before any serialization of measurements.
-        published_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        for rid, count, finished in zip(output.rids, output.completion_tokens, output.finished_reasons, strict=True):
-            if rid not in self.requests or count <= 0:
-                continue
-            row = self.requests[rid]
-
-            if "output_tokens" in row:
-                raise ValueError(f"invalid native token publication for {rid}")
-            row.setdefault("first_publication_raw_ns", published_ns)
-            if finished is not None:
-                row.update(last_publication_raw_ns=published_ns, output_tokens=count)
-
-        return result
-
     def flush(self, original, scheduler, empty_cache=True):
         result = original(scheduler, empty_cache=False)
         if not result or not self.window.drained:
@@ -436,13 +457,21 @@ class NativeTiming:
                 self.host.start(scheduler, rank, directory)
             elif self.attention is None:
                 self.specializations.start()
+                if self.lightweight_profile is not None:
+                    self.performance = self.lightweight_profile(directory)
+                    self.performance.start()
         elif self.window.phase == "source":
             probe = self.host or self.attention
             if probe is not None:
                 record = probe.document()
+                if self.host is not None:
+                    record["requests"] = self.requests.document()
+                    record["specialization_loads"] = record["timing"]["specialization_loads"]
             else:
-                requests = [row for row in self.requests.values() if len(row) > 1]
+                requests = self.requests.document()
                 record = {"requests": requests, "specialization_loads": self.specializations.finish()}
+                if self.lightweight_profile is not None:
+                    record["performance_profile"] = self.performance.finish()
                 if self.batch_timing is not None:
                     record["batch_timing"] = self.batch_timing.document()
 
@@ -468,9 +497,8 @@ class NativeTiming:
             self.host.install(device_api)
         elif self.attention is not None:
             self.attention.install()
-        else:
-            HookTable.around(symbols().pull_raw_reqs, self.receive)
-            HookTable.around(symbols().sender_wrapper_send_output, self.publish)
+        if self.requests is not None:
+            self.requests.install()
 
         self.content.install()
         if self.batch_timing is not None:

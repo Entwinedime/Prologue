@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
-from decimal import Decimal
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,12 +13,16 @@ from prologue.common.io import write_json
 from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace, DeviceTask
 from prologue.integrations.platforms.ascend.runtime.sampling import AscendExport
 from prologue.integrations.platforms.ascend.trace_store import (
+    ApiInterval,
     DeviceTaskIntervals,
-    HostCounter,
     Interval,
+    NativeInterval,
+    SdkTask,
+    SdkTrace,
     ThreadIntervals,
     queue_marker,
-    sdk_rows,
+    read_host_counter,
+    read_sdk_trace,
     task_flips,
 )
 
@@ -44,21 +47,21 @@ def span_references(result):
                 yield access["finish"]
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class NativeStreamCall:
-    api: Interval
+    api: ApiInterval
     stream: int
     scope: int
-    native: Interval
-    completion: Interval | None = None
+    native: NativeInterval
+    completion: NativeInterval | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamCommand:
     source: DeviceTask | NativeStreamCall
     begin: int
     end: int
-    post: Interval | None = None
+    post: NativeInterval | None = None
 
     @property
     def stream(self) -> int:
@@ -70,7 +73,7 @@ class CommandPositions:
 
     def __init__(self, trace: AscendTrace, tasks: list[DeviceTask]) -> None:
         bounds = [(api.end, api.begin, index) for index, task in enumerate(tasks)
-                  if (api := trace.apis.get(task.record["args"]["connection_id"])) is not None]
+                  if (api := trace.apis.get(task.record.connection_id)) is not None]
 
         # CPU API boundaries constrain insertion, while the stored indices retain native device order.
         endings = sorted((end, index + 1) for end, _, index in bounds)
@@ -115,24 +118,24 @@ class StreamCommands:
         covered = {}
 
         for native in trace.runtime:
-            name = native.record["api"]
-            copy = name == "aclrtMemcpyAsync" and native.record["bytes"] > 0
+            name = native.record.api
+            copy = name == "aclrtMemcpyAsync" and native.record.bytes > 0
             if name not in trace.stream_waits and not copy:
                 continue
             if native.end <= trace.window.begin or trace.window.end <= native.begin:
                 continue
 
             api = trace.native_api(native)
-            connection = api.record["args"]["connection_id"]
+            connection = api.record.connection_id
 
             origin = trace.origin(api)
             owner = trace.owner(origin)
             if owner is None or owner in trace.closed_scopes or trace.excluded_ranges.enclosing(origin) is not None:
                 continue
-            if native.record["stream_status"] != 0:
+            if native.record.stream_status != 0:
                 raise ValueError("native stream operation has no observed stream identity")
 
-            call = NativeStreamCall(api, native.record["stream"], owner, native)
+            call = NativeStreamCall(api, native.record.stream, owner, native)
             self.native_calls.append(call)
             if copy:
                 tasks = trace.tasks.get(connection) or self.covering_group(call)
@@ -142,7 +145,7 @@ class StreamCommands:
                     covered[connection] = tasks
                     continue
 
-                call.completion = self.copy_completion(call)
+                self.native_calls[-1] = replace(call, completion=self.copy_completion(call))
                 self.effects[connection] = []
                 continue
 
@@ -152,7 +155,7 @@ class StreamCommands:
 
         streams: dict[int, list[DeviceTask]] = defaultdict(list)
         for task in trace.device_tasks:
-            if task.record["args"]["connection_id"] not in connections:
+            if task.record.connection_id not in connections:
                 streams[task.stream].append(task)
 
         for stream in sorted(streams.keys() | calls.keys()):
@@ -162,17 +165,17 @@ class StreamCommands:
             gaps: dict[int, list[NativeStreamCall]] = defaultdict(list)
 
             for call in calls[stream]:
-                observed = trace.tasks.get(call.api.record["args"]["connection_id"], [])
+                observed = trace.tasks.get(call.api.record.connection_id, [])
                 if observed:
                     task, = observed
-                    if task.stream != stream or task.record["args"]["Task Type"] != "EVENT_WAIT":
+                    if task.stream != stream or task.record.task_type != "EVENT_WAIT":
                         raise ValueError("stream wait differs from its SDK device task")
 
                     position = bisect_left(positions, task.begin)
                 else:
 
                     # A missing SDK task is a logical wait only when the native API submitted no physical queue work.
-                    if any(submission.record["tasks"] != 0 for submission in trace.queues.inside(call.native, stream)):
+                    if any(submission.record.tasks != 0 for submission in trace.queues.inside(call.native, stream)):
                         raise ValueError("unmatched stream wait has native queue submissions")
 
                     # Submission order bounds the missing command; concurrent commands cannot be guessed past.
@@ -192,8 +195,8 @@ class StreamCommands:
             ordered = []
             for position in range(len(tasks) + 1):
                 local = gaps[position]
-                if all(trace.tasks.get(call.api.record["args"]["connection_id"]) for call in local):
-                    local.sort(key=lambda call: trace.tasks[call.api.record["args"]["connection_id"]][0].begin)
+                if all(trace.tasks.get(call.api.record.connection_id) for call in local):
+                    local.sort(key=lambda call: trace.tasks[call.api.record.connection_id][0].begin)
                 else:
                     local.sort(key=lambda call: call.api.begin)
                     if any(left.api.end > right.api.begin for left, right in zip(local, local[1:], strict=False)):
@@ -212,24 +215,24 @@ class StreamCommands:
                 physical = (
                     [source]
                     if isinstance(source, DeviceTask)
-                    else trace.tasks.get(source.api.record["args"]["connection_id"], [])
+                    else trace.tasks.get(source.api.record.connection_id, [])
                 )
 
                 for task in physical:
                     self.physical[task.stream, task.begin] = command
                 if isinstance(source, NativeStreamCall):
-                    connection = source.api.record["args"]["connection_id"]
+                    connection = source.api.record.connection_id
                     self.stream_calls[connection] = command
                     self.effects[connection] = [command]
 
         for connection, tasks in covered.items():
             self.effects[connection] = [self.task(task) for task in tasks]
 
-    def copy_completion(self, source: NativeStreamCall) -> Interval:
+    def copy_completion(self, source: NativeStreamCall) -> NativeInterval:
         row = source.native.record
         copies = [call for call in self.trace.runtime_ranges.inside(source.native)
-                  if call.record["api"] in {"drvMemcpy", "halMemcpy"}
-                  and all(call.record[key] == row[key] for key in ("source", "destination", "bytes"))]
+                  if call.record.api in {"drvMemcpy", "halMemcpy"}
+                  and call.record.buffer_range == row.buffer_range]
         if not copies:
             raise ValueError(f"copy in scope {source.scope} "
                              "has neither correlated device work nor an observed synchronous transfer of its buffers")
@@ -245,7 +248,7 @@ class StreamCommands:
 
         groups = []
         for api in trace.api_ranges.overlapping(call.api):
-            tasks = trace.tasks.get(api.record["args"]["connection_id"], [])
+            tasks = trace.tasks.get(api.record.connection_id, [])
             if not tasks or not api.contains(call.api) or trace.owner(trace.origin(api)) != call.scope:
                 continue
 
@@ -261,21 +264,20 @@ class StreamCommands:
         # The same driver submissions observed through nested APIs represent one group, not extra work.
         return groups[0] if groups else []
 
-    def posting(self, command: StreamCommand) -> tuple[Interval, Interval]:
+    def posting(self, command: StreamCommand) -> tuple[ApiInterval, NativeInterval]:
         trace = self.trace
         source = command.source
         if isinstance(source, NativeStreamCall):
             api = source.api
             if command.post is None:
-                physical = trace.tasks.get(api.record["args"]["connection_id"])
+                physical = trace.tasks.get(api.record.connection_id)
 
                 # Elided waits retain their host condition with no physical queue service.
-                command.post = trace.queues.release(physical[0].record["args"]) if physical else source.native
+                command.post = trace.queues.release(physical[0].record) if physical else source.native
         else:
-            arguments = source.record["args"]
-            api = trace.apis[arguments["connection_id"]]
+            api = trace.apis[source.record.connection_id]
             if command.post is None:
-                command.post = trace.queues.release(arguments)
+                command.post = trace.queues.release(source.record)
 
         return api, command.post
 
@@ -285,7 +287,7 @@ class StreamCommands:
         for command in self.commands:
             source = command.source
             if isinstance(source, DeviceTask):
-                connection = source.record["args"]["connection_id"]
+                connection = source.record.connection_id
                 if source.service is not None or connection not in trace.apis or trace.outside_window(source):
                     continue
 
@@ -335,28 +337,27 @@ class StreamCommands:
 
         return result
 
-    def physical_record(self, command: StreamCommand) -> dict | None:
+    def physical_record(self, command: StreamCommand) -> SdkTask | None:
         source = command.source
         if isinstance(source, DeviceTask):
             return source.record
-        tasks = self.trace.tasks.get(source.api.record["args"]["connection_id"])
+        tasks = self.trace.tasks.get(source.api.record.connection_id)
         return tasks[0].record if tasks else None
 
     def evidence(self, resources: dict) -> list[dict]:
         records = []
         for call in self.native_calls:
-            connection = call.api.record["args"]["connection_id"]
+            connection = call.api.record.connection_id
             commands = []
             for command in self.effects[connection]:
-                record = self.physical_record(command)
-                task = record["args"] if record else None
+                task = self.physical_record(command)
                 commands.append(
                     {
                         "begin": command.begin,
                         "end": command.end,
-                        "sdk": {name: task[name] for name in ("connection_id", "Batch Id", "Task Id", "Subtask Id")}
-                        if task
-                        else None,
+                        "sdk": dict(zip(
+                            ("connection_id", "Batch Id", "Task Id", "Subtask Id"), task.identity, strict=True,
+                        )) if task else None,
                     }
                 )
 
@@ -370,7 +371,8 @@ class StreamCommands:
                     if call.completion
                     else resources["stream", call.stream],
                     "commands": commands,
-                    "completion": {key: call.completion.record[key] for key in ("api", "thread", "begin_counter")}
+                    "completion": {"api": call.completion.record.api, "thread": call.completion.thread,
+                                   "begin_counter": call.completion.begin}
                     if call.completion
                     else None,
                 }
@@ -391,11 +393,11 @@ class StreamCommands:
         clocks = {}
         for command in self.commands:
             record = self.physical_record(command)
-            interval = Interval.read(record, trace.clock) if record else None
+            begin, end = trace.device_interval(record) if record else (None, None)
 
             # Only real SDK tasks provide device timestamps. Unmeasured waits remain pure boundaries.
-            clocks[command.stream, command.begin] = interval.begin if interval else None
-            clocks[command.stream, command.end] = interval.end if interval else None
+            clocks[command.stream, command.begin] = begin
+            clocks[command.stream, command.end] = end
 
         external = {span["resource"] for span in spans
                     if "protocol_operand" in span and resources[span["resource"]]["kind"] == "service"}
@@ -470,8 +472,8 @@ class ScopedTasks:
         )
 
     @staticmethod
-    def identity(row):
-        return row["args"]["Task Type"], row["name"]
+    def identity(row: SdkTask) -> tuple[str, str]:
+        return row.task_type, row.name
 
     @classmethod
     def source(cls, capture, trace, rank, catalog, scopes, facts):
@@ -507,29 +509,25 @@ class ScopedTasks:
         return partitions
 
     @classmethod
-    def connections(cls, rows, counter, markers):
-        enqueues = AscendTrace.queue_index([Interval.read(row, counter) for row in rows if row.get("cat") == "enqueue"])
-        dequeues = ThreadIntervals([Interval.read(row, counter) for row in rows if row.get("cat") == "dequeue"])
-        windows = ThreadIntervals(list(markers.values()))
+    def connections(cls, trace: SdkTrace, markers: dict[str, Interval[str]]) -> dict[str, set[int]]:
+        enqueues = AscendTrace.queue_index(trace.enqueue)
+        dequeues = ThreadIntervals(trace.dequeue)
+        windows = ThreadIntervals(markers.values())
         connections = defaultdict(set)
 
-        for row in rows:
-            info = row.get("args", {})
-            if "Thread Id" not in info or "connection_id" not in info:
-                continue
-
-            api = Interval.read(row, counter)
+        for api in trace.apis:
             dequeue = dequeues.enclosing(api)
-            origin = enqueues[dequeue.record["args"]["correlation_id"]] if dequeue else api
+            origin = enqueues[dequeue.record.correlation_id] if dequeue else api
             if (marker := windows.enclosing(origin)) is not None:
-                name = marker.record["name"]
-                if name.endswith("/call") or info["id"] == "aclrtRecordEvent":
-                    connections[name].add(info["connection_id"])
+                name = marker.record
+                if name.endswith("/call") or api.record.api_id == "aclrtRecordEvent":
+                    connections[name].add(api.record.connection_id)
 
         return connections
 
     @classmethod
-    def selected(cls, scope, markers, connections, tasks, times):
+    def selected(cls, scope: str, markers: dict[str, Interval[str]], connections: dict[str, set[int]],
+                 tasks: list[SdkTask], times: DeviceTaskIntervals) -> dict:
         start, work, stop = (f"{scope}/{name}" for name in ("begin", "call", "end"))
         if any(name not in markers for name in (start, work, stop)):
             return {"reason": "missing_scope_marker"}
@@ -537,25 +535,21 @@ class ScopedTasks:
         owned = connections[work]
         endpoints = []
         for name in (start, stop):
-            endpoints.append([r for r in tasks if r["args"]["connection_id"] in connections[name]
-                              and r["args"]["Task Type"] == "EVENT_RECORD"])
+            endpoints.append([r for r in tasks if r.connection_id in connections[name]
+                              and r.task_type == "EVENT_RECORD"])
 
         if any(len(items) != 1 for items in endpoints):
             return {"reason": "unresolved_device_timer"}
         begin, end = (items[0] for items in endpoints)
-        stream = begin["args"]["Physic Stream Id"]
+        stream = begin.stream
 
-        def position(row):
-            info = row["args"]
-            return Decimal(row["ts"]), info["Batch Id"], info["Task Id"], info["Subtask Id"]
-
-        lane = sorted((r for r in tasks if r["args"]["Physic Stream Id"] == stream), key=position)
+        lane = sorted((r for r in tasks if r.stream == stream), key=lambda task: task.position)
         if end not in lane or lane.index(end) <= lane.index(begin):
             return {"reason": "unordered_device_timers"}
         measured = lane[lane.index(begin) + 1:lane.index(end)]
-        linked = sum(r["args"]["connection_id"] in owned for r in tasks)
+        linked = sum(r.connection_id in owned for r in tasks)
 
-        if len(measured) != linked or any(r["args"]["connection_id"] not in owned for r in measured):
+        if len(measured) != linked or any(r.connection_id not in owned for r in measured):
             return {"reason": "scope_and_stream_disagree"}
 
         payload = []
@@ -566,18 +560,17 @@ class ScopedTasks:
         return {"tasks": payload}
 
     @classmethod
-    def measured(cls, profile, trace, calls):
-        counter, times = HostCounter(profile), DeviceTaskIntervals(trace.parent)
-        rows = sdk_rows(trace)
+    def measured(cls, profile: Path, trace: Path, calls: list[dict]) -> None:
+        counter, times = read_host_counter(profile), DeviceTaskIntervals(trace.parent)
+        sdk = read_sdk_trace(trace, counter)
         samples = defaultdict(list)
-        for row in rows:
-            if row["name"].startswith("prologue.sample/"):
-                samples[row["name"]].append(Interval.read(row, counter))
+        for interval in sdk.samples:
+            samples[interval.record].append(interval)
 
         markers = {name: values[0] for name, values in samples.items() if len(values) == 1}
-        connections = cls.connections(rows, counter, markers)
+        connections = cls.connections(sdk, markers)
         flips = task_flips(profile)
-        tasks = [r for r in rows if "Task Type" in r.get("args", {}) and not queue_marker(r["args"], flips)]
+        tasks = [task for task in sdk.tasks if not queue_marker(task, flips)]
 
         for call in calls:
             call.update(cls.selected(call["scope"], markers, connections, tasks, times))

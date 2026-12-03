@@ -1,19 +1,29 @@
 """Pair external and native host intervals without granting timing to an unmatched cut."""
 
 from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from prologue.common.observation import ThreadService
 from prologue.integrations.platforms.ascend.trace_store import (
     HOST_WAITS,
     Interval,
+    NativeCall,
+    NativeInterval,
     ThreadIntervals,
 )
 
 
+@dataclass(frozen=True, slots=True)
+class HostCutAnchor:
+    thread: int
+    position: int
+
+
 class HostCuts:
-    def __init__(self, service):
+    def __init__(self, service: ThreadService) -> None:
         self.service = service
-        self.points = {}
+        self.points: dict[tuple[int, int], HostCutAnchor | None] = {}
         self.copies = {}
         self.direct_reads = set()
         self.misses = Counter()
@@ -34,7 +44,7 @@ class HostCuts:
         return False
 
     def point(self, thread, position, target_thread, target_position):
-        key, mapped = (thread, position), (target_thread, target_position)
+        key, mapped = (thread, position), HostCutAnchor(target_thread, target_position)
         if self.points.setdefault(key, mapped) != mapped:
             self.points[key] = None
 
@@ -45,21 +55,32 @@ class HostCuts:
     def runtime_call(self, source, target):
         self.anchors(source, target)
         native = target.record
-        if native["api"] == "aclrtMemcpy" and native["bytes"] and source.record["result"] == 0:
+        if native.api == "aclrtMemcpy" and native.bytes and source.record.result == 0:
             key = source.thread, source.begin, source.end
             if self.copies.setdefault(key, target) != target:
                 self.copies[key] = None
 
-    def duration(self, scope, thread, begin, end, submission):
-        begin = self.points.get((thread, begin))
-        end = self.points.get((thread, end))
-        if begin is None or end is None or begin[0] != end[0]:
-            return None
-
-        # Raw endpoints shared by nested calls must stay inside the paired owner's window.
-        thread, first = begin
-        last = end[1]
-        return self.service.duration(thread, first, last, submission) if self.owns(scope, thread, first, last) else None
+    def duration(
+        self, scope: int, thread: int, begin: int, end: int, submission: bool, *,
+        sub_intervals: Sequence[tuple[int, int]] | None = None,
+    ) -> int | None:
+        total = 0
+        target_thread = None
+        for start, finish in ((begin, end),) if sub_intervals is None else sub_intervals:
+            first = self.points.get((thread, start))
+            last = self.points.get((thread, finish))
+            if first is None or last is None or first.thread != last.thread:
+                return None
+            if target_thread is not None and first.thread != target_thread:
+                return None
+            target_thread = first.thread
+            if not self.owns(scope, target_thread, first.position, last.position):
+                return None
+            measured = self.service.duration(target_thread, first.position, last.position, submission)
+            if measured is None:
+                return None
+            total += measured
+        return total
 
     def synchronous_copy(self, scope, thread, begin, end):
         measured = self.copies.get((thread, begin, end))
@@ -71,7 +92,7 @@ class HostCuts:
             return None
 
         native = measured.record
-        return measured.end - measured.begin, [native["bytes"], native["direction"]]
+        return measured.end - measured.begin, [native.bytes, native.direction]
 
 
 class AscendHostAlignment:
@@ -114,8 +135,9 @@ class AscendHostAlignment:
         self.service = ThreadService(activity, (dequeue for _, _, dequeue in filtered), excluded_time, unavailable)
         runtime_intervals = []
         for row in runtime:
-            call = Interval(row["begin_raw_ns"], row["end_raw_ns"], row["thread"], row)
-            if row["result"] == 0 and excluded.enclosing(call) is None:
+            native = NativeCall.read(row)
+            call = Interval(native.begin_raw_ns, native.end_raw_ns, native.thread, native)
+            if native.result == 0 and excluded.enclosing(call) is None:
                 runtime_intervals.append(call)
 
         self.runtime = ThreadIntervals(runtime_intervals)
@@ -125,12 +147,12 @@ class AscendHostAlignment:
         self.previous, self.current = self.queues(filtered)
 
     @staticmethod
-    def signature(call):
+    def signature(call: NativeInterval) -> tuple[str, int, int, int]:
         row = call.record
-        return row["api"], row.get("tasks", 0), row.get("bytes", 0), row.get("direction", -1)
+        return row.api, row.tasks, row.bytes, row.direction
 
     def calls(self, values):
-        return [row for row in values if row.record["api"] in self.apis]
+        return [row for row in values if row.record.api in self.apis]
 
     def submission_cuts(self, cuts, declared, measured):
         timed = measured.record.get("local_submissions", ())
@@ -177,7 +199,7 @@ class AscendHostAlignment:
                 continue
 
             dequeue = self.trace.dequeue[key]
-            name = dequeue.record["name"].removeprefix("Dequeue@")
+            name = dequeue.record.name.removeprefix("Dequeue@")
             previous[scope].append((name, enqueue, dequeue))
 
         for name, enqueue, dequeue in sorted(commands, key=lambda row: row[1][1]):

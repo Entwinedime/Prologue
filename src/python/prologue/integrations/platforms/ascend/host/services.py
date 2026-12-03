@@ -20,6 +20,12 @@ class ObservedServices:
                 or graph["evidence"]["window_ns"] != measurement["window_ns"]):
             raise ValueError("cost measurements and coarse graph come from different native observations")
 
+        self.host_bursts: dict[tuple[int, int, int], tuple[tuple[int, int], ...]] = {}
+        for index, atoms in graph["evidence"].get("work_bursts", {}).items():
+            piece = graph["work"][int(index)]
+            key = piece["resource"], piece["start"], piece["finish"]
+            self.host_bursts[key] = tuple((atom["start_order"], atom["finish_order"]) for atom in atoms)
+
         self.host_positions = {}
         for lane, order, service_ns in measurement.get("host_service_positions", ()):
             if service_ns < 0 or (lane, order) in self.host_positions:
@@ -41,15 +47,21 @@ class ObservedServices:
         self.payload = [resource["payload"] for resource in facts["resources"]]
         self.positions = [[begin for begin, _ in ranges] for ranges in self.payload]
 
-    def host_service(self, piece):
+    def host_service(self, piece: dict) -> int | None:
         lane = piece["resource"]
         evidence = self.graph["evidence"]["events"]
-        begin, end = (self.host_positions.get((lane, evidence[piece[key]]["order"])) for key in ("start", "finish"))
-        if begin is None or end is None:
-            return None
-        if end < begin:
-            raise ValueError("CPU service prefixes reverse work order")
-        return end - begin
+        start, finish = piece["start"], piece["finish"]
+        default = ((evidence[start]["order"], evidence[finish]["order"]),)
+        intervals = self.host_bursts.get((lane, start, finish), default)
+        total = 0
+        for begin, end in intervals:
+            first, last = (self.host_positions.get((lane, order)) for order in (begin, end))
+            if first is None or last is None:
+                return None
+            if last < first:
+                raise ValueError("CPU service prefixes reverse work order")
+            total += last - first
+        return total
 
     def service(self, piece):
         lane = piece["resource"]

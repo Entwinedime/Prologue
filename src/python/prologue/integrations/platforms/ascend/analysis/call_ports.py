@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from .queue_dependencies import QueueDependencies
+from .spans import ObservedSpans
+
 
 class ObservedPorts:
     """Project semantic ports onto the independently located invocation and completion boundaries."""
 
-    def __init__(self, graph, queues):
+    def __init__(self, graph: ObservedSpans, queues: QueueDependencies) -> None:
         self.graph, self.queues = graph, queues
         self.signal_inputs = {}
 
@@ -116,7 +119,7 @@ class ObservedPorts:
             if "producer" in port
             else self.graph.streams.task(self.graph.trace.device_points[port["point"]].task)
         )
-        connection = task.source.record["args"]["connection_id"]
+        connection = task.source.record.connection_id
 
         if port["direction"] == "input":
             self.signal_inputs[scope, connection] = port["name"]

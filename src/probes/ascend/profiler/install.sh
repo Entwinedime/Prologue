@@ -8,10 +8,23 @@ PROLOGUE_PROFILER_SOURCE=$(mktemp -d)
 trap 'rm -r "$PROLOGUE_PROFILER_SOURCE"' EXIT
 
 # Build the installed SDK revision with ordered startup and queue recorder timing.
-curl --fail --location --max-time 120 \
-    "https://codeload.github.com/Ascend/pytorch/tar.gz/$PROLOGUE_TORCH_NPU_REVISION" \
-    | tar --extract --gzip --directory "$PROLOGUE_PROFILER_SOURCE" --strip-components=1 \
-        --wildcards '*/torch_npu/csrc/toolkit/profiler/*'
+if [[ -n ${PROLOGUE_TORCH_NPU_SRC:-} ]]; then
+    revision=$(git -C "$PROLOGUE_TORCH_NPU_SRC" rev-parse HEAD)
+    if [[ "$revision" != "$PROLOGUE_TORCH_NPU_REVISION" ]]; then
+        echo "torch_npu source revision does not match installed wheel: $revision" >&2
+        exit 1
+    fi
+    git -C "$PROLOGUE_TORCH_NPU_SRC" archive "$revision" torch_npu/csrc/toolkit/profiler \
+        | tar --extract --directory "$PROLOGUE_PROFILER_SOURCE"
+elif [[ -n ${PROLOGUE_TORCH_NPU_ARCHIVE:-} ]]; then
+    tar --extract --gzip --file "$PROLOGUE_TORCH_NPU_ARCHIVE" --directory "$PROLOGUE_PROFILER_SOURCE" --strip-components=1 \
+        --wildcards "pytorch-$PROLOGUE_TORCH_NPU_REVISION/torch_npu/csrc/toolkit/profiler/*"
+else
+    curl --fail --location --max-time 120 \
+        "https://codeload.github.com/Ascend/pytorch/tar.gz/$PROLOGUE_TORCH_NPU_REVISION" \
+        | tar --extract --gzip --directory "$PROLOGUE_PROFILER_SOURCE" --strip-components=1 \
+            --wildcards '*/torch_npu/csrc/toolkit/profiler/*'
+fi
 patch --batch --fuzz=0 --directory "$PROLOGUE_PROFILER_SOURCE" --strip=1 < "$PROLOGUE_PROFILER_INSTALL/dumper.patch"
 
 # Building this CPU-only library does not load or initialize the device backend.

@@ -56,7 +56,7 @@ class SGLangLaunch(SGLangPlacement):
         return SGLangSampling(self, source)
 
     def capture(self, arguments, limit=None, *, latency_only=False, batch_timing=False, host_timing=False,
-                service_reference=False, attention_sites=None):
+                service_reference=False, attention_sites=None, performance_timing=False):
         if attention_sites is not None:
             ranks = {str(rank) for rank in range(self.serving.worker_count)}
             if not isinstance(attention_sites, dict) or not attention_sites or not attention_sites.keys() <= ranks:
@@ -78,17 +78,18 @@ class SGLangLaunch(SGLangPlacement):
         latency = latency_only or batch_timing or bool(attention_sites)
         flags = {"resource_trace": arguments.resource_trace, "latency_only": latency_only,
                  "batch_timing": batch_timing, "attention": attention_sites, "host_timing": host_timing,
-                 "service_reference": service_reference}
+                 "service_reference": service_reference, "performance_timing": performance_timing}
 
         if attention_sites:
             inputs["job"] = self.job | {"attention_sites": attention_sites}
-        inputs.update({k: True for k in ("batch_timing", "host_timing", "service_reference") if flags[k]})
-        if latency or host_timing:
+        timing_modes = ("batch_timing", "host_timing", "service_reference", "performance_timing")
+        inputs.update({key: True for key in timing_modes if flags[key]})
+        if latency or host_timing or performance_timing:
             inputs["latency_only"] = True
 
         runtime = self.platform.options(latency_only=latency, detailed_timing=service_reference,
-                                        host_timing=host_timing)
-        worker = self.worker_options(reference=service_reference or latency)
+                                        host_timing=host_timing, performance_timing=performance_timing)
+        worker = self.worker_options(reference=service_reference or latency or performance_timing)
         worker.extend("--" + key.replace("_", "-") for key, active in flags.items() if active)
         return NativeAttempt(arguments, inputs, runtime, worker, mounts, self.platform_runtime(), limit)
 

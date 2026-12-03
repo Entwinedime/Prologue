@@ -1,4 +1,5 @@
 #include "core/templates/selection.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -31,7 +32,7 @@ std::optional<std::size_t> matching_resource(const Resource & lane, std::span<co
     auto found = std::ranges::find_if(known, equivalent);
     if (found == known.end()) return std::nullopt;
     if (std::ranges::count_if(known, equivalent) != 1 || std::ranges::count_if(observed, equivalent) != 1)
-        throw TemplateGap({{"status", "unbound_evidence_resource"}, {"resource", lane.document()}});
+        throw TemplateGap({{"status", "unbound_evidence_resource"}, {"resource", graph_json(lane)}});
     return static_cast<std::size_t>(found - known.begin());
 }
 
@@ -71,7 +72,7 @@ public:
         for (const auto & body : target.definitions) known_.insert(body_key(body->document()));
         result_ = {{"domain", source.domain}, {"local_domain", source.local_domain}, {"resources", Json::array()},
                    {"definitions", Json::object()}, {"calls", Json::array()}};
-        for (const auto & resource : source.resources) result_["resources"].push_back(resource.document());
+        for (const auto & resource : source.resources) result_["resources"].push_back(graph_json(resource));
     }
 
     Json extract(const Json & measured) {
@@ -143,7 +144,7 @@ public:
         if (target.domain != evidence.at("domain") || target.local_domain != evidence.at("local_domain"))
             throw std::invalid_argument("evidence belongs to a different template domain");
         for (std::size_t i = 0; i < target.definitions.size(); ++i) known_.emplace(body_key(candidate_["definitions"][i]), i);
-        for (const auto & lane : evidence.at("resources")) observed_resources_.push_back(Resource::read(lane));
+        for (const auto & lane : evidence.at("resources")) observed_resources_.push_back(read_resource(lane));
     }
 
     void apply(const Json & demand, const Json & gap) {
@@ -225,7 +226,7 @@ private:
         if (const auto it = resources_.find(slot); it != resources_.end()) return it->second;
         const auto & observed = observed_resources_.at(slot);
         const auto found = matching_resource(observed, observed_resources_, target_.resources);
-        if (!found) throw TemplateGap({{"status", "unbound_evidence_resource"}, {"resource", observed.document()}});
+        if (!found) throw TemplateGap({{"status", "unbound_evidence_resource"}, {"resource", graph_json(observed)}});
         return resources_.emplace(slot, *found).first->second;
     }
 

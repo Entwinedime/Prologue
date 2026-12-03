@@ -10,10 +10,10 @@ from prologue.integrations.platforms.ascend.trace_store import (
     STREAM_WAITS,
     Interval,
     RawTraceIndex,
+    SdkTask,
     ThreadIntervals,
     device_streams,
     event_records,
-    sdk_rows,
     task_flips,
 )
 
@@ -43,8 +43,9 @@ class SdkStreams:
     fields = ("connection_id", "Batch Id", "Task Id", "Subtask Id")
     boundaries = frozenset({"EVENT_RECORD", "EVENT_WAIT", "PROFILING_ENABLE", "PROFILING_DISABLE"})
 
-    def __init__(self, rows, clock, flips):
+    def __init__(self, tasks: list[SdkTask], clock, task_times, flips):
         self.clock = clock
+        self.task_times = task_times
         self.records = {}
         self.connections = defaultdict(list)
         self.counts = Counter()
@@ -52,12 +53,12 @@ class SdkStreams:
         self.logical_slots = {}
         self.observer_payload = set()
 
-        for stream, tasks in device_streams(rows, clock, flips).items():
-            self.counts[stream] = len(tasks)
-            for order, row in enumerate(tasks):
+        for stream, values in device_streams(tasks, task_times, flips).items():
+            self.counts[stream] = len(values)
+            for order, row in enumerate(values):
                 identity = stream, order
                 self.records[identity] = row
-                self.connections[row["args"]["connection_id"]].append(identity)
+                self.connections[row.connection_id].append(identity)
 
     @classmethod
     def key(cls, args):
@@ -65,7 +66,7 @@ class SdkStreams:
 
     def event(self, connection):
         identity, = self.connections[connection]
-        if self.records[identity]["args"]["Task Type"] != "EVENT_RECORD":
+        if self.records[identity].task_type != "EVENT_RECORD":
             raise ValueError("native event has a different SDK task kind")
         return identity
 
@@ -97,20 +98,19 @@ class SdkStreams:
 
             # Excluded observation work can still occupy the physical stream before modeled work.
             task = self.records[identity]
-            args = task["args"]
-            if (args["Task Type"] != "EVENT_RECORD" and identity not in self.observer_payload
-                    or args["connection_id"] not in queues.apis):
+            if (task.task_type != "EVENT_RECORD" and identity not in self.observer_payload
+                    or task.connection_id not in queues.apis):
                 break
 
-            completed = self.clock.interval(task)[1]
+            completed = self.clock.interval(self.task_times.interval(task))[1]
             if not self.clock.begin_ns <= completed <= self.clock.end_ns:
                 break
             try:
-                post = queues.release(args)
+                post = queues.release(task)
             except ValueError:
                 break
 
-            records.append(OmittedRecord(post.thread, post.begin, post.record["begin_raw_ns"], completed))
+            records.append(OmittedRecord(post.thread, post.begin, post.record.begin_raw_ns, completed))
 
         return None, ()
 
@@ -119,6 +119,10 @@ class SdkStreams:
             (graph["resources"][event["resource"]]["identity"], point["order"]): index
             for index, (event, point) in enumerate(zip(graph["events"], graph["evidence"]["events"], strict=True))
         }
+        for folded in graph["evidence"]["folded_events"]:
+            lane = graph["work"][folded["work"]]["resource"]
+            resource = graph["resources"][lane]["identity"]
+            coordinates[resource, folded["order"]] = folded["head_event"]
         releases = {}
 
         for identity, (post, order) in launches.items():
@@ -126,7 +130,7 @@ class SdkStreams:
             resource = f"stream/{stream}"
             recorded = coordinates[resource, order]
             target, completion = recorded, None
-            kind = self.records[identity]["args"]["Task Type"]
+            kind = self.records[identity].task_type
 
             if kind in {"EVENT_RECORD", "EVENT_WAIT"}:
                 begin, end = self.span(identity)
@@ -144,14 +148,14 @@ class SdkStreams:
 
             if prior is not None:
                 previous = coordinates.get((f"stream/{stream}", self.span(preceding)[1]))
-                completed = self.clock.interval(prior)[1]
+                completed = self.clock.interval(self.task_times.interval(prior))[1]
                 if completed < self.clock.begin_ns:
 
                     # An earlier device tick finished by the first snapshot's RAW return.
                     seen = None, self.clock.samples[0]["end_raw_ns"]
                 elif completed <= self.clock.end_ns:
                     seen = self.clock.bounds(completed)
-                    entered = post.record["begin_raw_ns"]
+                    entered = post.record.begin_raw_ns
                     if seen[1] > entered:
 
                         # Retained causal edges tighten the same measured clock range.
@@ -185,7 +189,7 @@ class SdkStreams:
             for (peer, order), row in self.records.items():
                 if peer != stream:
                     continue
-                api = apis.get(row["args"]["connection_id"])
+                api = apis.get(row.connection_id)
 
                 if api is not None:
                     before.append((api.end, order + 1))
@@ -227,7 +231,7 @@ class SdkStreams:
 
             stream, order = int(resource["identity"].split("/")[1]), point["order"]
             task = self.task(stream, order)
-            measured = None if task is None else self.clock.interval(task)[order % 2]
+            measured = None if task is None else self.clock.interval(self.task_times.interval(task))[order % 2]
             if point["time_ns"] != measured:
                 raise ValueError("device boundary changes or loses its original SDK measurement")
 
@@ -246,10 +250,9 @@ class SdkRecording(RawTraceIndex):
         self.logical_coordinates = {}
         self.observer_joins = set()
         profile, = (capture / "native" / f"rank-{rank}").glob("*_ascend_pt")
-        rows = sdk_rows(sdk)
         flips = task_flips(profile)
-        super().__init__(profile, capture / "runtime", native, sdk.parent, rows, flips)
-        self.sdk = SdkStreams(rows, self.clock, flips)
+        super().__init__(profile, capture / "runtime", native, sdk, flips)
+        self.sdk = SdkStreams(self.sdk_trace.tasks, self.clock, self.task_times, flips)
         self.runtime_records = {(interval.thread, interval.begin): interval.record for interval in self.runtime}
         self.require(len(self.runtime_records) == len(self.runtime), "raw runtime repeats an API interval identity")
         self.source_scopes = {origin: index for index, scope in enumerate(facts["scopes"])
@@ -258,8 +261,7 @@ class SdkRecording(RawTraceIndex):
                         for query in native["state_queries"]}
         self.queried_points = {row["point"] for row in self.queries.values() if row["kind"] == "event"}
 
-        for query in self.queries.values():
-            self.native_interval(query)
+        self.query_intervals = {scope: self.native_interval(query) for scope, query in self.queries.items()}
         self.index_graph(facts)
 
     def index_graph(self, facts):
@@ -295,10 +297,10 @@ class SdkRecording(RawTraceIndex):
         scope = self.marker_ranges.enclosing(origin)
         if scope is None or self.excluded_ranges.enclosing(origin) is not None:
             return None
-        return int(scope.record["name"].split("/")[1])
+        return int(scope.record.name.split("/")[1])
 
     def point_connection(self, point):
-        return self.point_api(point).record["args"]["connection_id"]
+        return self.point_api(point).record.connection_id
 
     def check_device_end(self, graph, event, connection):
         identity = self.sdk.event(connection)
@@ -306,7 +308,7 @@ class SdkRecording(RawTraceIndex):
         resource = graph["resources"][graph["events"][event]["resource"]]
         self.require((resource["kind"], resource["identity"]) == ("stream", f"stream/{identity[0]}"),
                      "native signal changes its stream")
-        measured = self.clock.interval(task)[1]
+        measured = self.clock.interval(self.task_times.interval(task))[1]
         self.require(
             graph["evidence"]["events"][event]["time_ns"] == measured,
             "native signal changes its SDK completion measurement",
@@ -331,7 +333,7 @@ class SdkRecording(RawTraceIndex):
                 continue
             self.require(producer is not None, "native event consumer has no recorded generation")
             recorded = self.native_api(producer)
-            connection = recorded.record["args"]["connection_id"]
+            connection = recorded.record.connection_id
             waits[owner, connection].append((interval.record, api))
             producer = self.owner(recorded)
 

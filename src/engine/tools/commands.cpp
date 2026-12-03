@@ -1,4 +1,5 @@
 #include "tools/commands.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,7 +47,7 @@ using Json = nlohmann::json;
 struct ObservedSource {
     explicit ObservedSource(const std::filesystem::path & path) : ObservedSource(JsonFile(path).root()) {}
 
-    explicit ObservedSource(JsonValue input) : ObservedSource(CoarseGraph::read(input), input) {}
+    explicit ObservedSource(JsonValue input) : ObservedSource(read_coarse_graph(input), input) {}
 
     explicit ObservedSource(CoarseGraph graph, JsonValue input)
         : adapter(framework(*graph.environment)), declarations(adapter.describe(std::move(graph))) {
@@ -175,9 +176,9 @@ struct Arguments {
 using Result = std::optional<Json>;
 
 Result project(const Arguments & args) {
-    auto projected = prologue::CoarseProjection::project(prologue::NativeObservation::read(JsonFile(args.files[0]).root()), args.options.contains("--evidence"));
+    auto projected = prologue::CoarseProjection::project(prologue::read_native_observation(JsonFile(args.files[0]).root()), args.options.contains("--evidence"));
     Publication(args.files.back()).encode([&](std::ostream & output) {
-        projected.graph.write(output, projected.evidence ? &*projected.evidence : nullptr);
+        write_graph(output, projected.graph, projected.evidence ? &*projected.evidence : nullptr);
     });
     return std::nullopt;
 }
@@ -227,10 +228,10 @@ Result action_layouts(const Arguments & args) {
     for (const auto & entry : source.entries) {
         std::vector<std::size_t> origins;
         const auto action = extraction.extract(entry.scope, &origins);
-        auto layout = action.action_layout();
+        auto layout = action_layout(action);
         for (auto & event : layout.events) event = origins[event];
         auto tails = nlohmann::json::array();
-        for (auto & tail : action.action_host_tails())
+        for (auto & tail : action_host_tails(action))
             tails.push_back({{"identity", std::move(tail.identity)}, {"event", origins[tail.event]}});
         output[std::to_string(entry.scope)] = {{"identity", std::move(layout.identity)},
             {"events", std::move(layout.events)}, {"host_tails", std::move(tails)}};
@@ -291,7 +292,7 @@ Result instantiate(const Arguments & args) {
     const auto parameters = read_parameters(source.at("parameters"));
     std::vector<Resource> resources;
     for (const auto & resource : source.at("resources").get_ref<const Json::array_t &>())
-        resources.push_back(Resource::read(resource));
+        resources.push_back(read_resource(resource));
 
     GraphInvocation call{ parameters, resources, std::make_shared<const Json>(source.at("work")),
                           source.at("identity").get<std::string>(), environment, domain, {} };
@@ -306,7 +307,7 @@ Result instantiate(const Arguments & args) {
     }
     const TemplateSelection selection(library);
     const auto & action = source.at("action").get_ref<const std::string &>();
-    return library.instantiate(selection.select(action, source.at("condition"), parameters, call.state_inputs, *call.work), call).document();
+    return graph_document(library.instantiate(selection.select(action, source.at("condition"), parameters, call.state_inputs, *call.work), call));
 }
 
 Result replay_command(const Arguments & args) {
@@ -316,7 +317,7 @@ Result replay_command(const Arguments & args) {
 Result execute_command(const Arguments & args) {
     std::unique_ptr<ExecutionTrace> trace;
     if (args.options.contains("--trace")) trace = std::make_unique<ExecutionTrace>(args.options.at("--trace"));
-    auto output = execute(CoarseGraph::read(JsonFile(args.files[0]).root()), read_json(args.files[1]), trace.get());
+    auto output = execute(read_coarse_graph(JsonFile(args.files[0]).root()), read_json(args.files[1]), trace.get());
     if (trace) trace->finish();
     return output;
 }

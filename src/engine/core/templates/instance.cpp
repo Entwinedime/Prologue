@@ -1,4 +1,5 @@
 #include "core/templates/library.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <limits>
 #include <set>
@@ -192,7 +193,7 @@ private:
                  binding.layer,
                  access.access,
                  binding.slice,
-                 access.rule.evaluate(*graph_.scopes[scope].info.work),
+                 access.rule.evaluate(read_token_members(*graph_.scopes[scope].info.work)),
                  access.rule },
                 event(scope, access.start),
                 event(scope, access.finish)
@@ -234,7 +235,10 @@ private:
                                           std::move(layout.dtype),
                                           std::move(layout.shape),
                                           description.tensor->shape };
-                if (description.tensor->packing) tensor.bind_rows(description.tensor->packing, graph_.scopes[scope].info);
+                if (description.tensor->packing) {
+                    const auto & info = graph_.scopes[scope].info;
+                    tensor.bind_rows(description.tensor->packing, read_token_members(*info.work), info.parameters);
+                }
                 if (!binding.external) {
 
                     // The invocation owns fresh storage unless a nested call declares its allocation.

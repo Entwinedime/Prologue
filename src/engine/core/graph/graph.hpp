@@ -3,7 +3,6 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <set>
@@ -12,14 +11,12 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {
-
-class JsonValue;
 
 struct GraphPort {
     std::string name;
@@ -78,23 +75,8 @@ struct GraphEdge {
     auto operator<=>(const GraphEdge &) const = default;
 };
 
-struct ActionLayout {
-    nlohmann::json identity;
-    std::vector<std::size_t> events;
-};
-
-struct HostTail {
-    nlohmann::json identity;
-    std::size_t event;
-};
-
 class CoarseGraph {
 public:
-    static CoarseGraph read(JsonValue source);
-    nlohmann::json document(bool include_environment = true) const;
-    void write(std::ostream & output, const nlohmann::json * evidence = nullptr) const;
-    ActionLayout action_layout() const;
-    std::vector<HostTail> action_host_tails() const;
     void validate() const;
 
     // Parent scopes precede their children; shared boundaries belong to their common scope.

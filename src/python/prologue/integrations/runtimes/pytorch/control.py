@@ -1,6 +1,7 @@
 """Execute CPU metadata operations and keep native tensors bound to simulated producers."""
 
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count
 
@@ -20,7 +21,7 @@ class MetadataWork:
     context: object = None
     finished: bool = field(default=False, init=False)
 
-    def wait(self):
+    def wait(self) -> bool:
         if self.handle is not None and not self.finished:
             message = self.handle if self.context is None else {"key": self.handle, "execution": self.context.get()}
             if self.context is not None and message["execution"] is None:
@@ -32,51 +33,62 @@ class MetadataWork:
         return True
 
 
+@dataclass(frozen=True, slots=True)
+class TensorBinding:
+    identity: str
+    version: int
+
+    def document(self) -> dict[str, str | int]:
+        return {"identity": self.identity, "version": self.version}
+
+
 class TensorValues:
-    def __init__(self, namespace) -> None:
+    def __init__(self, namespace: str) -> None:
         self.namespace = namespace
         self.sequence = count()
-        self.bindings = {}
+        self.bindings: dict[int, tuple[StorageWeakRef, TensorBinding]] = {}
 
-    def allocate(self, tensor):
+    def allocate(self, tensor: torch.Tensor) -> dict[str, str | int]:
         storage = tensor.untyped_storage()
         entry = self.bindings.get(storage._cdata)
         if entry is None or entry[0].expired():
-            binding = {"identity": f"native-storage/{self.namespace}/{next(self.sequence)}", "version": 0}
+            binding = TensorBinding(f"native-storage/{self.namespace}/{next(self.sequence)}", 0)
         else:
-            binding = {**entry[1], "version": entry[1]["version"] + 1}
+            previous = entry[1]
+            binding = TensorBinding(previous.identity, previous.version + 1)
         self.bindings[storage._cdata] = StorageWeakRef(storage), binding
-        return binding
+        return binding.document()
 
-    def binding(self, tensor, name):
+    def binding(self, tensor: torch.Tensor, name: str) -> dict[str, str | int]:
         entry = self.bindings.get(tensor.untyped_storage()._cdata)
         if entry is not None and not entry[0].expired():
-            return entry[1]
+            return entry[1].document()
         if tensor.numel() != 0:
             raise ValueError(f"native tensor has no live core producer: {name}")
 
         # Empty buffers carry geometry without requiring transport or a producer.
         return self.allocate(tensor)
 
-    def alias(self, source, target):
+    def alias(self, source: torch.Tensor, target: torch.Tensor) -> None:
         self.publish({"value": target}, {"value": self.binding(source, "value")})
 
-    def inputs(self, tensors):
+    def inputs(self, tensors: Mapping[str, torch.Tensor]) -> dict[str, dict[str, str | int]]:
         return {name: self.binding(tensor, name) for name, tensor in tensors.items()}
 
-    def publish(self, tensors, values):
+    def publish(self, tensors: Mapping[str, torch.Tensor], values: Mapping[str, dict]) -> None:
         for name, tensor in tensors.items():
             storage = tensor.untyped_storage()
+            value = values[name]
 
-            # References do not retain native allocations or make their simulated contents ready.
-            self.bindings[storage._cdata] = StorageWeakRef(storage), values[name]
+            # Weak storage references preserve native allocation lifetime.
+            self.bindings[storage._cdata] = StorageWeakRef(storage), TensorBinding(value["identity"], value["version"])
 
-    def live(self):
+    def live(self) -> list[str]:
         self.bindings = {key: entry for key, entry in self.bindings.items() if not entry[0].expired()}
-        return sorted({entry[1]["identity"] for entry in self.bindings.values()})
+        return sorted({entry[1].identity for entry in self.bindings.values()})
 
 
-def install_distributed(bridge, names):
+def install_distributed(bridge: object, names: Sequence[str]) -> None:
     for name in names:
         operation = getattr(bridge, name)
         setattr(distributed, name, operation)

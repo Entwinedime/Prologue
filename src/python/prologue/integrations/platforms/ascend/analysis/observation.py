@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,86 @@ from prologue.integrations.platforms.ascend.analysis.trace import (
     AscendTrace,
 )
 
-from .boundaries import trim_device_boundaries
 from .call_ports import ObservedPorts
+from .commands import span_references
 from .queue_dependencies import QueueDependencies
 from .spans import ObservedSpans
+
+
+def trim_device_boundaries(result: dict, device_spans: dict[int, int]) -> None:
+    """Retain actual work and referenced fences inside the observed device markers."""
+
+    spans, resources, scopes = (result[key] for key in ("spans", "resources", "scopes"))
+    anchors = list(span_references(result))
+    references = Counter(anchor["span"] for anchor in anchors)
+    device = set(device_spans.values())
+    points = defaultdict(set)
+
+    for identity, span in enumerate(spans):
+        if identity not in device and resources[span["resource"]]["kind"] == "stream":
+            points[span["resource"]].update((span["begin"], span["end"]))
+
+    by_span = defaultdict(list)
+    for anchor in {id(anchor): anchor for anchor in anchors}.values():
+        identity, position = anchor["span"], anchor["order"]
+        span = spans[identity]
+        by_span[identity].append(anchor)
+
+        # Interval endpoints come from observer records; interior native dependencies and explicit points remain.
+        if resources[span["resource"]]["kind"] == "stream" and (
+            identity not in device or span["begin"] < position < span["end"]
+        ):
+            points[span["resource"]].add(position)
+
+    points = {resource: sorted(values) for resource, values in points.items()}
+    for scope, span in device_spans.items():
+        references[span] -= sum(
+            port["name"] in {"device.enter", "device.complete"} for port in scopes[scope]["ports"]
+        )
+
+    discarded = set()
+    for identity in device:
+        span = spans[identity]
+        begin, end = span["begin"], span["end"]
+        positions = points.get(span["resource"], ())
+        left, right = bisect_left(positions, begin), bisect_right(positions, end)
+        bounds = [positions[left], positions[right - 1]] if left < right else []
+        payload = resources[span["resource"]]["payload"]
+        first = bisect_right(payload, begin, key=lambda interval: interval[1])
+        last = bisect_left(payload, end, key=lambda interval: interval[0])
+
+        if first < last:
+            bounds.extend((max(begin, payload[first][0]), min(end, payload[last - 1][1])))
+        if not bounds:
+            if references[identity] == 0:
+                discarded.add(identity)
+            continue
+
+        # Semantic device lifetime covers native work and required fences, not the observer's enclosing markers.
+        span["begin"], span["end"] = min(bounds), max(bounds)
+        if span["begin"] == span["end"]:
+            span["kind"] = "boundary"
+        for anchor in by_span[identity]:
+            if anchor["order"] == begin:
+                anchor["order"] = span["begin"]
+            elif anchor["order"] == end:
+                anchor["order"] = span["end"]
+
+    if not discarded:
+        return
+
+    for scope in scopes:
+        scope["ports"][:] = [port for port in scope["ports"] if port["at"]["span"] not in discarded]
+
+    # Publication ends interpretation: remap every surviving reference, including shared anchor objects, once.
+    positions = {
+        old: new for new, old in enumerate(index for index in range(len(spans)) if index not in discarded)
+    }
+    anchors = {id(anchor): anchor for anchor in span_references(result)}
+
+    for anchor in anchors.values():
+        anchor["span"] = positions[anchor["span"]]
+    result["spans"] = [span for index, span in enumerate(spans) if index not in discarded]
 
 
 class AscendObservation:
@@ -43,7 +120,7 @@ class AscendObservation:
         observed = set()
 
         for native, recorded in trace.synchronizations:
-            if native.record["api"] not in trace.stream_waits:
+            if native.record.api not in trace.stream_waits:
                 continue
             owner = trace.owner(trace.origin(trace.native_api(native)))
 
@@ -52,17 +129,17 @@ class AscendObservation:
             if recorded is None:
                 raise ValueError("named stream wait has no native event generation")
 
-            (task,) = trace.tasks[trace.native_api(recorded).record["args"]["connection_id"]]
+            (task,) = trace.tasks[trace.native_api(recorded).record.connection_id]
             if (
-                task.record["args"]["Task Type"] != "EVENT_RECORD"
-                or recorded.record["stream_status"] != 0
-                or recorded.record["stream"] != task.stream
-                or native.record["stream_status"] != 0
+                task.record.task_type != "EVENT_RECORD"
+                or recorded.record.stream_status != 0
+                or recorded.record.stream != task.stream
+                or native.record.stream_status != 0
             ):
                 raise ValueError("named stream wait changes its recorded producer stream")
 
             declarations.extend(
-                ((task.stream, waits[owner]["source"]), (native.record["stream"], waits[owner]["target"]))
+                ((task.stream, waits[owner]["source"]), (native.record.stream, waits[owner]["target"]))
             )
             observed.add(owner)
 
@@ -90,10 +167,10 @@ class AscendObservation:
         for row in coordinates:
             lane = row["resource"]
             resource = self.graph.resources[lane]
-            if resource["kind"] != "thread":
+            if resource.kind != "thread":
                 continue
 
-            thread = int(resource["identity"].split("/")[1])
+            thread = int(resource.identity.split("/")[1])
             observed = service.activity.get(thread)
             if observed is not None and observed[0] <= row["time_ns"] <= observed[1]:
                 positions[lane, thread].append((row["order"], row["time_ns"]))
@@ -136,22 +213,11 @@ class AscendObservation:
 
         self.queues.submissions()
 
-        # All producers declare payload; publish one union per resource before projection uses ordered ranges.
-        for resource in self.graph.resources:
-            ranges = sorted(resource["payload"])
-            resource["payload"] = []
-            for begin, end in ranges:
-                payload = resource["payload"]
-                if payload and begin <= payload[-1][1]:
-                    payload[-1][1] = max(payload[-1][1], end)
-                elif begin < end:
-                    payload.append([begin, end])
-
         result = {
             "environment": self.graph.raw["environment"],
-            "resources": self.graph.resources,
+            "resources": [resource.document() for resource in self.graph.resources],
             "scopes": self.graph.scopes,
-            "spans": self.graph.spans,
+            "spans": [span.document() for span in self.graph.spans],
             "dependencies": self.graph.dependencies,
         }
         trim_device_boundaries(result, self.graph.device)

@@ -144,9 +144,9 @@ void physical_geometry() {
         "stream"
     });
     auto & scope = graph.scopes.emplace_back();
-    scope.info.bindings = {
+    scope.info.bindings = std::make_shared<const Json>(Json{
         { "local_implementation", { { "backend", "sglang.srt.distributed.device_communicators.npu_communicator.NpuCommunicator" } } }
-    };
+    });
     scope.info.work = std::make_shared<const Json>(Json::object());
     scope.ports.push_back({
         "input.layout",
@@ -170,7 +170,9 @@ void physical_geometry() {
     descriptor = describe_work(graph, 0, context);
     require(descriptor->steps[0].features.at("output_shard_bytes") == 8 * mib, "TP8 64 MiB input makes 8 MiB scatter shard");
     group.operation = "all_to_all";
-    scope.info.bindings["local_implementation"]["backend"] = "hccl_a2a";
+    auto bindings = *scope.info.bindings;
+    bindings["local_implementation"]["backend"] = "hccl_a2a";
+    scope.info.bindings = std::make_shared<const Json>(std::move(bindings));
     group.peer_rows = PeerRows{
         { 990, 8, 3, 0, 0, 0, 0, 0 },
         { 990, 9, 6, 0, 0, 0, 0, 0 }

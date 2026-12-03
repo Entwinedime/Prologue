@@ -25,9 +25,9 @@ public:
         std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
     }
 
-    std::size_t size() const { return offsets_.size() - 1; }
+    [[nodiscard]] std::size_t size() const { return offsets_.size() - 1; }
 
-    std::span<const std::size_t> operator[](std::size_t event) const {
+    [[nodiscard]] std::span<const std::size_t> operator[](std::size_t event) const {
         return std::span(targets_).subspan(offsets_[event], offsets_[event + 1] - offsets_[event]);
     }
 
@@ -38,7 +38,7 @@ private:
 
 // Both graph qualification and time propagation need the same dependency order.
 template <class Adjacency>
-std::vector<std::size_t> dependency_order(const Adjacency & successors) {
+[[nodiscard]] std::vector<std::size_t> dependency_order(const Adjacency & successors) {
     std::vector<std::size_t> incoming(successors.size());
     for (std::size_t source = 0; source < successors.size(); ++source) {
         for (const auto target : successors[source]) ++incoming[target];

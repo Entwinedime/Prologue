@@ -6,8 +6,14 @@ from math import prod
 
 from prologue.common.interfaces import PlatformDomain
 
-from .abi import native_symbols
 from .placement import WorkerPlacement
+
+native_symbols = (
+    ("sglang", "communicator_attribute", "npu_communicator"),
+    ("sglang", "device_kv_manager", "sglang.srt.disaggregation.ascend.conn.AscendKVManager"),
+    ("sglang", "mha_pool", "sglang.srt.hardware_backend.npu.memory_pool_npu.NPUMHATokenToKVPool"),
+    ("sglang", "paged_allocator", "sglang.srt.hardware_backend.npu.allocator_npu.NPUPagedTokenToKVPoolAllocator"),
+)
 
 
 class Component:
@@ -28,6 +34,7 @@ class AscendDeviceRuntime:
     bind_worker = staticmethod(WorkerPlacement.bind_worker)
     markers = Component(".runtime.profiling", "AscendMarkers")
     profiling = Component(".runtime.profiling", "AscendProfiling")
+    lightweight_profile = Component(".runtime.profiling", "AscendLightweightProfile")
     host_profile = Component(".runtime.profiling", "AscendHostProfile")
     specializations = Component(".runtime.profiling", "AscendSpecializations")
     export = Component(".runtime.sampling", "AscendExport")
@@ -78,8 +85,8 @@ class AscendPlatformBackend:
     interval = Component(".trace_store", "Interval")
     thread_intervals = Component(".trace_store", "ThreadIntervals")
     recording = Component(".reference.recording", "SdkRecording")
-    reference_evidence = Component(".reference.checks", "NativeEffectEvidence")
-    stream_effects = Component(".reference.stream_effects", "StreamEffects")
+    reference_evidence = Component(".reference.verification", "NativeEffectEvidence")
+    stream_effects = Component(".reference.verification", "StreamEffects")
     image_tag = "ubuntu22.04"
     profile_glob = "*_ascend_pt"
 

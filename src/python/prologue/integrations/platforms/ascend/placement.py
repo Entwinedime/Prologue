@@ -4,19 +4,24 @@ import ctypes
 import json
 import os
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 
-def read_cpu_list(path: Path) -> tuple[int, ...]:
+def parse_cpu_list(value: str) -> tuple[int, ...]:
     cpus = []
-    for interval in path.read_text().strip().split(","):
+    for interval in value.strip().split(","):
         first, _, last = interval.partition("-")
         cpus.extend(range(int(first), int(last or first) + 1))
     return tuple(cpus)
 
 
-@dataclass(frozen=True)
+def read_cpu_list(path: Path) -> tuple[int, ...]:
+    return parse_cpu_list(path.read_text())
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerPlacement:
     physical_device: int
     numa_node: int
@@ -29,7 +34,7 @@ class WorkerPlacement:
     mpol_bind = 2
 
     @classmethod
-    def select(cls, physical_devices):
+    def select(cls, physical_devices: Sequence[int]) -> list["WorkerPlacement"]:
         peers = defaultdict(list)
         known = set()
         for entry in cls.pci_driver.glob("*/dev_id"):
@@ -60,7 +65,7 @@ class WorkerPlacement:
 
         return [placement[device] for device in physical_devices]
 
-    def bind_memory(self):
+    def bind_memory(self) -> None:
         numa = ctypes.CDLL("libnuma.so.1", use_errno=True)
         nodes = numa.numa_num_possible_nodes()
         if not 0 <= self.numa_node < nodes:
@@ -84,7 +89,7 @@ class WorkerPlacement:
             raise RuntimeError(f"kernel did not bind native worker memory to NUMA node {self.numa_node}")
 
     @classmethod
-    def bind_worker(cls, logical_device):
+    def bind_worker(cls, logical_device: int) -> None:
         encoded = os.environ.get(cls.environment)
         if encoded is None:
             raise RuntimeError("native worker placement is missing; launch capture through the host CLI")

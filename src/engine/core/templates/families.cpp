@@ -1,4 +1,5 @@
 #include "core/templates/selection.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -52,7 +53,7 @@ private:
         if (caller) {
             const auto & call = library_.definitions[*caller]->children[position.back()];
             for (const auto & [name, expression] : call.arguments) local["arguments"][name] = expression.document();
-            if (call.row) local["row_call"] = call.row->document();
+            if (call.row) local["row_call"] = graph_json(*call.row);
         }
 
         // An imported root has no observations in this library and cannot supply bodies to observed callers.
@@ -160,7 +161,7 @@ private:
             for (const auto & [name, expression] : call.arguments)
                 parameters.emplace(name, call.row ? expression : expression.substitute(arguments));
             auto path = rows;
-            if (call.row) path.push_back(call.row->document());
+            if (call.row) path.push_back(graph_json(*call.row));
             foreign_bindings(frame.children[child], owner, position + std::to_string(child) + "/", parameters, path, shared);
         }
     }

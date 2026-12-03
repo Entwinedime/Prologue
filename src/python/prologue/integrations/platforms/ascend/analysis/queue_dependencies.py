@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 
 from prologue.integrations.platforms.ascend.analysis.commands import (
     NativeStreamCall,
@@ -12,13 +13,31 @@ from prologue.integrations.platforms.ascend.analysis.commands import (
 )
 from prologue.integrations.platforms.ascend.trace_store import HOST_WAITS, Interval
 
-from .boundaries import resource_positions
+from .spans import AnchorRef, ObservedSpans, ResourceSlot, SpanDraft
+
+
+def resource_positions(
+    resources: Sequence[ResourceSlot], spans: Sequence[SpanDraft], anchors: Iterable[AnchorRef], kind: str,
+) -> dict[int, list[int]]:
+    """Index positions that can separate adjacent observations on one native lane."""
+
+    cuts = defaultdict(set)
+    for span in spans:
+        if resources[span.resource].kind == kind:
+            cuts[span.resource].update((span.begin, span.end))
+
+    for anchor in anchors:
+        resource = spans[anchor["span"]].resource
+        if resource in cuts:
+            cuts[resource].add(anchor["order"])
+
+    return {resource: sorted(positions) for resource, positions in cuts.items()}
 
 
 class QueueDependencies:
     """Resolve synchronization edges from recorded command positions and event generations."""
 
-    def __init__(self, graph):
+    def __init__(self, graph: ObservedSpans) -> None:
         self.graph = graph
         self.repeated_host_waits = set()
 
@@ -28,7 +47,7 @@ class QueueDependencies:
         source = task.source
         side = (
             "end"
-            if isinstance(source, NativeStreamCall) or source.record["args"]["Task Type"] == "EVENT_RECORD"
+            if isinstance(source, NativeStreamCall) or source.record.task_type == "EVENT_RECORD"
             else "begin"
         )
 
@@ -47,7 +66,7 @@ class QueueDependencies:
         span = self.graph.spans[at["span"]]
 
         # Charge up to native payload completion, excluding the next command's queue residence.
-        self.graph.span(span["scope"], span["resource"], task.end, task.end, "boundary")
+        self.graph.span(span.scope, span.resource, task.end, task.end, "boundary")
 
     def submissions(self) -> None:
         graph = self.graph
@@ -57,13 +76,13 @@ class QueueDependencies:
         prior, last = None, None
         for task in self.graph.payload:
             enclosing = self.graph.device_index.enclosing(Interval(task.begin, task.end, task.stream, {}))
-            owner = enclosing.record["span"]
+            owner = enclosing.record
             span = self.graph.spans[owner]
-            resource = span["resource"]
+            resource = span.resource
             region = bisect_right(ordered[resource], task.begin) - 1
 
             # Closed collectives own their internal progress. Other work can start only at its actual queue post.
-            if span["kind"] == "collective":
+            if span.kind == "collective":
                 release = ("collective", owner)
             else:
                 _, post = self.graph.streams.posting(task)
@@ -96,7 +115,7 @@ class QueueDependencies:
         wait_names: dict[int, int] = defaultdict(int)
         for native, recorded in self.graph.trace.synchronizations:
             row = native.record
-            stream_wait = row["api"] in waits
+            stream_wait = row.api in waits
             api = self.graph.trace.native_api(native)
             origin = self.graph.trace.origin(api)
             owner = self.graph.trace.owner(origin)
@@ -109,14 +128,14 @@ class QueueDependencies:
                 continue
 
             if stream_wait:
-                waiting = self.graph.streams.stream_calls[api.record["args"]["connection_id"]]
+                waiting = self.graph.streams.stream_calls[api.record.connection_id]
                 completion = self.graph.task_anchor(waiting)
                 self.submission(waiting)
             else:
                 completion = self.graph.host_anchor(native, "end")
 
             signal = None
-            if "Event" in row["api"]:
+            if "Event" in row.api:
                 previous_wait = None
                 if recorded is None:
                     raise ValueError("required event wait has no observed recording")
@@ -124,21 +143,21 @@ class QueueDependencies:
                 call = self.graph.trace.native_api(recorded)
                 tasks = [
                     self.graph.streams.task(task)
-                    for task in self.graph.trace.tasks[call.record["args"]["connection_id"]]
+                    for task in self.graph.trace.tasks[call.record.connection_id]
                 ]
-                signal = call.record["args"]["connection_id"]
+                signal = call.record.connection_id
             else:
-                stream = None if row["api"] == "aclrtSynchronizeDeviceWithTimeout" else row["stream"]
-                if stream is not None and row["stream_status"] != 0:
+                stream = None if row.api == "aclrtSynchronizeDeviceWithTimeout" else row.stream
+                if stream is not None and row.stream_status != 0:
                     raise ValueError("required stream synchronization has no native stream identity")
 
                 tasks = self.graph.streams.submitted(native.begin, stream)
 
                 # Keep the first target-frontier wait; repeated fences without new work add only CPU overhead.
-                resource = self.graph.spans[completion["span"]]["resource"]
+                resource = self.graph.spans[completion["span"]].resource
                 frontier = tuple(sorted((task.stream, task.end) for task in tasks))
                 caller = self.graph.host_anchor(origin)
-                caller_resource = self.graph.spans[caller["span"]]["resource"]
+                caller_resource = self.graph.spans[caller["span"]].resource
                 region = (
                     bisect_right(regions[resource], native.begin),
                     bisect_right(regions[caller_resource], origin.begin),
@@ -157,7 +176,7 @@ class QueueDependencies:
                     else [
                         identity
                         for identity, resource in enumerate(self.graph.resources)
-                        if resource["kind"] == "stream"
+                        if resource.kind == "stream"
                     ]
                 )
 
@@ -175,11 +194,11 @@ class QueueDependencies:
                     wait_names[owner] += 1
 
             if not stream_wait:
-                resource = self.graph.spans[completion["span"]]["resource"]
+                resource = self.graph.spans[completion["span"]].resource
                 self.graph.span(owner, resource, native.begin, native.end, "wait")
 
             self.completion_edges(
-                owner, signal, completion, tasks, event_wait="Event" in row["api"], signal_inputs=signal_inputs
+                owner, signal, completion, tasks, event_wait="Event" in row.api, signal_inputs=signal_inputs
             )
 
         if signal_inputs:
@@ -187,7 +206,7 @@ class QueueDependencies:
 
     def validate_wait_sources(self, api_names) -> None:
         for api in self.graph.trace.apis.values():
-            if api.record["args"]["id"] not in api_names:
+            if api.record.api_id not in api_names:
                 continue
             origin = self.graph.trace.origin(api)
             owner = self.graph.trace.owner(origin)
@@ -200,10 +219,10 @@ class QueueDependencies:
                 continue
 
             native = [
-                call for call in self.graph.trace.runtime_ranges.overlapping(api) if call.record["api"] in api_names
+                call for call in self.graph.trace.runtime_ranges.overlapping(api) if call.record.api in api_names
             ]
             if not native:
-                raise ValueError(f"required synchronization lacks native resource identity: {api.record['args']['id']}")
+                raise ValueError(f"required synchronization lacks native resource identity: {api.record.api_id}")
 
     def completion_edges(self, owner, signal, completion, tasks, *, event_wait, signal_inputs) -> None:
         if (owner, signal) in signal_inputs:

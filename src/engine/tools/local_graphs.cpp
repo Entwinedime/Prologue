@@ -13,7 +13,7 @@
 
 #include "core/contracts/json_io.hpp"
 #include "adapters/registry.hpp"
-#include "core/graph/graph.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/templates/library.hpp"
 #include "core/templates/selection.hpp"
 
@@ -72,7 +72,7 @@ private:
 int main(int argc, char ** argv) {
     try {
         if (argc == 4 && std::string_view(argv[1]) == "actions") {
-            auto observed = prologue::CoarseGraph::read(prologue::JsonFile(argv[2]).root());
+            auto observed = prologue::read_coarse_graph(prologue::JsonFile(argv[2]).root());
             const auto & adapter = prologue::framework(*observed.environment);
             const auto declarations = adapter.describe(std::move(observed));
             if (declarations.entries.empty()) throw std::invalid_argument("target contains no native actions");
@@ -120,7 +120,7 @@ int main(int argc, char ** argv) {
             try {
 
                 // Invocation inputs own the initialized environment, as in the formal execution trace.
-                record["graph"] = graphs.build(action, input.at("parameters").get<prologue::Parameters>(), input.at("work")).document(false);
+                record["graph"] = prologue::graph_document(graphs.build(action, input.at("parameters").get<prologue::Parameters>(), input.at("work")), false);
                 ++built;
             }
             catch (const std::exception & error) {

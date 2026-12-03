@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "core/contracts/context_values.hpp"
-#include "core/graph/graph.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/serving/resources/kv_pool.hpp"
 
 namespace prologue {
@@ -64,7 +64,7 @@ nlohmann::json service_estimates(const GraphTiming & timing) {
 void ExecutionTrace::inserted(const CoarseGraph & graph, std::span<const std::size_t> events, const GraphTiming & timing, std::int64_t time_ns) {
 
     // Input and template assets own the environment. The trace declares each shared context value before its first use.
-    auto document = graph.document(false);
+    auto document = graph_document(graph, false);
     for (auto & scope : document.at("scopes")) {
         ContextValues::encode(scope.at("work"), [this](const auto & value) { return context_value(value); });
     }
@@ -78,7 +78,7 @@ void ExecutionTrace::inserted(const CoarseGraph & graph, std::span<const std::si
 
 void ExecutionTrace::rejected_layout(const CoarseGraph & graph, std::string_view group, std::size_t step) {
     // This action has no timeline events. Preserve its own graph for comparison with the witnessed native call.
-    stream_ << nlohmann::json{{ "kind", "rejected_layout" }, { "group", group }, { "step", step }, { "graph", graph.document(false) }} << '\n';
+    stream_ << nlohmann::json{{ "kind", "rejected_layout" }, { "group", group }, { "step", step }, { "graph", graph_document(graph, false) }} << '\n';
 }
 
 void ExecutionTrace::connected(std::size_t source, std::size_t target, Relation relation, std::int64_t delay_ns,

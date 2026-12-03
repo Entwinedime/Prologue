@@ -1,4 +1,5 @@
 #include "core/templates/production.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/templates/entries.hpp"
 
 #include <algorithm>
@@ -249,7 +250,7 @@ private:
 
         // A template retains the binding site; observed row counts belong to a concrete invocation.
         if (frame.communication) frame.communication->peer_rows.reset();
-        frame.bindings = observed.info.bindings;
+        frame.bindings = *observed.info.bindings;
         if (frame.bindings.contains("state_input")) {
             frame.state_input = frame.bindings.at("state_input").get<std::string>();
             frame.bindings.erase("state_input");
@@ -268,7 +269,7 @@ private:
         }
         for (const auto & access : observed.kv_accesses) {
             if (!access.value.rule) throw std::invalid_argument("KV access has no declared member range rule at " + frame.site);
-            if (access.value.rule->evaluate(*observed.info.work) != access.value.regions)
+            if (access.value.rule->evaluate(read_token_members(*observed.info.work)) != access.value.regions)
                 throw std::invalid_argument("declared KV range differs from observation at " + frame.site);
 
             definition.kv_accesses.push_back({ access.value.access,

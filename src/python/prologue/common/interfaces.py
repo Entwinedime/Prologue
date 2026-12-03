@@ -31,6 +31,7 @@ class DeviceRuntime(Protocol):
     markers: type
     profiling: type
     host_profile: type
+    lightweight_profile: type
     specializations: type
     export: type
     copy_sampler: type

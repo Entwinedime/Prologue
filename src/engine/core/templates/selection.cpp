@@ -1,4 +1,5 @@
 #include "core/templates/selection.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -205,7 +206,7 @@ public:
                 if (call.row && call.row->member >= members.size()) {
                     chosen = {};
                     chosen.rejection = RejectedCall{path_, &source, &body, caller, Rejection::Parameters, parameters,
-                                                    {{"row_call", call.row->document()}, {"admitted", members.size()}}};
+                                                    {{"row_call", graph_json(*call.row)}, {"admitted", members.size()}}};
                     break;
                 }
                 const auto bound = call.bind(parameters, members);

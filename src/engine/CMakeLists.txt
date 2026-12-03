@@ -31,6 +31,8 @@ add_library(prologue_core
     core/graph/state.cpp
     core/graph/observation.cpp
     core/graph/graph.cpp
+    core/graph/graph_io.cpp
+    core/graph/coarsen.cpp
     core/serving/execution/timeline.cpp
     core/serving/execution/timing.cpp
     core/serving/execution/dependencies.cpp
@@ -84,3 +86,8 @@ add_executable(prologue_performance_tests core/performance/tests.cpp)
 target_link_libraries(prologue_performance_tests PRIVATE prologue_core)
 target_compile_options(prologue_performance_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 add_test(NAME prologue_performance_tests COMMAND prologue_performance_tests)
+
+add_executable(prologue_graph_tests core/graph/tests.cpp)
+target_link_libraries(prologue_graph_tests PRIVATE prologue_core)
+target_compile_options(prologue_graph_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+add_test(NAME prologue_graph_tests COMMAND prologue_graph_tests)

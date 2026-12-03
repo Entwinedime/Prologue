@@ -59,3 +59,19 @@
 - 跨语言逐纳秒一致性：`5,695` 条查询中 `2,566` 条成功求值（`2,351 covered` + `215 extrapolated`，覆盖 `57/73` 模型）`0 ns` 偏差，`3,129` 条缺口一致；`kv_cache_write` 按 `phase` 拆分后 Decode 留出中位 `13.14%`（Controlled `11.79%`）、Extend `12.16%`（彻底消除 `-73.6%..-84.2%` 低估），`64 KiB` 空带诚实拒覆盖；真实 `qwen8-tp2` 观察图实证两 rank 共享命中 Tier 2 `model_ref=15,19`（各 `888` 次）；13/13 `PredictionSeal` 密码学校验通过，`long-decode-c1` 完整自主回放相对无插桩 910B3 参考 `median_tpot_ms -0.15%`、`tps +0.38%`、`p95_ttft_ms +4.20%`（并透明披露 `9.0857×` 最大外推倍率），5 场多并发回放诚实停于设备 `VocabParallelEmbedding` `interval=67` 交接给 Phase 5。
 
 **结论与交接：** Phase 2（Closure A）正式收官，显式提交并推送 `physics-modeling-and-modernization`，立即转入第一重心下半程 **Phase 3（Closure B：图粗化、探针与硬件平台底层闭包）**。
+
+## 2026-12-03 — Phase 3 收官（PASS）：Closure B 因果保真 Host 粗化、探针硬化与双模平台底层落地
+
+**范围：** 完成第一重心下半程 **Phase 3（Closure B：`src/engine/core/graph/` + `src/probes/` + `src/python/prologue/integrations/{platforms,runtimes}/`）** 及最小外部调用/Docker 同步（详见 [phase3/plan.md](phase3/plan.md)）。
+
+**核心改动与工程质量：**
+- **因果保真两级 Host 异步发射粗化与 `core/graph/` 零 JSON 化**：新增 `coarsen.{hpp,cpp}` 与 `graph_io.{hpp,cpp}`、`tests.cpp`，7 个 `core/graph/` 领域头对 `nlohmann/json.hpp` 传递包含归零；落地两级 `control -> submission -> stream` 发射突发折叠、受本 action 控制链包夹的跨线程等待局部化、基于 `ThreadVisibility` + `release_limit` 的结构化跨 invocation 观察者判定、`ProjectionEvidence::work_bursts` 有效活性时长守恒，并同步切断 `work_features.cpp` 中 `WorkKind::Host` 对设备 KV 读特征的继承。
+- **探针并发硬化与双模低畸变采集**：新增 `src/probes/ascend/fd.hpp` 与并发单测，落地 `runtime_timing.cpp` 同一代际无锁 `session_epoch` + `seq_cst` Dekker 协议、`native_calls.cpp` ARM64 `release/acquire` 双重发布链与冷启动 `halSqCqAllocate` 发现、`thread_activity.cpp` `poll()` 修复与 `gloo_timing.cpp` C-ABI 硬化；Python 侧合并删除 5 个冗余旧文件，抽离纯核分段仿射 `ascend/clock.py`，在 `trace_store.py` 单边界完成 SDK/驱动 wire 强类型解码，落地 `--performance-timing` 独立 NPU-only `Level0` 轻量采集通道。
+
+**验证与审查闭环：**
+- 经过 3 轮跨模型严格审查（[review-r1.md](phase3/reviews/review-r1.md) 4 项 Must Fix → [review-r2.md](phase3/reviews/review-r2.md) 2 项定点收口 → [review-r3.md](phase3/reviews/review-r3.md) 一致裁决 **PASS**，0 Must Fix，全部临时 `*.gpt-suggestions.md` 已核验后清除）；
+- **Layer 1**：GCC 13.3 Release 与 Debug ASan/UBSan 0 警告且 CTest 2/2 全绿、7 领域头 0 `nlohmann` 命中、GCC 11.4 探针编译 0 警告且默认 `LD_PRELOAD` 下 CTest 2/2 全绿、探针 TSan（0 race）与 ASan/UBSan（0 leak/UB）2/2 通过、`ruff check` 零告警、Python 3.11/3.12 与 `control` 无 `torch_npu` 隔离导入/单测全通；
+- **Layer 2**：7 组真实多拓扑重新投影 SHA-256 逐字节一致，Host 压缩 `0.6520×–0.8193×`、Edges 压缩 `0.8701×–0.9762×`（零净膨胀），action 与 whole-graph 双口径 7/7 通过（`2,459/2,459` 等待前沿、`13,456/13,456` 命令接受序），`2,338` 跨 dequeue burst / `4,954` 空隙剔除 `0 ns` 偏差，24 组长窗漂移（线性 `0 ns`、非线性最坏 `834 ns` vs 双端点 `7.5 ms`）与 7 拓扑 `NativeEffectEvidence` 命名流/信号等待分支全过；
+- **Layer 3（Ascend 910B3 同镜像长窗 4 模式实测）**：2,048 output tokens 中位 E2E 依次为无插桩基线 `35.919 s`、全量 Structural `262.580 s`（`3.56 GB`）、轻量 `--performance-timing` `38.518 s`（`+7.24%`，较全量降 `85.3%`、落盘降 `87.4%`、0 JSONL，导出 `253,077` kernel + `38,036` HCCL）、`host-timing` `44.967 s`；长流 `extended` rank 0 Host 压缩至 `0.7473×`、Edges 降至 `0.9641×`（`-93,178` 边），跨 dequeue exact 配对短窗 `9,799/9,799`、长窗 `78,411/78,414`。
+
+**结论与交接：** Phase 3（Closure B）正式收官，显式提交并推送 `physics-modeling-and-modernization`，第一重心（Phase 2–3）圆满落地，立即转入 **Phase 4（Closure C：C++23 仿真引擎全核心收口闭包）**。

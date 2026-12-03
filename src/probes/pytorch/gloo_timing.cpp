@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <stdexcept>
 #include <dlfcn.h>
 #include <mutex>
 #include <time.h>
@@ -32,6 +32,7 @@ struct Posting {
 };
 
 std::atomic_bool observing = false;
+std::atomic_bool failed = false;
 std::mutex mutex;
 std::uint64_t next_ticket = 1;
 std::unordered_map<const void *, std::uint64_t> pending;
@@ -40,7 +41,10 @@ thread_local Posting posting;
 
 std::uint64_t timestamp() {
     timespec now {};
-    if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) std::abort();
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) {
+        failed.store(true, std::memory_order_relaxed);
+        return 0;
+    }
     return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(now.tv_nsec);
 }
 
@@ -52,7 +56,7 @@ Function native(const char * symbol) {
     const auto target = library ? reinterpret_cast<Function>(dlsym(library, symbol)) : nullptr;
     if (!target) {
         std::fprintf(stderr, "Cannot resolve native Gloo symbol %s: %s\n", symbol, dlerror());
-        std::abort();
+        throw std::runtime_error("missing native Gloo transport entry point");
     }
     return target;
 }
@@ -60,7 +64,7 @@ Function native(const char * symbol) {
 void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) {
     if (!posting.ticket) return;
 
-    const std::lock_guard lock(mutex);
+    const std::scoped_lock lock(mutex);
     if (!observing.load(std::memory_order_relaxed)) return;
     if (posting.buffer) {
 
@@ -85,15 +89,19 @@ using NativeCompletion = void (*)(void *, int);
 
 void complete(NativeCompletion original, void * buffer, bool receiving, int peer) {
     std::uint64_t ticket = 0;
-    if (observing.load(std::memory_order_relaxed)) {
-        const std::lock_guard lock(mutex);
-        if (const auto match = pending.find(buffer); match != pending.end()) {
-            const auto & endpoint = endpoints.at(match->second);
-            if (endpoint.receiving == receiving && endpoint.sample.peer == peer) {
-                ticket = match->second;
-                pending.erase(match);
+    try {
+        if (observing.load(std::memory_order_relaxed)) {
+            const std::scoped_lock lock(mutex);
+            if (const auto match = pending.find(buffer); match != pending.end()) {
+                const auto & endpoint = endpoints.at(match->second);
+                if (endpoint.receiving == receiving && endpoint.sample.peer == peer) {
+                    ticket = match->second;
+                    pending.erase(match);
+                }
             }
         }
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
     }
 
     if (!ticket) {
@@ -106,40 +114,63 @@ void complete(NativeCompletion original, void * buffer, bool receiving, int peer
     original(buffer, peer);
     const auto end = timestamp();
     const auto thread = gettid();
-    const std::lock_guard lock(mutex);
-    if (const auto row = endpoints.find(ticket); row != endpoints.end()) {
-        row->second.sample.completion_begin_ns = begin;
-        row->second.sample.completion_end_ns = end;
-        row->second.sample.completion_thread = thread;
+    try {
+        const std::scoped_lock lock(mutex);
+        if (const auto row = endpoints.find(ticket); row != endpoints.end()) {
+            row->second.sample.completion_begin_ns = begin;
+            row->second.sample.completion_end_ns = end;
+            row->second.sample.completion_thread = thread;
+        }
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
     }
 }
 
 } // namespace
 
-extern "C" void prologue_gloo_begin_window() {
-    const std::lock_guard lock(mutex);
-    pending.clear();
-    endpoints.clear();
-    observing.store(true, std::memory_order_relaxed);
-}
-
-extern "C" std::uint64_t prologue_gloo_begin_post(int receiving) {
-    const std::lock_guard lock(mutex);
-    posting = observing.load(std::memory_order_relaxed) ? Posting{ next_ticket++, receiving != 0, nullptr } : Posting{};
-    return posting.ticket;
-}
-
-extern "C" void prologue_gloo_end_post() { posting = {}; }
-
-extern "C" void prologue_gloo_capture(const std::uint64_t * tickets, std::size_t count, GlooSample * output) {
-    const std::lock_guard lock(mutex);
-    observing.store(false, std::memory_order_relaxed);
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto found = endpoints.find(tickets[index]);
-        output[index] = found == endpoints.end() ? GlooSample{} : found->second.sample;
+extern "C" int prologue_gloo_begin_window() noexcept {
+    try {
+        const std::scoped_lock lock(mutex);
+        pending.clear();
+        endpoints.clear();
+        failed.store(false, std::memory_order_relaxed);
+        observing.store(true, std::memory_order_relaxed);
+        return 0;
+    } catch (...) {
+        return -1;
     }
-    pending.clear();
-    endpoints.clear();
+}
+
+extern "C" std::uint64_t prologue_gloo_begin_post(int receiving) noexcept {
+    try {
+        const std::scoped_lock lock(mutex);
+        posting = observing.load(std::memory_order_relaxed) ? Posting{ next_ticket++, receiving != 0, nullptr } : Posting{};
+        return posting.ticket;
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+extern "C" void prologue_gloo_end_post() noexcept { posting = {}; }
+
+extern "C" int prologue_gloo_capture(const std::uint64_t * tickets, std::size_t count, GlooSample * output) noexcept {
+    try {
+        const std::scoped_lock lock(mutex);
+        observing.store(false, std::memory_order_relaxed);
+        const bool valid = count == 0 || (tickets && output);
+        if (valid) {
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto found = endpoints.find(tickets[index]);
+                output[index] = found == endpoints.end() ? GlooSample{} : found->second.sample;
+            }
+        }
+        pending.clear();
+        endpoints.clear();
+        return valid && !failed.load(std::memory_order_relaxed) ? 0 : -1;
+    } catch (...) {
+        return -1;
+    }
 }
 
 // Interpose the pinned TCP transport ABI without importing Torch types into the adapter.
@@ -152,13 +183,21 @@ extern "C" void gloo_receive_ready(void *, int) asm("_ZN4gloo9transport3tcp13Unb
 
 void gloo_send(void * buffer, int peer, std::uint64_t slot, std::size_t offset, std::size_t bytes) {
     static const auto original = native<NativePost>("_ZN4gloo9transport3tcp13UnboundBuffer4sendEimmm");
-    track(buffer, false, peer, slot);
+    try {
+        track(buffer, false, peer, slot);
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+    }
     original(buffer, peer, slot, offset, bytes);
 }
 
 void gloo_receive(void * buffer, int peer, std::uint64_t slot, std::size_t offset, std::size_t bytes) {
     static const auto original = native<NativePost>("_ZN4gloo9transport3tcp13UnboundBuffer4recvEimmm");
-    track(buffer, true, peer, slot);
+    try {
+        track(buffer, true, peer, slot);
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+    }
     original(buffer, peer, slot, offset, bytes);
 }
 

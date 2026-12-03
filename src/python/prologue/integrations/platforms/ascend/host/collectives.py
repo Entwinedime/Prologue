@@ -5,9 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from prologue.common.cost import RendezvousService
-from prologue.integrations.platforms.ascend.trace_store import (
-    DeviceCalibration,
-)
+from prologue.common.observation import DeviceCalibration
 
 
 @dataclass(frozen=True, slots=True)

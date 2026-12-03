@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "core/graph/graph.hpp"
+#include "core/graph/graph_io.hpp"
 
 namespace prologue {
 
@@ -42,8 +42,8 @@ std::string transport_operand(const GraphScope & scope, NamedFeatures & axes) {
         { "implementation", scope.info.implementation },
         {          "ports",          std::move(ports) },
     };
-    const auto local = scope.info.bindings.find("local_implementation");
-    if (local != scope.info.bindings.end()) identity["local_implementation"] = *local;
+    const auto local = scope.info.bindings->find("local_implementation");
+    if (local != scope.info.bindings->end()) identity["local_implementation"] = *local;
     if (group.peer_rows) {
         auto names = nlohmann::json::array();
         for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
@@ -101,7 +101,7 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     phase = info.work->value("phase", "");
 
     // A local KV read gives the work an independent context-length and attention coordinate.
-    const bool reads_kv = std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
+    const bool reads_kv = kind != WorkKind::Host && std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
     auto & members = axes["batch.members"];
     auto & tokens = axes["batch.query_tokens"];
     for (const auto & member : *batch) {
@@ -119,7 +119,12 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     }
 }
 
-WorkCoordinates::WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size()) {}
+namespace {
+constexpr auto work_kinds = static_cast<std::size_t>(WorkKind::Boundary) + 1;
+} // namespace
+
+WorkCoordinates::WorkCoordinates(const CoarseGraph & graph)
+    : graph_(graph), by_scope_((graph.scopes.size() * work_kinds + 1) / 2) {}
 
 std::size_t WorkCoordinates::index(const GraphWork & work) {
     const auto & scope = graph_.scopes[work.scope];
@@ -128,8 +133,8 @@ std::size_t WorkCoordinates::index(const GraphWork & work) {
         return points_.size() - 1;
     }
 
-    // Only a peer service inherits the rendezvous operand. All other ordinary intervals share local geometry.
-    auto & index = by_scope_[work.scope][work.kind == WorkKind::Collective];
+    const auto offset = work.scope * work_kinds + static_cast<std::size_t>(work.kind);
+    auto & index = by_scope_[offset / 2][offset % 2];
     if (!index) {
         index = points_.size();
         points_.emplace_back(scope, work.kind);
@@ -176,8 +181,8 @@ std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size
     else if (!context.attributes.contains("topology_link")) return {};
     local.attributes.emplace("group_size", static_cast<std::int64_t>(group.members.size()));
 
-    const auto implementation = scope.info.bindings.find("local_implementation");
-    if (implementation == scope.info.bindings.end()) return {};
+    const auto implementation = scope.info.bindings->find("local_implementation");
+    if (implementation == scope.info.bindings->end()) return {};
     const auto backend = implementation->value("backend", "");
     const TensorObservation * operand = nullptr;
     for (const auto & port : scope.ports) {

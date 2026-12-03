@@ -1,7 +1,5 @@
 #include "core/graph/graph.hpp"
 
-#include "core/contracts/json_io.hpp"
-
 #include "core/graph/dependency_order.hpp"
 
 #include <algorithm>
@@ -9,7 +7,6 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <ostream>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -18,285 +15,9 @@
 #include <utility>
 
 namespace prologue {
-namespace {
-
-std::size_t identity(JsonValue value) {
-    const auto coordinate = value.integer();
-    if (coordinate < 0) throw std::invalid_argument("graph identity must be a nonnegative integer");
-    return static_cast<std::size_t>(coordinate);
-}
-
-} // namespace
-
-CoarseGraph CoarseGraph::read(JsonValue source) {
-    CoarseGraph result;
-    result.environment = std::make_shared<const nlohmann::json>(source.at("environment").materialize());
-    for (const auto & resource : source.at("resources").array()) result.resources.push_back(Resource::read(resource.materialize()));
-
-    for (const auto & scope : source.at("scopes").array()) {
-        GraphScope observed{ ScopeInfo::read(scope.materialize({"ports", "kv_accesses", "slot_accesses", "communication"})), {} };
-        if (scope.contains("communication")) observed.communication = CommunicationGroup::read(scope.at("communication").materialize());
-        for (const auto & port : scope.at("ports").array()) {
-            GraphPort boundary{ std::string(port.at("name").text()),
-                                direction_kind(port.at("direction").text()),
-                                port_use(port.at("use").text()),
-                                relation_kind(port.at("relation").text()),
-                                identity(port.at("event")),
-                                std::nullopt };
-            if (port.contains("tensor") && !port.at("tensor").is_null()) boundary.tensor = TensorObservation::read(port.at("tensor").materialize(), observed.info);
-            if (port.contains("wait")) {
-                const auto & wait = port.at("wait");
-                boundary.wait = StreamWait<std::size_t>{ identity(wait.at("resource")), identity(wait.at("begin")) };
-            }
-            if (port.contains("rendezvous")) boundary.rendezvous = identity(port.at("rendezvous"));
-            if (boundary.use == PortUse::Signal) boundary.signal = port.at("signal").text();
-            observed.ports.push_back(std::move(boundary));
-        }
-        for (const auto & access : scope.at("kv_accesses").array())
-            observed.kv_accesses.push_back({ KvAccess::read(access.materialize()), identity(access.at("start")), identity(access.at("finish")) });
-        for (const auto & access : scope.at("slot_accesses").array())
-            observed.slot_accesses.push_back({ SlotAccess::read(access.materialize()), identity(access.at("start")), identity(access.at("finish")) });
-        result.scopes.push_back(std::move(observed));
-    }
-
-    for (const auto & event : source.at("events").array())
-        result.events.push_back({ identity(event.at("scope")), identity(event.at("resource")) });
-    for (const auto & piece : source.at("work").array())
-        result.work.push_back({ identity(piece.at("scope")),
-                                identity(piece.at("resource")),
-                                work_kind(piece.at("kind").text()),
-                                identity(piece.at("start")),
-                                identity(piece.at("finish")), piece.contains("copy") ? TensorCopy::read(piece.materialize()) : nullptr });
-    for (const auto & edge : source.at("edges").array())
-        result.edges.push_back({ identity(edge.at("source")), identity(edge.at("target")), relation_kind(edge.at("kind").text()) });
-
-    result.validate();
-    return result;
-}
-
-namespace {
-
-using Json = nlohmann::json;
-
-template<class Accesses>
-Json access_documents(const Accesses & accesses) {
-    auto records = Json::array();
-    for (const auto & access : accesses) {
-        auto value = access.value.document();
-        value["start"] = access.start;
-        value["finish"] = access.finish;
-        records.push_back(std::move(value));
-    }
-    return records;
-}
-
-Json scope_document(const GraphScope & scope) {
-    auto record = scope.info.document();
-    if (scope.communication) record["communication"] = scope.communication->document();
-    record["slot_accesses"] = access_documents(scope.slot_accesses);
-    record["kv_accesses"] = access_documents(scope.kv_accesses);
-    auto ports = Json::array();
-    for (const auto & port : scope.ports) {
-        Json boundary{
-            { "name", port.name }, { "direction", direction_name(port.direction) }, { "use", port_use_name(port.use) },
-            { "relation", relation_name(port.relation) }, { "event", port.event }
-        };
-        if (port.tensor) boundary["tensor"] = port.tensor->document();
-        if (port.wait) boundary["wait"] = {{ "resource", port.wait->resource }, { "begin", port.wait->begin }};
-        if (port.rendezvous) boundary["rendezvous"] = *port.rendezvous;
-        if (port.use == PortUse::Signal) boundary["signal"] = port.signal;
-        ports.push_back(std::move(boundary));
-    }
-    record["ports"] = std::move(ports);
-    return record;
-}
-
-template<class Value, class Array>
-void graph_fields(const CoarseGraph & graph, bool include_environment, const Json * evidence, Value value, Array array) {
-    // Preserve the canonical object's sorted keys in both JSON output paths.
-    array("edges", graph.edges, [](const GraphEdge & edge) -> Json {
-        return {{ "kind", relation_name(edge.kind) }, { "source", edge.source }, { "target", edge.target }};
-    });
-    if (include_environment) {
-        static const Json empty;
-        value("environment", graph.environment ? *graph.environment : empty);
-    }
-    array("events", graph.events, [](const GraphEvent & event) -> Json {
-        return {{ "resource", event.resource }, { "scope", event.scope }};
-    });
-    if (evidence) value("evidence", *evidence);
-    array("resources", graph.resources, [](const Resource & resource) { return resource.document(); });
-    array("scopes", graph.scopes, scope_document);
-    array("work", graph.work, [](const GraphWork & piece) {
-        Json row = {{ "finish", piece.finish }, { "kind", work_name(piece.kind) }, { "resource", piece.resource },
-                    { "scope", piece.scope }, { "start", piece.start }};
-        if (piece.copy) row["copy"] = piece.copy->document();
-        return row;
-    });
-}
-
-} // namespace
-
-Json CoarseGraph::document(bool include_environment) const {
-    auto result = Json::object();
-    graph_fields(*this, include_environment, nullptr, [&](std::string_view key, const Json & value) { result[key] = value; },
-                 [&](std::string_view key, const auto & rows, auto encode) {
-        Json::array_t array;
-        array.reserve(rows.size());
-        for (const auto & row : rows) array.push_back(encode(row));
-        result[key] = std::move(array);
-    });
-    return result;
-}
-
-void CoarseGraph::write(std::ostream & output, const Json * evidence) const {
-    char separator = '{';
-    const auto field = [&](std::string_view key) {
-        output << std::exchange(separator, ',') << '"' << key << "\":";
-    };
-    graph_fields(*this, true, evidence, [&](std::string_view key, const Json & value) { field(key); output << value; },
-                 [&](std::string_view key, const auto & rows, auto encode) {
-        field(key);
-        output << '[';
-        for (auto row = rows.begin(); row != rows.end(); ++row) {
-            if (row != rows.begin()) output << ',';
-            output << encode(*row);
-        }
-        output << ']';
-    });
-    output << '}';
-}
-
 bool CoarseGraph::contains(std::size_t scope, std::size_t descendant) const {
     while (descendant > scope) descendant = *scopes[descendant].info.parent;
     return descendant == scope;
-}
-
-ActionLayout CoarseGraph::action_layout() const {
-    std::vector<std::vector<std::size_t>> children(scopes.size()), owned(scopes.size());
-    for (std::size_t scope = 1; scope < scopes.size(); ++scope) children[*scopes[scope].info.parent].push_back(scope);
-    std::vector<std::size_t> order{0}, scope_ids(scopes.size());
-    order.reserve(scopes.size());
-    for (std::size_t position = 0; position < order.size(); ++position) {
-        const auto scope = order[position];
-        scope_ids[scope] = position;
-        for (const auto child : children[scope]) order.push_back(child);
-    }
-    for (std::size_t event = 0; event < events.size(); ++event) owned[events[event].scope].push_back(event);
-
-    // Equal resource roles can occur in one action. Their uses distinguish the lanes without native IDs.
-    struct LaneUse {
-        std::vector<std::size_t> owners;
-        std::vector<std::tuple<std::size_t, Direction, std::string_view>> ports;
-        std::vector<std::pair<std::size_t, WorkKind>> work;
-        auto operator<=>(const LaneUse &) const = default;
-    };
-    const auto internal_resource_port = [](std::size_t scope, const auto & port) {
-        return scope == 0 && (port.name.starts_with("resource.enter/") || port.name.starts_with("resource.exit/"));
-    };
-    std::vector<LaneUse> uses(resources.size());
-    for (const auto scope : order) {
-        for (const auto event : owned[scope]) uses[events[event].resource].owners.push_back(scope_ids[scope]);
-        for (const auto & port : scopes[scope].ports) {
-            if (!internal_resource_port(scope, port))
-                uses[events[port.event].resource].ports.emplace_back(scope_ids[scope], port.direction, port.name);
-        }
-    }
-    for (const auto & piece : work) uses[piece.resource].work.emplace_back(scope_ids[piece.scope], piece.kind);
-
-    using Lane = std::tuple<ResourceKind, std::int64_t, std::string_view, bool>;
-    std::map<Lane, std::vector<std::size_t>> lanes;
-    for (std::size_t resource = 0; resource < resources.size(); ++resource) {
-        if (uses[resource].owners.empty()) continue;
-        const auto & lane = resources[resource];
-        lanes[{lane.kind, lane.rank, lane.role, lane.serial}].push_back(resource);
-    }
-    auto logical_resources = nlohmann::json::array();
-    std::vector<std::size_t> resource_ids(resources.size());
-    for (auto & [lane, group] : lanes) {
-        const auto & [kind, rank, role, serial] = lane;
-        if (group.size() > 1) {
-            for (const auto resource : group) {
-                std::ranges::sort(uses[resource].ports);
-                std::ranges::sort(uses[resource].work);
-            }
-            std::ranges::sort(group, std::less{}, [&](auto resource) -> const LaneUse & { return uses[resource]; });
-            if (std::ranges::adjacent_find(group, std::equal_to{}, [&](auto resource) -> const LaneUse & { return uses[resource]; }) != group.end())
-                throw std::invalid_argument("action timing has indistinguishable uses of resource role " + std::string(role));
-        }
-        for (const auto resource : group) {
-            resource_ids[resource] = logical_resources.size();
-            logical_resources.push_back({resource_name(kind), rank, role, serial});
-        }
-    }
-
-    // Keep the template's within-scope boundary order on each logical lane. Raw graph IDs never cross runs.
-    ActionLayout result;
-    std::vector<std::size_t> event_ids(events.size());
-    auto declarations = nlohmann::json::array();
-    for (const auto scope : order) {
-        auto & local = owned[scope];
-        std::stable_sort(local.begin(), local.end(), [&](auto left, auto right) {
-            return resource_ids[events[left].resource] < resource_ids[events[right].resource];
-        });
-        auto positions = nlohmann::json::array();
-        for (const auto event : local) {
-            event_ids[event] = result.events.size();
-            result.events.push_back(event);
-            positions.push_back(resource_ids[events[event].resource]);
-        }
-        const auto & info = scopes[scope].info;
-        const nlohmann::json parent = info.parent ? nlohmann::json(scope_ids[*info.parent]) : nullptr;
-        declarations.push_back({parent, info.role, info.site, info.implementation, std::move(positions)});
-    }
-
-    auto interfaces = nlohmann::json::array();
-    for (const auto scope : order) {
-        for (const auto & port : scopes[scope].ports) {
-            if (internal_resource_port(scope, port)) continue;
-            const nlohmann::json wait = port.wait ? nlohmann::json(event_ids[port.wait->begin]) : nullptr;
-            const nlohmann::json rendezvous = port.rendezvous ? nlohmann::json(event_ids[*port.rendezvous]) : nullptr;
-            interfaces.push_back({scope_ids[scope], port.name, direction_name(port.direction), event_ids[port.event], wait, rendezvous});
-        }
-    }
-    std::sort(interfaces.begin(), interfaces.end());
-
-    auto intervals = nlohmann::json::array();
-    for (const auto & piece : work) {
-        intervals.push_back({scope_ids[piece.scope], work_name(piece.kind), event_ids[piece.start], event_ids[piece.finish]});
-        if (piece.copy) intervals.back().push_back(piece.copy->document());
-    }
-    std::sort(intervals.begin(), intervals.end());
-    result.identity = {std::move(logical_resources), std::move(declarations), std::move(interfaces), std::move(intervals)};
-    return result;
-}
-
-std::vector<HostTail> CoarseGraph::action_host_tails() const {
-    const auto & root = scopes.front();
-    std::set<std::size_t> host_finishes;
-    for (const auto & piece : work) {
-        if (piece.scope == 0 && piece.kind == WorkKind::Host) host_finishes.insert(piece.finish);
-    }
-
-    std::set<std::size_t> named;
-    for (const auto & port : root.ports) {
-        if (!port.name.starts_with("resource.enter/") && !port.name.starts_with("resource.exit/"))
-            named.insert(port.event);
-    }
-
-    std::vector<HostTail> tails;
-    for (const auto & port : root.ports) {
-        if (!port.name.starts_with("resource.exit/")) continue;
-        const auto lane = events[port.event].resource;
-        const auto & resource = resources[lane];
-        if (resource.kind != ResourceKind::Thread || named.contains(port.event)
-            || !host_finishes.contains(port.event))
-            continue;
-
-        // The role's release is a boundary of the action even when its internal submissions differ.
-        tails.push_back({ { root.info.role, root.info.site, root.info.implementation, resource.role }, port.event });
-    }
-    return tails;
 }
 
 std::size_t CoarseGraph::common_scope(std::size_t left, std::size_t right) const {
@@ -314,7 +35,7 @@ const GraphPort & GraphScope::port(std::string_view name, Direction direction) c
 }
 
 void CoarseGraph::validate() const {
-    if (!environment || !environment->is_object() || scopes.empty())
+    if (!environment || scopes.empty())
         throw std::invalid_argument("coarse graph requires an environment and a root scope");
     validate_resources();
     validate_events();
@@ -358,14 +79,13 @@ void CoarseGraph::validate_ports(OrderedIntervals & ordered_intervals) const {
             if (!packed.tensor || !packed.tensor->packing || !source.tensor || !destination.tensor)
                 throw std::invalid_argument("row call requires its input slice, written slice and packed parent output");
             const auto & slice = packed.tensor->packing->slices.at(row->member);
-            const auto length = slice.at("target")[1].get<std::int64_t>() - slice.at("target")[0].get<std::int64_t>();
-            const auto members = admitted_members(*scopes[scope].info.work);
+            const auto length = slice.target_end - slice.target_begin;
             const std::vector<std::int64_t> shape{ length };
             auto & writes = row_writers[{*parent, row->parent_port}];
             if (writes.members.empty()) writes.source_storage = source.tensor->storage;
             if (writes.source_storage != source.tensor->storage || packed.use != PortUse::Data || destination.use != PortUse::Data
-                || members.size() != 1 || members.front() != scopes[*parent].info.work->at("members").at(row->member)
-                || members.front().at("id") != slice.at("request") || source.tensor->shape != shape || destination.tensor->shape != shape
+                || !scopes[scope].info.admits_row_of(scopes[*parent].info, row->member, slice.request)
+                || source.tensor->shape != shape || destination.tensor->shape != shape
                 || destination.tensor->storage != packed.tensor->storage || destination.tensor->dtype != packed.tensor->dtype
                 || destination.tensor->writer != scope || !writes.members.insert(row->member).second)
                 throw std::invalid_argument("row call does not own the declared member and destination slice");
@@ -443,10 +163,7 @@ void CoarseGraph::validate_state_access(OrderedIntervals & ordered_intervals) co
             if (resource != events[access.finish].resource) throw std::invalid_argument("state access interval changes execution resource");
             ordered_intervals.emplace(access.start, access.finish);
         };
-        for (const auto & access : scopes[scope].kv_accesses) {
-            access.value.slice.validate();
-            check_interval(access);
-        }
+        for (const auto & access : scopes[scope].kv_accesses) check_interval(access);
         for (const auto & access : scopes[scope].slot_accesses) {
             if (access.value.field.empty() || access.value.members.empty()) throw std::invalid_argument("slot access has an incomplete binding");
             check_interval(access);

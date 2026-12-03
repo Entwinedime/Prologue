@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "core/contracts/context_values.hpp"
-#include "core/graph/graph.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/serving/observer.hpp"
 
 namespace prologue {
@@ -231,7 +231,7 @@ GraphTiming measured_timing(const CoarseGraph & graph, const ActionLayout & layo
 }
 
 void bind_host_tails(const CoarseGraph & graph, const nlohmann::json & observed, std::vector<BoundaryCondition> & conditions) {
-    const auto candidates = graph.action_host_tails();
+    const auto candidates = action_host_tails(graph);
     for (const auto & tail : candidates) {
         if (std::ranges::count(candidates, tail.identity, &HostTail::identity) != 1) continue;
         const auto identity = [](const auto & row) -> const nlohmann::json & { return row.at("identity"); };
@@ -248,7 +248,7 @@ void bind_host_tails(const CoarseGraph & graph, const nlohmann::json & observed,
 
 GraphTiming InvocationInput::timing(const CoarseGraph & graph, ExecutionObserver * observer) const {
     if (layouts) {
-        const auto layout = graph.action_layout();
+        const auto layout = action_layout(graph);
         if (layout.identity == layouts->at(record.at("layout").get<std::size_t>())) return measured_timing(graph, layout, record);
         if (!record.contains("boundaries")) {
             if (observer) observer->rejected_layout(graph, position.group, position.step);

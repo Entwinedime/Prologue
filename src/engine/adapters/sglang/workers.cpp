@@ -1,4 +1,5 @@
 #include "adapters/sglang/workers.hpp"
+#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -149,7 +150,7 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
             communication.channel = instance + "/" + target.at("channel").get<std::string>();
             if (frame.bindings.contains("required_peers")) {
                 const auto & key = frame.bindings.at("required_peers").get_ref<const std::string &>();
-                auto rows = PeerRows::read(work.at("expert_traffic").at(key));
+                auto rows = read_peer_rows(work.at("expert_traffic").at(key));
 
                 // Dispatch and combine traverse the same row split in opposite directions.
                 if (communication.operation == "dispatch") std::swap(rows.send, rows.receive);

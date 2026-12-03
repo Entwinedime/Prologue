@@ -5,15 +5,19 @@ import os
 import shutil
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
-from subprocess import CalledProcessError, Popen
+from subprocess import run
 from tempfile import TemporaryDirectory
 from threading import get_native_id
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 
 from prologue.common.io import write_json
 from prologue.integrations.platforms.ascend.analysis.trace import SynchronousCopy
-from prologue.integrations.platforms.ascend.trace_store import DeviceTaskIntervals
+from prologue.integrations.platforms.ascend.trace_store import DeviceTaskIntervals, NativeCall, read_ascend_clock
 
 
 class AscendExport:
@@ -50,15 +54,13 @@ class AscendExport:
         return rows
 
     @classmethod
-    def write_trace(cls, profile, timeline, output):
+    def write_trace(cls, profile: Path, output: Path) -> None:
         from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
         from torch_npu.profiler.analysis.prof_parse._cann_file_parser import CANNDataEnum, CANNFileParser
 
         config = ProfilerConfig()
         config.load_info(str(profile))
         rows = cls.framework_rows(profile, config.activities)
-        if code := timeline.wait():
-            raise CalledProcessError(code, timeline.args)
 
         # Keep the SDK arrays verbatim so readers can select evidence without a second JSON encode.
         files = CANNFileParser(str(profile)).get_file_list_by_type(CANNDataEnum.MSPROF_TIMELINE)
@@ -68,7 +70,7 @@ class AscendExport:
             stream.write(b',"framework":')
             stream.write(json.dumps(rows, separators=(",", ":"), allow_nan=False).encode())
             stream.write(b',"device":[')
-            for index, path in enumerate(files):
+            for index, path in enumerate(sorted(files)):
                 if index:
                     stream.write(b",")
                 with open(path, "rb") as source:
@@ -77,7 +79,78 @@ class AscendExport:
 
     @classmethod
     def run(cls, source: Path, rank: int, output: Path) -> None:
-        profile, = (source / "native" / f"rank-{rank}").glob("*_ascend_pt")
+        native = source / "native" / f"rank-{rank}"
+        if native.is_dir():
+            profile, = native.glob("*_ascend_pt")
+            cls.export_profile(profile, output)
+            return
+
+        manifest = json.loads((source / "capture.json").read_text())
+        recording, = (
+            instance["performance_profiles"][str(rank)]
+            for instance in manifest["instances"] if str(rank) in instance.get("performance_profiles", {})
+        )
+        cls.performance(source / recording["profile"], source / recording["clocks"], output)
+
+    @classmethod
+    def performance(cls, profile: Path, clocks: Path, output: Path) -> None:
+        from torch_npu.profiler.analysis.prof_parse._cann_file_parser import CANNDataEnum, CANNFileParser
+
+        with cls.sdk_workspace(profile, output) as (working, collection):
+            device, = collection.glob("device_*")
+            calibration = read_ascend_clock(device, json.loads(clocks.read_text())["device_clock"])
+            times = DeviceTaskIntervals(output)
+            files = CANNFileParser(str(working)).get_file_list_by_type(CANNDataEnum.MSPROF_TIMELINE)
+            task_fields = {"Physic Stream Id", "Task Id", "Subtask Id", "Task Type"}
+            collective_fields = {"alg_type", "data_type", "count", "connection_id"}
+            with TemporaryDirectory(dir=output) as directory:
+                temporary = Path(directory) / "device-services.json"
+                with temporary.open("w") as stream:
+                    stream.write('{"tasks":[')
+                    separator = ""
+                    for file in sorted(files):
+                        for row in sdk_trace_array(Path(file)):
+                            if row.get("ph") != "X":
+                                continue
+                            args = row.get("args", {})
+                            if task_fields <= args.keys():
+                                lane = int(args["Physic Stream Id"])
+                                bounds = times.lookup(
+                                    lane, int(args["Task Id"]), int(args["Subtask Id"]), Decimal(row["ts"]),
+                                )
+                                begin, end = calibration.interval(bounds)
+                                interval = {"task_type": args["Task Type"], "stream": lane}
+                            elif collective_fields <= args.keys():
+                                start = Decimal(row["ts"]) * 1000
+                                finish = start + Decimal(row["dur"]) * 1000
+                                begin, end = calibration.interval((round(start), round(finish)))
+                                interval = {
+                                    "task_type": "HCCL",
+                                    "collective": {key: args[key] for key in sorted(collective_fields)},
+                                }
+                            else:
+                                continue
+                            if not calibration.begin_ns <= begin <= end <= calibration.end_ns:
+                                continue
+                            interval.update(
+                                name=row["name"], begin_raw_ns=begin, end_raw_ns=end, duration_ns=end - begin,
+                            )
+                            stream.write(separator)
+                            stream.write(json.dumps(interval, separators=(",", ":"), allow_nan=False))
+                            separator = ","
+                    stream.write("]}\n")
+                os.link(temporary, output / temporary.name)
+
+    @classmethod
+    def export_profile(cls, profile: Path, output: Path) -> None:
+        with cls.sdk_workspace(profile, output) as (working, _):
+            packet = working.parent / "trace.json"
+            cls.write_trace(working, packet)
+            os.link(packet, output / packet.name)
+
+    @staticmethod
+    @contextmanager
+    def sdk_workspace(profile: Path, output: Path) -> Iterator[tuple[Path, Path]]:
         cann, = profile.glob("PROF_*")
         output.mkdir()
 
@@ -86,28 +159,86 @@ class AscendExport:
             working.mkdir()
             collection = working / cann.name
 
-            # SDK analysis writes alongside its inputs; copy raw framework/CANN records, not prior exports.
+            # SDK analysis writes alongside its inputs. Copy raw framework and CANN records into the export workspace.
             for metadata in profile.glob("profiler_*.json"):
                 shutil.copyfile(metadata, working / metadata.name)
-            shutil.copytree(profile / "FRAMEWORK", working / "FRAMEWORK")
+            if (profile / "FRAMEWORK").exists():
+                shutil.copytree(profile / "FRAMEWORK", working / "FRAMEWORK")
             for directory in (cann / "host", *cann.glob("device_*")):
                 shutil.copytree(directory, collection / directory.name)
 
-            # The SDK builds the integer TASK database during timeline export.
             msprof = Path(shutil.which("msprof")).resolve()
             sdk = msprof.parents[1] / "profiler_tool/analysis/msprof/msprof.py"
-            timeline = [sys.executable, str(sdk), "export", "timeline", "--collection-dir", str(collection)]
-            packet = working.parent / "trace.json"
-            with Popen(timeline) as trace:
-                try:
-                    cls.write_trace(working, trace, packet)
-                finally:
-                    if trace.poll() is None:
-                        trace.kill()
-
+            run([sys.executable, str(sdk), "export", "timeline", "--collection-dir", str(collection)], check=True)
             database, = collection.glob("msprof_*.db")
             DeviceTaskIntervals.export(database, output)
-            os.link(packet, output / packet.name)
+            yield working, collection
+
+
+def sdk_trace_array(path: Path) -> Iterator[dict]:
+    """Decode one SDK Chrome trace row at a time, including arrays larger than memory."""
+
+    decoder = json.JSONDecoder(parse_float=str)
+    with path.open() as source:
+        buffer = source.read(1 << 20).lstrip()
+        if not buffer.startswith("["):
+            raise ValueError(f"SDK timeline is not a JSON array: {path}")
+        offset = 1
+        separator = False
+        row_required = False
+        while True:
+            while offset < len(buffer) and buffer[offset].isspace():
+                offset += 1
+            if offset == len(buffer):
+                buffer = source.read(1 << 20)
+                offset = 0
+                if not buffer:
+                    raise ValueError(f"SDK timeline is truncated: {path}")
+                continue
+            if buffer[offset] == "]":
+                if row_required or buffer[offset + 1:].strip() or any(
+                    chunk.strip() for chunk in iter(lambda: source.read(1 << 20), "")
+                ):
+                    raise ValueError(f"SDK timeline has invalid array termination: {path}")
+                return
+            if separator:
+                if buffer[offset] != ",":
+                    raise ValueError(f"SDK timeline is missing a row separator: {path}")
+                separator = False
+                row_required = True
+                offset += 1
+                continue
+            try:
+                row, offset = decoder.raw_decode(buffer, offset)
+            except json.JSONDecodeError:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    raise
+                buffer, offset = buffer[offset:] + chunk, 0
+                continue
+            if not isinstance(row, dict):
+                raise ValueError(f"SDK timeline row is not a JSON object: {path}")
+            yield row
+            separator = True
+            row_required = False
+
+
+@dataclass(frozen=True, slots=True)
+class CopySampleSpec:
+    caller: str
+    direction: str
+    dtype: str
+    element_bytes: int
+    sizes: tuple[int, ...]
+
+    @classmethod
+    def read(cls, request: dict, directions: dict[str, str]) -> "CopySampleSpec":
+        caller, dtype, width = (request[key] for key in ("caller", "dtype", "element_bytes"))
+        sizes = tuple(point["bytes"] for point in request["points"])
+        if (type(width) is not int or width <= 0 or not sizes
+                or any(type(size) is not int or size <= 0 or size % width for size in sizes)):
+            raise ValueError("copy sizes must be positive whole numbers of tensor elements")
+        return cls(caller, directions[caller], dtype, width, sizes)
 
 
 class TensorCopySamples:
@@ -121,31 +252,28 @@ class TensorCopySamples:
                 "direction": cls.directions[caller], "resource": ["thread", "control"]}
 
     @staticmethod
-    def now():
+    def now() -> int:
         return clock_gettime_ns(CLOCK_MONOTONIC_RAW)
 
     def prepare_operands(self, torch, requests):
         # All operands are contiguous views of a preallocated buffer. Allocation and first use precede timing.
         operands = []
-        for operand in requests:
-            caller = operand["caller"]
-            direction = self.directions[caller]
-            copy = getattr(torch.Tensor, caller.rsplit(".", 1)[1])
-            name, width = operand["dtype"], operand["element_bytes"]
-            sizes = [point["bytes"] for point in operand["points"]]
-
-            if width <= 0 or not sizes or any(type(size) is not int or size <= 0 or size % width for size in sizes):
-                raise ValueError("copy sizes must be positive whole numbers of tensor elements")
+        for request in requests:
+            operand = CopySampleSpec.read(request, self.directions)
+            copy = getattr(torch.Tensor, operand.caller.rsplit(".", 1)[1])
+            name, width = operand.dtype, operand.element_bytes
             dtype = getattr(torch, name.removeprefix("torch."))
-            upload = direction == "host_to_device"
-            buffer = torch.ones(max(sizes) // width, dtype=dtype, device="cpu" if upload else "npu")
+            upload = operand.direction == "host_to_device"
+            buffer = torch.ones(max(operand.sizes) // width, dtype=dtype, device="cpu" if upload else "npu")
             buffer[1::2] = 0
 
             if buffer.element_size() != width or str(buffer.dtype) != name:
                 raise ValueError("isolated operand differs from its observed dtype or element width")
-            for size in sizes:
-                row = {"caller": caller, "dtype": name, "bytes": size, "observations_ns": [], "plain_call_ns": [],
-                       "timed_call_ns": [], "unmatched_calls": 0}
+            for size in operand.sizes:
+                row = {
+                    "caller": operand.caller, "dtype": name, "bytes": size, "observations_ns": [],
+                    "plain_call_ns": [], "timed_call_ns": [], "unmatched_calls": 0,
+                }
                 tensor = buffer[:size // width]
                 args = (tensor, "npu") if upload else (tensor,)
                 operands.append((copy, args, row))
@@ -165,26 +293,25 @@ class TensorCopySamples:
         transfers = defaultdict(list)
         with path.open() as stream:
             for line in stream:
-                record = json.loads(line)
-                if (record["api"] == self.implementation and record["result"] == 0
-                        and record["thread"] == get_native_id()):
-                    transfers[record["source"], record["bytes"]].append(record)
+                record = NativeCall.read(json.loads(line))
+                if record.api == self.implementation and record.result == 0 and record.thread == get_native_id():
+                    transfers[record.source, record.bytes].append(record)
 
         for row, address, begin, end in windows:
             matches = [call for call in transfers[address, row["bytes"]]
-                       if begin <= call["begin_raw_ns"] <= call["end_raw_ns"] <= end
+                       if begin <= call.begin_raw_ns <= call.end_raw_ns <= end
                        and SynchronousCopy.matches(call, address, row["bytes"], self.directions[row["caller"]])]
 
             if len(matches) == 1:
-                row["observations_ns"].append(matches[0]["end_raw_ns"] - matches[0]["begin_raw_ns"])
+                row["observations_ns"].append(matches[0].end_raw_ns - matches[0].begin_raw_ns)
             else:
                 row["unmatched_calls"] += 1
 
 
-    def sample(self, job, directory, revision):
+    def sample(self, job: dict, directory: Path, revision: str) -> None:
         import torch
 
-        from prologue.integrations.platforms.ascend.runtime.profiling import AscendMarkers, AscendRuntimeTiming
+        from prologue.integrations.platforms.ascend.runtime.profiling import AscendMarkers, NativeBridge
 
         directory.mkdir(parents=True)
         start = self.now()
@@ -205,11 +332,11 @@ class TensorCopySamples:
         windows = []
         readbacks = []
         path = directory / "runtime-timing.jsonl"
-        timing = AscendRuntimeTiming()
+        timing = NativeBridge()
 
         for enabled in (False, True):
-            if enabled:
-                timing.start()
+            if enabled and timing.timing_start():
+                raise RuntimeError("cannot start native copy timing")
             try:
                 for repeat in range(7):
                     for copy, args, row in operands:
@@ -225,8 +352,8 @@ class TensorCopySamples:
 
                         del result
             finally:
-                if enabled:
-                    timing.finish(path, os.devnull)
+                if enabled and timing.timing_stop(os.fsencode(path), os.fsencode(os.devnull)):
+                    raise RuntimeError("cannot finish native copy timing")
 
         observed = self.now()
 

@@ -6,7 +6,7 @@
 #include <cstring>
 #include <ctime>
 #include <exception>
-#include <fstream>
+#include <sstream>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <linux/perf_event.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -24,15 +25,21 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "fd.hpp"
 #include "runtime_timing.hpp"
 
 std::atomic_bool prologue::ascend::host_activity{ false };
 
 namespace {
 
+using prologue::ascend::UniqueFd;
+using prologue::ascend::write_retry;
+
+[[noreturn]] void fail(const char * operation);
+
 std::uint64_t raw_ns() {
     timespec time{};
-    clock_gettime(CLOCK_MONOTONIC_RAW, &time);
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &time) != 0) fail("read scheduler observation clock");
     return static_cast<std::uint64_t>(time.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(time.tv_nsec);
 }
 
@@ -124,18 +131,15 @@ bool lost_record(const perf_event_header & header) {
 class PerfBuffer {
 public:
     PerfBuffer(perf_event_attr options, pid_t thread, int cpu, std::size_t data_pages, std::size_t notification_pages) {
-        const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        const auto page_size = sysconf(_SC_PAGESIZE);
+        if (page_size < 0) fail("read native scheduler page size");
+        const auto page = static_cast<std::size_t>(page_size);
         options.watermark = 1;
         options.wakeup_watermark = static_cast<std::uint32_t>(page * notification_pages);
-        fd_ = open_event(options, thread, cpu);
+        fd_.reset(open_event(options, thread, cpu));
         mapping_size_ = page * (data_pages + 1);
-        const auto mapping = mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-        if (mapping == MAP_FAILED) {
-            const auto saved = errno;
-            close(fd_);
-            errno = saved;
-            fail("map native scheduler buffer");
-        }
+        const auto mapping = mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_.get(), 0);
+        if (mapping == MAP_FAILED) fail("map native scheduler buffer");
         ring_ = static_cast<perf_event_mmap_page *>(mapping);
     }
 
@@ -144,21 +148,22 @@ public:
 
     ~PerfBuffer() {
         munmap(ring_, mapping_size_);
-        close(fd_);
     }
 
-    int descriptor() const { return fd_; }
+    int descriptor() const { return fd_.get(); }
 
     void enable() {
-        if (ioctl(fd_, PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start native scheduler observation");
+        if (ioctl(fd_.get(), PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start native scheduler observation");
     }
 
     void disable() {
-        if (ioctl(fd_, PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop native scheduler observation");
+        if (ioctl(fd_.get(), PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop native scheduler observation");
     }
 
     template <class Reader> void drain(Reader read_record) {
-        const auto head = __atomic_load_n(&ring_->data_head, __ATOMIC_ACQUIRE);
+        auto head_ref = std::atomic_ref(ring_->data_head);
+        static_assert(decltype(head_ref)::is_always_lock_free);
+        const auto head = head_ref.load(std::memory_order_acquire);
         auto position = ring_->data_tail;
         while (position < head) {
             const auto header = read<perf_event_header>(position);
@@ -167,7 +172,7 @@ public:
             read_record(position, header);
             position += header.size;
         }
-        __atomic_store_n(&ring_->data_tail, head, __ATOMIC_RELEASE);
+        std::atomic_ref(ring_->data_tail).store(head, std::memory_order_release);
     }
 
     template <class Record> Record read(std::uint64_t position) const {
@@ -181,7 +186,7 @@ public:
     }
 
 private:
-    int fd_;
+    UniqueFd fd_;
     std::size_t mapping_size_;
     perf_event_mmap_page * ring_;
 };
@@ -214,10 +219,6 @@ class ThreadActivity {
 public:
     explicit ThreadActivity(WorkerThread thread) : thread_(thread), buffer_(switch_options(), thread.local, -1, 64, 16) {}
 
-    ~ThreadActivity() {
-        for (const auto descriptor : traces_) close(descriptor);
-    }
-
     void attach(const TraceLayout * layouts) {
         if (layouts == nullptr) return;
         std::copy_n(layouts, layouts_.size(), layouts_.begin());
@@ -225,7 +226,7 @@ public:
         for (const auto & layout : layouts_) {
             auto options = trace_options(layout.id);
             const auto descriptor = open_event(options, thread_.local, -1);
-            traces_.push_back(descriptor);
+            traces_.emplace_back(descriptor);
 
             // Both tracepoint and switch records use the same thread buffer and RAW clock.
             if (ioctl(descriptor, PERF_EVENT_IOC_SET_OUTPUT, buffer_.descriptor()) != 0) fail("share worker thread switch buffer");
@@ -234,15 +235,15 @@ public:
 
     void start() {
         buffer_.enable();
-        for (const auto descriptor : traces_) {
-            if (ioctl(descriptor, PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start worker scheduler tracepoint observation");
+        for (const auto & descriptor : traces_) {
+            if (ioctl(descriptor.get(), PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start worker scheduler tracepoint observation");
         }
         begin_ = raw_ns();
     }
 
     void disable() {
-        for (const auto descriptor : traces_) {
-            if (ioctl(descriptor, PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop worker scheduler tracepoint observation");
+        for (const auto & descriptor : traces_) {
+            if (ioctl(descriptor.get(), PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop worker scheduler tracepoint observation");
         }
         buffer_.disable();
     }
@@ -261,7 +262,7 @@ public:
         });
     }
 
-    void publish(std::ofstream & output, std::uint64_t end, const WakeRecords & wakes) {
+    void publish(std::ostream & output, std::uint64_t end, const WakeRecords & wakes) {
         drain();
         output << "{\"thread\":" << thread_.local << ",\"window_ns\":[" << begin_ << ',' << end
                << "],\"lost\":" << (lost_ ? "true" : "false") << ",\"switches\":[";
@@ -286,7 +287,7 @@ public:
     }
 
 private:
-    void publish_details(std::ofstream & output, std::uint64_t end, const std::vector<TargetWake> & wakes) const {
+    void publish_details(std::ostream & output, std::uint64_t end, const std::vector<TargetWake> & wakes) const {
         output << ",\"kernel_thread\":" << thread_.kernel << ",\"kernel_events\":[";
         bool first = true;
         for (const auto & item : kernel_) {
@@ -323,7 +324,7 @@ private:
     bool lost_ = false;
     std::vector<TimedRecord> switches_;
     std::array<TraceLayout, trace_names.size()> layouts_{};
-    std::vector<int> traces_;
+    std::vector<UniqueFd> traces_;
     std::vector<TraceSample> kernel_;
 };
 
@@ -388,10 +389,19 @@ public:
         for (const auto & wake : wakes_) wake->drain(records_);
         for (auto & [thread, records] : records_) std::ranges::sort(records, {}, &TargetWake::time);
 
-        std::ofstream output(path);
-        output.exceptions(std::ios::failbit | std::ios::badbit);
-        for (const auto & thread : threads_) thread->publish(output, end, records_);
-        output.close();
+        const UniqueFd output(open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+        if (output.get() < 0) fail("open CPU activity evidence");
+        for (const auto & thread : threads_) {
+            std::ostringstream line;
+            line.exceptions(std::ios::failbit | std::ios::badbit);
+            thread->publish(line, end, records_);
+            auto data = line.view();
+            while (!data.empty()) {
+                const auto written = write_retry(output.get(), data.data(), data.size());
+                if (written <= 0) fail("write CPU activity evidence");
+                data.remove_prefix(static_cast<std::size_t>(written));
+            }
+        }
     }
 
 private:
@@ -417,6 +427,7 @@ private:
             while (!stop.stop_requested()) {
                 const auto result = poll(descriptors.data(), descriptors.size(), 10);
                 if (result < 0 && errno != EINTR) fail("poll worker activity");
+                if (result <= 0) continue;
                 for (std::size_t index = 0; index < descriptors.size(); ++index) {
                     if (descriptors[index].revents & POLLIN) {
                         if (index < threads_.size()) threads_[index]->drain();
@@ -440,7 +451,9 @@ private:
 } // namespace
 
 extern "C" void * prologue_thread_activity_start(const WorkerThread * threads, std::size_t count, const TraceLayout * layouts,
-                                                const WakeLayout * wake, const int * cpus, std::size_t cpu_count) {
+                                                const WakeLayout * wake, const int * cpus, std::size_t cpu_count) noexcept {
+    if ((count && !threads) || ((layouts == nullptr) != (wake == nullptr)) || (wake && (!cpus || !cpu_count)))
+        return nullptr;
     try {
         auto activity = std::make_unique<Activity>(threads, count, layouts, wake, cpus, cpu_count);
         prologue::ascend::host_activity.store(true, std::memory_order_relaxed);
@@ -448,17 +461,23 @@ extern "C" void * prologue_thread_activity_start(const WorkerThread * threads, s
     } catch (const std::exception & error) {
         std::fprintf(stderr, "prologue: %s\n", error.what());
         return nullptr;
+    } catch (...) {
+        return nullptr;
     }
 }
 
-extern "C" int prologue_thread_activity_stop(void * handle, const char * path) {
+extern "C" int prologue_thread_activity_stop(void * handle, const char * path) noexcept {
+    if (!handle) return -1;
     const std::unique_ptr<Activity> activity(static_cast<Activity *>(handle));
     prologue::ascend::host_activity.store(false, std::memory_order_relaxed);
+    if (!path) return -1;
     try {
         activity->stop(path);
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "prologue: %s\n", error.what());
+        return -1;
+    } catch (...) {
         return -1;
     }
 }
