@@ -9,15 +9,13 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json_fwd.hpp>
-
-#include "core/contracts/expression.hpp"
+#include "core/contracts/serving.hpp"
 #include "core/graph/state.hpp"
 
 namespace prologue {
 
 enum class ResourceKind : std::uint8_t { Thread, Stream, Service };
-enum class WorkKind { Host, Device, Transfer, Communication, Collective, Wait, Boundary };
+enum class WorkKind : std::uint8_t { Host, Device, Transfer, Communication, Collective, Wait, Boundary };
 enum class Relation : std::uint8_t { Order, Submission, Data, Signal, Control, State, Communication, Observation };
 enum class Direction : std::uint8_t { Input, Output };
 enum class PortUse : std::uint8_t { Control, Data, Metadata, Signal };
@@ -26,6 +24,8 @@ enum class PortUse : std::uint8_t { Control, Data, Metadata, Signal };
 template <class Boundary> struct StreamWait {
     std::size_t resource;
     Boundary begin;
+
+    auto operator<=>(const StreamWait &) const = default;
 };
 
 ResourceKind resource_kind(std::string_view name);
@@ -44,13 +44,7 @@ struct PayloadAgreement {
     Direction direction;
     bool shape;
 
-    bool operator==(const PayloadAgreement &) const = default;
-};
-
-struct PeerRows {
-    std::vector<std::int64_t> send;
-    std::vector<std::int64_t> receive;
-
+    auto operator<=>(const PayloadAgreement &) const = default;
 };
 
 // Participants declare dependencies and any observed tensor fields that must agree across peers.
@@ -65,6 +59,7 @@ struct CommunicationGroup {
     bool ordered_service = false;
     std::optional<PeerRows> peer_rows{};
 
+    auto operator<=>(const CommunicationGroup &) const = default;
     void bind_rows(PeerRows rows);
     void validate() const;
 };
@@ -74,7 +69,7 @@ struct ResourceClass {
     std::string role;
     bool serial;
 
-    bool operator==(const ResourceClass &) const = default;
+    auto operator<=>(const ResourceClass &) const = default;
 };
 
 struct Resource : ResourceClass {
@@ -99,6 +94,9 @@ struct TensorRule {
     std::vector<Expression> shape;
     std::shared_ptr<const RowPacking> packing{};
 
+    std::strong_ordering operator<=>(const TensorRule & other) const;
+    bool operator==(const TensorRule & other) const;
+    TensorRule substitute(const std::map<std::string, Expression> & arguments) const;
     TensorLayout evaluate(const Parameters & parameters) const;
 };
 
@@ -111,20 +109,49 @@ struct TensorCopy {
     std::string implementation;
     std::string direction;
 
+    auto operator<=>(const TensorCopy &) const = default;
     std::int64_t bytes(const Parameters & parameters) const;
 };
 
-struct StorageBinding {
-    std::string identity;
-    std::int64_t version;
+struct ScopeWork {
+    std::optional<std::vector<BatchMember>> members{};
+    std::string phase{};
+    std::optional<std::int64_t> rank{};
+    std::map<std::string, std::vector<std::string>, std::less<>> slot_members{};
+    std::string raw_json{};
+    std::vector<std::string> member_records{};
+    std::optional<InvocationBindings> trace_bindings{};
+    bool phase_present = false;
+
+    std::span<const BatchMember> admitted_members() const { return members ? std::span<const BatchMember>(*members) : std::span<const BatchMember>{}; }
+};
+
+struct ScopeBindings {
+    std::string collective_group{};
+    std::string required_peers{};
+    std::string local_backend{};
+    CanonicalJson local_implementation{};
+    std::string state_input{};
+    std::string raw_json{};
+    CanonicalJson comparison_key{};
+};
+
+struct TemplateInterval {
+    std::size_t definition;
+    std::size_t interval;
+};
+
+struct ScopeCostSpec {
+    bool has_members_parameter = false;
+    bool all_tensors_have_shape_rule = true;
+    std::vector<std::string> parameter_axes;
 };
 
 struct ScopeInfo {
     ScopeInfo() = default;
-    ScopeInfo(std::optional<std::size_t> parent, std::string role, std::string site,
-              std::string implementation, Parameters parameters, Parameters constants,
-              std::map<std::string, Expression> arguments, std::shared_ptr<const nlohmann::json> work,
-              nlohmann::json bindings, std::vector<Expression> guards, std::shared_ptr<const RowCall> row_call = {});
+    ScopeInfo(std::optional<std::size_t> parent, std::string role, std::string site, std::string implementation, Parameters parameters, Parameters constants,
+              std::map<std::string, Expression> arguments, std::shared_ptr<const ScopeWork> work, std::shared_ptr<const ScopeBindings> bindings,
+              std::vector<Expression> guards, std::shared_ptr<const RowCall> row_call = {});
 
 
     std::optional<std::size_t> parent;
@@ -134,8 +161,8 @@ struct ScopeInfo {
     Parameters parameters;
     Parameters constants;
     std::map<std::string, Expression> arguments;
-    std::shared_ptr<const nlohmann::json> work;
-    std::shared_ptr<const nlohmann::json> bindings;
+    std::shared_ptr<const ScopeWork> work;
+    std::shared_ptr<const ScopeBindings> bindings;
     std::vector<Expression> guards{};
     std::shared_ptr<const RowCall> row_call{};
 
@@ -165,8 +192,7 @@ struct TensorObservation {
 
     std::shared_ptr<const PackedRows> packing{};
 
-    void bind_rows(const std::shared_ptr<const RowPacking> & rule, std::span<const TokenMember> members,
-                   const Parameters & parameters);
+    void bind_rows(const std::shared_ptr<const RowPacking> & rule, std::span<const BatchMember> members, const Parameters & parameters);
 };
 
 } // namespace prologue

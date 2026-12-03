@@ -4,12 +4,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 #include "core/contracts/expression.hpp"
 
@@ -18,8 +19,28 @@ namespace prologue {
 // Native policy reserves zero for unset timestamps; all virtual clock APIs share this origin.
 inline constexpr std::int64_t control_clock_epoch_ns = 1'000'000'000;
 
-std::int64_t read_integer(const nlohmann::json & value, std::string_view name);
-std::int64_t read_nonnegative_integer(const nlohmann::json & value, std::string_view name);
+struct CanonicalJson {
+    std::string raw;
+    auto operator<=>(const CanonicalJson &) const = default;
+    bool empty() const noexcept { return raw.empty(); }
+};
+
+struct ActionOutput {
+    std::size_t request;
+    std::int64_t generated_tokens;
+    bool finished;
+    bool emits_output;
+};
+
+struct TransferRoute {
+    std::string channel;
+    std::vector<std::int64_t> members;
+};
+
+struct InvocationBindings {
+    std::optional<std::vector<std::string>> transport_order{};
+    bool empty() const noexcept { return !transport_order.has_value(); }
+};
 
 struct Request {
     std::string id;
@@ -27,12 +48,17 @@ struct Request {
     std::int64_t prompt_tokens;
     std::int64_t output_tokens;
     std::optional<std::string> prefix_id{};
-
-    static std::vector<Request> read(const nlohmann::json & source);
 };
 
 struct ServingSettings {
-    ServingSettings(std::int64_t request_capacity, std::int64_t token_capacity, std::int64_t page_tokens, std::int64_t prefill_tokens);
+    ServingSettings(std::int64_t requests, std::int64_t tokens, std::int64_t page, std::int64_t prefill)
+        : max_running_requests(requests),
+          max_total_tokens(tokens),
+          page_size(page),
+          max_prefill_tokens(prefill) {
+        if (requests <= 0 || page <= 0 || tokens < page || prefill <= 0)
+            throw std::invalid_argument("serving needs positive request/prefill capacity and at least one KV page");
+    }
 
     std::int64_t max_running_requests;
     std::int64_t max_total_tokens;
@@ -48,16 +74,46 @@ struct TaskIdentity {
     auto operator<=>(const TaskIdentity &) const = default;
 };
 
+struct StorageBinding {
+    std::string identity;
+    std::int64_t version;
+};
+
+struct PeerRows {
+    std::vector<std::int64_t> send;
+    std::vector<std::int64_t> receive;
+    auto operator<=>(const PeerRows &) const = default;
+};
+
+struct ScopeWork;
+
+struct ActionRuntimeInputs {
+    std::shared_ptr<const ScopeWork> scope;
+    std::optional<std::size_t> batch;
+    std::set<std::size_t> live_batches;
+    std::set<std::string> live_values;
+    std::set<std::string> live_signals;
+    std::map<std::string, StorageBinding> values;
+    std::map<std::string, StorageBinding> allocations;
+    std::map<std::string, std::string> pools;
+    std::map<std::string, std::string> signals;
+    InvocationBindings bindings;
+    std::optional<TransferRoute> transfer;
+    std::map<std::string, PeerRows> expert_traffic;
+    CanonicalJson identity{};
+};
+
 // One native decision names a template action; it does not prescribe a framework-specific step machine.
 struct ServingAction {
     TaskIdentity task;
     std::string name;
-    nlohmann::json condition;
+    CanonicalJson condition;
+    CanonicalJson invocation_condition{};
     Parameters parameters;
-    nlohmann::json work;
+    ActionRuntimeInputs work;
 
     // emits_output separates a publication from the later native request-state update.
-    nlohmann::json outputs;
+    std::vector<ActionOutput> outputs;
 };
 
 } // namespace prologue

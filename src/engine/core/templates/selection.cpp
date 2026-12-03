@@ -1,5 +1,4 @@
 #include "core/templates/selection.hpp"
-#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -20,14 +19,13 @@ const TemplateSelection & TemplateSelections::get(std::size_t source) {
 namespace {
 
 bool same_realization(const TemplateFrame & left, const TemplateFrame & right) {
-    if (left.definition != right.definition || left.children.size() != right.children.size()) return false;
-    auto first = left.local_document(), second = right.local_document();
-    first.erase("guard");
-    second.erase("guard");
-    return first == second && std::ranges::equal(left.children, right.children, same_realization);
+    return left.definition == right.definition && left.site == right.site && left.bindings->comparison_key == right.bindings->comparison_key
+           && left.constants == right.constants && left.resources == right.resources && left.tensors == right.tensors && left.state == right.state
+           && left.state_input == right.state_input && left.allocations == right.allocations && left.communication == right.communication
+           && std::ranges::equal(left.children, right.children, same_realization);
 }
 
-enum class Rejection { Parameters, Guard, State };
+enum class Rejection : std::uint8_t { Parameters, Guard, State };
 
 struct QualifiedCaller {
     std::size_t definition;
@@ -42,7 +40,7 @@ struct RejectedCall {
     const TemplateCall * caller;
     Rejection cause;
     Parameters arguments;
-    nlohmann::json detail;
+    decltype(TemplateGapInfo::Cut::detail) detail;
     bool competing = false;
     std::vector<QualifiedCaller> callers{};
 
@@ -69,19 +67,6 @@ struct RejectedCall {
         // Different children of qualified callers need different evidence.
         path.erase(common.in1, path.end());
         competing = true;
-    }
-
-    nlohmann::json document() const {
-        if (competing) return {{"path", path}, {"cause", "competing_calls"}};
-        auto cut = detail;
-        cut["path"] = path;
-        cut["site"] = frame->site;
-        cut["role"] = body->role;
-        cut["implementation"] = body->implementation;
-        cut["parameters"] = arguments;
-        cut["cause"] = cause == Rejection::Guard ? "guard" : cause == Rejection::State ? "state" : "parameters";
-        if (caller) cut["interface"] = caller->contract.document();
-        return cut;
     }
 };
 
@@ -143,7 +128,7 @@ public:
     FrameSelection(const TemplateSelection & index, const std::map<std::string, StateBindings> & state_inputs)
         : index_(index), state_inputs_(state_inputs) {}
 
-    FrameChoice resolve(std::span<const Candidate> candidates, const Parameters & arguments, std::span<const nlohmann::json> members,
+    FrameChoice resolve(std::span<const Candidate> candidates, const Parameters & arguments, std::span<const BatchMember> members,
                         const TemplateCall * caller = nullptr) {
         FrameChoice result;
         const auto & first = *candidates.front().bindings;
@@ -164,8 +149,9 @@ public:
             }
             const auto & bindings = *candidate.bindings;
             if (!bindings.accepts_state(state_inputs_)) {
-                result.rejection = RejectedCall{path_, &bindings, index_.library_.definitions[candidate.definition].get(), caller,
-                                                Rejection::State, parameters, {{"state_input", *bindings.state_input}}};
+                result.rejection = RejectedCall{
+                    path_, &bindings, index_.library_.definitions[candidate.definition].get(), caller, Rejection::State, parameters, *bindings.state_input
+                };
                 continue;
             }
             std::vector<std::size_t> children;
@@ -174,8 +160,8 @@ public:
         }
 
         if (implementations.empty() && !result.rejection && rejected) {
-            result.rejection = RejectedCall{path_, rejected->bindings, index_.library_.definitions[rejected->definition].get(), caller,
-                                            Rejection::Guard, parameters, {{"guard", rejected->guard->document()}}};
+            result.rejection = RejectedCall{ path_,      rejected->bindings, index_.library_.definitions[rejected->definition].get(), caller, Rejection::Guard,
+                                             parameters, *rejected->guard };
         }
         for (const auto & [choice, candidate] : implementations) {
             const auto & [identity, child_families] = choice;
@@ -196,7 +182,8 @@ public:
                               source.state_input,
                               source.communication,
                               source.allocations,
-                              {} },
+                              {},
+                              candidate->cost_spec },
                 {},
                 {}
             };
@@ -205,8 +192,9 @@ public:
 
                 if (call.row && call.row->member >= members.size()) {
                     chosen = {};
-                    chosen.rejection = RejectedCall{path_, &source, &body, caller, Rejection::Parameters, parameters,
-                                                    {{"row_call", graph_json(*call.row)}, {"admitted", members.size()}}};
+                    chosen.rejection = RejectedCall{
+                        path_, &source, &body, caller, Rejection::Parameters, parameters, TemplateGapInfo::RowAdmission{ *call.row, members.size() }
+                    };
                     break;
                 }
                 const auto bound = call.bind(parameters, members);
@@ -233,14 +221,11 @@ private:
     std::vector<std::size_t> path_;
 };
 
-TemplateGap::TemplateGap(nlohmann::json details)
-    : std::invalid_argument("template selection failed: " + details.dump()), details_(std::move(details)) {}
-
 void TemplateSelection::validate_branches(const TemplateFrame & frame) const {
     for (const auto & branch : frame.alternatives) {
         const auto states = branch.frame.state_inputs();
-        const auto work = branch.input.work();
-        const auto chosen = FrameSelection(*this, states).resolve(families_[membership_.at(&frame)], branch.input.parameters, admitted_members(work));
+        const auto members = branch.input.members();
+        const auto chosen = FrameSelection(*this, states).resolve(families_[membership_.at(&frame)], branch.input.parameters, members);
         if (!chosen.frame || !same_realization(*chosen.frame, branch.frame))
             throw std::invalid_argument("measured local input must select its observed branch uniquely at " + frame.site);
         validate_branches(branch.frame);
@@ -248,13 +233,13 @@ void TemplateSelection::validate_branches(const TemplateFrame & frame) const {
     for (const auto & child : frame.children) validate_branches(child);
 }
 
-TemplateEntry TemplateSelection::select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
-                                       const std::map<std::string, StateBindings> & state_inputs, const nlohmann::json & work) const {
+std::expected<TemplateEntry, TemplateGapInfo> TemplateSelection::select(std::string_view action, const CanonicalJson & condition, const Parameters & parameters,
+                                                                        const std::map<std::string, StateBindings> & state_inputs,
+                                                                        std::span<const BatchMember> members, const ScopeWork * context) const {
     const auto roots = roots_.find({ std::string(action), condition });
     FrameChoice chosen;
     if (roots != roots_.end()) {
         FrameSelection selection(*this, state_inputs);
-        const auto members = admitted_members(work);
         for (const auto family : roots->second.observed) chosen.merge(selection.resolve(families_[family], parameters, members), action);
 
         // Closed imports extend coverage without changing the interpretation of an applicable source observation.
@@ -263,62 +248,53 @@ TemplateEntry TemplateSelection::select(std::string_view action, const nlohmann:
         }
     }
     if (!chosen.frame) {
-        const auto status = roots == roots_.end() ? "no_declared_candidates"
-            : chosen.ambiguity ? "ambiguous_implementation" : "unmatched_conditions";
-        nlohmann::json details{
-            { "status", status }, { "action", action }, { "condition", condition }, { "parameters", parameters }, { "domain", library_.domain }
+        using Status = TemplateGapInfo::Status;
+        const auto status = roots == roots_.end() ? Status::NoDeclaredCandidates
+                            : chosen.ambiguity    ? Status::AmbiguousImplementation
+                                                  : Status::UnmatchedConditions;
+        TemplateGapInfo gap{
+            status,       std::string(action),         condition, parameters, library_.domain, context ? std::optional(*context) : std::nullopt,
+            state_inputs, std::move(chosen.ambiguity), {}
         };
-
-        // Preserve the inputs that identify the native cut, including its continuation through resource work.
-        for (const auto key : { "members", "context", "callers", "continuation", "preparation" }) {
-            if (work.contains(key)) details[key] = work.at(key);
-        }
-        for (const auto & [name, state] : state_inputs) details["state_inputs"][name] = state.document();
-        if (chosen.ambiguity) details["site"] = *chosen.ambiguity;
-        else if (chosen.rejection) {
-            const auto & rejection = *chosen.rejection;
-            auto & cut = details["cut"] = rejection.document();
-            if (!rejection.competing) {
-                cut["binding"] = binding_address(library_, rejection.frame);
-                auto & callers = cut["callers"] = nlohmann::json::array();
+        if (!gap.site && chosen.rejection) {
+            auto & rejection = *chosen.rejection;
+            auto & cut = gap.cut.emplace();
+            cut.path = std::move(rejection.path);
+            cut.competing = rejection.competing;
+            if (!cut.competing) {
+                cut.site = rejection.frame->site;
+                cut.role = rejection.body->role;
+                cut.implementation = rejection.body->implementation;
+                cut.parameters = std::move(rejection.arguments);
+                if (rejection.caller) cut.interface = rejection.caller->contract;
+                cut.detail = std::move(rejection.detail);
+                cut.binding = binding_address(library_, rejection.frame);
                 for (auto i = rejection.callers.rbegin(); i != rejection.callers.rend(); ++i)
-                    callers.push_back({{"definition", i->definition}, {"parameters", i->parameters}, {"binding", binding_address(library_, i->frame)}});
+                    cut.callers.push_back({ i->definition, std::move(i->parameters), binding_address(library_, i->frame) });
             }
         }
-        throw TemplateGap(std::move(details));
+        return std::unexpected(std::move(gap));
     }
 
     // A composed target is not an observed whole call; source observations remain on the stored candidates.
-    return { std::string(action), condition, std::move(*chosen.frame), {} };
+    return TemplateEntry{ std::string(action), condition, std::move(*chosen.frame), {} };
 }
 
-nlohmann::json TemplateSelection::query(const nlohmann::json & demand) const {
-    if (demand.at("domain") != library_.domain) throw std::invalid_argument("query belongs to a different template domain");
-    const auto action = demand.at("action").get<std::string>();
-    const auto & condition = demand.at("condition");
-    const auto parameters = read_parameters(demand.at("parameters"));
-    std::map<std::string, StateBindings> states;
-    if (demand.contains("state_inputs")) {
-        for (const auto & [name, state] : demand.at("state_inputs").items()) states.emplace(name, StateBindings::read(state));
+std::expected<std::optional<TemplateMatch>, TemplateGapInfo> TemplateSelection::query(std::string_view action, const CanonicalJson & condition,
+                                                                                      const Parameters & parameters,
+                                                                                      const std::map<std::string, StateBindings> & states,
+                                                                                      const ScopeWork & work) const {
+    const auto members = work.admitted_members();
+    auto selected = select(action, condition, parameters, states, members, &work);
+    if (!selected) return std::unexpected(std::move(selected.error()));
+    const auto bound = selected->frame.bind(*library_.definitions[selected->frame.definition], parameters);
+    for (std::size_t id = 0; id < library_.entries.size(); ++id) {
+        const auto & entry = library_.entries[id];
+        if (entry.action != action || entry.condition != condition) continue;
+        const auto point = std::ranges::find_if(entry.observations, [&](const auto & sample) { return sample.matches(bound, members); });
+        if (point != entry.observations.end() && same_realization(entry.frame, selected->frame)) return TemplateMatch{ id, *point };
     }
-    try {
-        const auto selected = select(action, condition, parameters, states, demand);
-        const auto bound = selected.frame.bind(*library_.definitions.at(selected.frame.definition), parameters);
-        const auto members = admitted_members(demand);
-        for (std::size_t id = 0; id < library_.entries.size(); ++id) {
-            const auto & entry = library_.entries[id];
-            if (entry.action != action || entry.condition != condition) continue;
-            const auto point = std::ranges::find_if(entry.observations, [&](const auto & sample) { return sample.matches(bound, members); });
-            if (point != entry.observations.end() && same_realization(entry.frame, selected.frame))
-                return {{"status", "covered"}, {"observation", id}, {"input", point->document()}};
-        }
-
-        // A predictable point may have no direct native observation to donate.
-        return {{"status", "covered"}};
-    }
-    catch (const TemplateGap & gap) {
-        return gap.details();
-    }
+    return std::nullopt;
 }
 
 } // namespace prologue

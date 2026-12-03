@@ -20,14 +20,14 @@ void require(bool condition, const char * message) {
 ScopeInfo window() {
     ScopeInfo root;
     root.role = "window";
-    root.work = std::make_shared<const Json>(Json::object());
-    root.bindings = std::make_shared<const Json>(Json::object());
+    root.work = std::make_shared<const ScopeWork>();
+    root.bindings = std::make_shared<const ScopeBindings>();
     return root;
 }
 
 CoarseGraph launches(bool shared_submission_root = false) {
     CoarseGraph graph;
-    graph.environment = std::make_shared<const Json>(Json::object());
+    graph.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     graph.resources = {{{ResourceKind::Thread, "control", true}, 0, "cpu"}, {{ResourceKind::Stream, "execution", true}, 0, "device"}};
     graph.scopes.push_back({window(), {}});
     graph.events = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 1}, {0, 1}, {0, 1}};
@@ -165,7 +165,7 @@ void elided_wait() {
 
 CoarseGraph dequeues() {
     CoarseGraph graph;
-    graph.environment = std::make_shared<const Json>(Json::object());
+    graph.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     graph.resources = {{{ResourceKind::Thread, "control", true}, 0, "control"},
                        {{ResourceKind::Thread, "submission", true}, 0, "submission"},
                        {{ResourceKind::Stream, "execution", true}, 0, "stream"}};
@@ -266,15 +266,19 @@ void packed_geometry_and_host_features() {
         {"members", {{{"id", "r0"}, {"new_tokens", 3}, {"context_tokens", 12}}}},
         {"phase", "extend"},
     };
-    const TokenRangeRule range{Expression::read(0), Expression::read("new_tokens")};
-    const RowPacking packing{"slots", Expression::read(1), Expression::read(20), range};
+    const TokenRangeRule range{ Expression(0), Expression("new_tokens") };
+    const RowPacking packing{ "slots", Expression(1), Expression(20), range };
     const std::vector<std::int64_t> shape{3};
-    require(packing.bind(read_token_members(work), {}, shape) == std::vector<PackedSlice>{{"r0", 0, 3, 0, 3}},
+    require(packing.bind(read_scope_work(work)->admitted_members(),
+                         {
+    },
+                         shape)
+                == std::vector<PackedSlice>{ { "r0", 0, 3, 0, 3 } },
             "packed rows must retain exact request coordinates");
 
     auto graph = launches();
     auto & scope = graph.scopes.front();
-    scope.info.work = std::make_shared<const Json>(work);
+    scope.info.work = read_scope_work(work);
     scope.info.parameters.emplace("members", 1);
     scope.kv_accesses.push_back({{"cache", 0, StateAccess::Read, {1, 0, 1}, {}, {}}, 1, 3});
     WorkCoordinates coordinates(graph);
@@ -287,7 +291,7 @@ void packed_geometry_and_host_features() {
 
 void projection_evidence() {
     NativeObservation source;
-    source.environment = std::make_shared<const Json>(Json::object());
+    source.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     source.resources = {
         {{{ResourceKind::Thread, "control", true}, 0, "thread/1"}, true, {}},
         {{{ResourceKind::Stream, "execution", true}, 0, "stream/1"}, true, {{0, 2}}},

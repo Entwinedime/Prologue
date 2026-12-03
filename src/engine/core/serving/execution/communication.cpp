@@ -80,11 +80,11 @@ void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::
         if (!inserted && (exchange.operation != group.operation || exchange.members != group.members || exchange.payload != payload
             || exchange.collective != collective.has_value()))
             throw std::invalid_argument("communication participants disagree on channel " + group.channel);
-        if (payload.empty()) ++unknown_endpoints_;
-        else ++payload_endpoints_;
+        if (payload.empty()) ++coverage_.undeclared_endpoints;
+        else ++coverage_.checked_endpoints;
         for (const auto & [field, _] : payload) {
-            if (std::get<2>(field)) ++shape_fields_;
-            else ++dtype_fields_;
+            if (std::get<2>(field)) ++coverage_.shape_fields;
+            else ++coverage_.dtype_only_fields;
         }
         exchange.endpoints.emplace(group.rank, Endpoint{ events[*port.rendezvous], events[port.event], group.required, collective });
         for (auto & [rank, endpoint] : exchange.endpoints) {
@@ -111,11 +111,6 @@ void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::
 }
 
 bool CommunicationLinks::empty() const { return pending_.empty(); }
-
-nlohmann::json CommunicationLinks::payload_coverage() const {
-    return { { "checked_endpoints", payload_endpoints_ }, { "undeclared_endpoints", unknown_endpoints_ },
-             { "shape_fields", shape_fields_ }, { "dtype_only_fields", dtype_fields_ } };
-}
 
 void CommunicationLinks::append_retained_events(std::vector<std::size_t> & events) const {
     for (const auto & [_, lane] : channels_) {

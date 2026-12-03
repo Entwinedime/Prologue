@@ -1,6 +1,6 @@
 #include "core/templates/library.hpp"
-#include "core/graph/graph_io.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -28,15 +28,15 @@ struct GraphSize {
 class GraphInstantiation {
 public:
     GraphInstantiation(const TemplateLibrary & library, const TemplateEntry & entry, const GraphInvocation & invocation,
-                       std::vector<TemplateInterval> * origins)
+                       std::vector<TemplateInterval> * origins, InstantiationMode mode)
         : library_(library),
           entry_(entry),
           invocation_(invocation),
-          origins_(origins) {
-        if (invocation.identity.empty() || !invocation.work || !invocation.work->is_object() || invocation.resources.size() != library.resources.size())
+          origins_(origins),
+          full_(mode == InstantiationMode::Full) {
+        if (invocation.identity.empty() || !invocation.work || invocation.resources.size() != library.resources.size())
             throw std::invalid_argument("graph invocation requires an identity, work and explicit resource bindings");
-        if (!invocation.environment || !invocation.environment->is_object())
-            throw std::invalid_argument("invocation requires its target environment");
+        if (!invocation.environment) throw std::invalid_argument("invocation requires its target environment");
         GraphSize size;
         validate_inputs(entry.frame, size);
         if (external_.size() != invocation.storage.size()) throw std::invalid_argument("invocation has unknown external storage bindings");
@@ -48,7 +48,7 @@ public:
             signals.insert(port.name);
         }
         if (signals.size() != invocation.signals.size()) throw std::invalid_argument("invocation has unknown completion signal bindings");
-        graph_.environment = invocation.environment;
+        if (full_) graph_.environment = invocation.environment;
         graph_.resources.assign(invocation.resources.begin(), invocation.resources.end());
         scopes_.reserve(size.scopes);
         graph_.scopes.reserve(size.scopes);
@@ -71,23 +71,23 @@ public:
             for (std::size_t child = 0; child < definition.children.size(); ++child) {
                 const auto & call = definition.children[child];
                 const auto & parent = graph_.scopes[scope].info;
-                auto bound = call.bind(parent.parameters, admitted_members(*parent.work));
+                auto bound = call.bind(parent.parameters, parent.work->admitted_members());
 
                 auto work = parent.work;
 
                 // Row calls narrow the admitted batch; other children share the full action context.
                 if (call.row) {
-                    nlohmann::json row_work{{ "members", { bound.members.front() } }};
-                    for (const auto key : {"phase", "rank"}) {
-                        if (const auto value = work->find(key); value != work->end()) row_work[key] = *value;
-                    }
-                    work = std::make_shared<const nlohmann::json>(std::move(row_work));
+                    ScopeWork row{ std::vector{ bound.members.front() }, work->phase, work->rank };
+                    row.phase_present = work->phase_present;
+                    if (full_ && call.row->member < work->member_records.size()) row.member_records.push_back(work->member_records[call.row->member]);
+                    work = std::make_shared<const ScopeWork>(std::move(row));
                 }
                 append(bindings->children[child], scope, child, std::move(bound.parameters), call.arguments, std::move(work), call.row);
             }
         }
         for (std::size_t scope = 0; scope < scopes_.size(); ++scope) body(scope);
-        graph_.validate();
+        if (full_) graph_.validate();
+        else validate_row_shapes();
         return std::move(graph_);
     }
 
@@ -114,8 +114,7 @@ private:
     }
 
     void append(const TemplateFrame & frame, std::optional<std::size_t> parent, std::size_t call, Parameters arguments,
-                const std::map<std::string, Expression> & relations, std::shared_ptr<const nlohmann::json> work,
-                std::shared_ptr<const RowCall> row = {}) {
+                const std::map<std::string, Expression> & relations, std::shared_ptr<const ScopeWork> work, std::shared_ptr<const RowCall> row = {}) {
         const auto & definition = *library_.definitions[frame.definition];
         auto parameters = frame.bind(definition, std::move(arguments));
         if (!frame.guard.evaluate(parameters)) throw std::invalid_argument("target parameters do not satisfy the local template guard at " + frame.site);
@@ -127,21 +126,25 @@ private:
                       frame.site,
                       definition.implementation,
                       std::move(parameters),
-                      frame.constants,
-                      relations, std::move(work),
-                      frame.bindings, {}, std::move(row) },
+                      full_ ? frame.constants : Parameters{},
+                      full_ ? relations : std::map<std::string, Expression>{},
+                      std::move(work),
+                      frame.bindings,
+                      {},
+                      full_ ? std::move(row) : nullptr },
             {}
         });
 
         // Empty-extent checks select a template. Only native branch predicates describe the work being timed.
-        graph_.scopes.back().info.guards = frame.guard.branches;
+        if (full_) graph_.scopes.back().info.guards = frame.guard.branches;
+        graph_.scopes.back().cost_spec = frame.cost_spec ? frame.cost_spec : scope_cost_spec(definition, frame.guard, frame.constants);
         graph_.scopes.back().communication = frame.communication;
         for (const auto & storage : frame.allocations) {
             if (external_.contains(storage) || !allocations_.emplace(storage, identity).second)
                 throw std::invalid_argument("local storage must have one allocating call: " + storage);
         }
         const auto first_event = graph_.events.size();
-        for (std::size_t slot = 0; slot < definition.resources.size(); ++slot) {
+        for (std::size_t slot = 0; full_ && slot < definition.resources.size(); ++slot) {
             const auto & actual = graph_.resources.at(frame.resources[slot]);
             const auto & expected = definition.resources[slot];
             if (actual.kind != expected.kind || actual.role != expected.role || actual.serial != expected.serial)
@@ -178,7 +181,7 @@ private:
                  access.field,
                  access.access,
                  access.members,
-                 graph_.scopes[scope].info.work->at(access.members).get<std::vector<std::string>>(),
+                 graph_.scopes[scope].info.work->slot_members.at(access.members),
                  access.publication },
                 event(scope, access.start),
                 event(scope, access.finish)
@@ -193,8 +196,8 @@ private:
                  binding.layer,
                  access.access,
                  binding.slice,
-                 access.rule.evaluate(read_token_members(*graph_.scopes[scope].info.work)),
-                 access.rule },
+                 access.rule.evaluate(graph_.scopes[scope].info.work->admitted_members()),
+                 full_ ? std::optional(access.rule) : std::nullopt },
                 event(scope, access.start),
                 event(scope, access.finish)
             });
@@ -234,10 +237,13 @@ private:
                                           version,
                                           std::move(layout.dtype),
                                           std::move(layout.shape),
-                                          description.tensor->shape };
+                                          full_ ? std::optional(description.tensor->shape) : std::nullopt };
                 if (description.tensor->packing) {
                     const auto & info = graph_.scopes[scope].info;
-                    tensor.bind_rows(description.tensor->packing, read_token_members(*info.work), info.parameters);
+                    if (full_) tensor.bind_rows(description.tensor->packing, info.work->admitted_members(), info.parameters);
+                    else
+                        packed_.emplace(std::pair{ scope, description.name },
+                                        description.tensor->packing->bind(info.work->admitted_members(), info.parameters, tensor.shape));
                 }
                 if (!binding.external) {
 
@@ -245,7 +251,7 @@ private:
                     const auto owner = allocations_.find(binding.storage);
                     tensor.allocation = owner == allocations_.end() ? 0 : owner->second;
                 }
-                tensor.buffer = binding.buffer;
+                if (full_) tensor.buffer = binding.buffer;
                 if (binding.writer) {
                     std::size_t writer = 0;
                     for (const auto child : *binding.writer) writer = scopes_[writer].first_child + child;
@@ -257,10 +263,35 @@ private:
         }
     }
 
+    void validate_row_shapes() const {
+        std::map<std::pair<std::size_t, std::string>, std::size_t> writers;
+        for (std::size_t scope = 1; scope < scopes_.size(); ++scope) {
+            const auto & node = scopes_[scope];
+            const auto parent = *node.parent;
+            const auto & call = library_.definitions[scopes_[parent].frame->definition]->children[node.call];
+            if (!call.row) continue;
+            const auto & row = *call.row;
+            const auto key = std::pair{ parent, row.parent_port };
+            const auto & slice = packed_.at(key).at(row.member);
+            const auto length = slice.target_end - slice.target_begin;
+            const auto & child = graph_.scopes[scope];
+            const auto & source = child.port(row.source_port, Direction::Input).tensor->shape;
+            const auto & destination = child.port(row.destination_port, Direction::Output).tensor->shape;
+            if (source.size() != 1 || source.front() != length || destination.size() != 1 || destination.front() != length)
+                throw std::invalid_argument("row call shape differs from its packed slice");
+            ++writers[key];
+        }
+        for (const auto & [key, count] : writers) {
+            if (count != packed_.at(key).size()) throw std::invalid_argument("packed output has a member without a row writer");
+        }
+    }
+
     const TemplateLibrary & library_;
     const TemplateEntry & entry_;
     const GraphInvocation & invocation_;
     std::vector<TemplateInterval> * origins_;
+    bool full_;
+    std::map<std::pair<std::size_t, std::string>, std::vector<PackedSlice>> packed_;
     std::set<std::string> state_inputs_;
     CoarseGraph graph_;
     std::vector<InstanceScope> scopes_;
@@ -270,11 +301,11 @@ private:
 
 } // namespace
 
-CoarseGraph TemplateLibrary::instantiate(const TemplateEntry & entry, const GraphInvocation & invocation,
-                                         std::vector<TemplateInterval> * origins) const {
+CoarseGraph TemplateLibrary::instantiate(const TemplateEntry & entry, const GraphInvocation & invocation, std::vector<TemplateInterval> * origins,
+                                         InstantiationMode mode) const {
     if (&invocation.domain != &domain && invocation.domain != domain)
         throw std::invalid_argument("target implementation domain differs from the template source");
-    return GraphInstantiation(*this, entry, invocation, origins).instantiate();
+    return GraphInstantiation(*this, entry, invocation, origins, mode).instantiate();
 }
 
 } // namespace prologue

@@ -10,6 +10,7 @@
 
 #include "core/contracts/serving.hpp"
 #include "core/graph/types.hpp"
+#include "core/serving/service_times.hpp"
 
 namespace prologue {
 
@@ -18,7 +19,7 @@ class ServingControl {
 public:
     virtual ~ServingControl() = default;
 
-    virtual std::optional<ServingAction> plan(std::int64_t now_ns) = 0;
+    virtual std::expected<std::optional<ServingAction>, ServingGap> plan(std::int64_t now_ns) = 0;
 
     // Reads expose a result at operation return, then resume their caller at its declared continuation.
     virtual void finish(const ServingAction & action, std::size_t returned_event, std::size_t caller_returned_event, std::int64_t completed_ns,

@@ -21,8 +21,11 @@ struct TimeWindow {
 // A native witness without a window leaves readiness to the graph's dependencies.
 struct BoundaryCondition {
     std::size_t event;
-    std::optional<TimeWindow> window;
+    std::optional<TimeWindow> measured_window;
     std::optional<std::size_t> source_event{};
+    std::optional<TimeWindow> derived_window{};
+
+    const std::optional<TimeWindow> & effective_window() const { return measured_window ? measured_window : derived_window; }
 };
 
 class CoarseGraph;

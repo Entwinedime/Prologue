@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -22,22 +23,23 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapters/sglang/templates_io.hpp"
 #include "core/contracts/json_io.hpp"
 #include "core/contracts/serving.hpp"
-#include "adapters/registry.hpp"
-#include "tools/execution_trace.hpp"
-#include "tools/serving.hpp"
-#include "core/serving/execution/timeline.hpp"
-#include "core/serving/execution/timing.hpp"
 #include "core/graph/observation.hpp"
+#include "core/graph/projection.hpp"
 #include "core/graph/types.hpp"
 #include "core/performance/performance_io.hpp"
 #include "core/performance/work_features.hpp"
+#include "core/serving/execution/timeline.hpp"
+#include "core/serving/execution/timing.hpp"
 #include "core/templates/entries.hpp"
-#include "core/graph/projection.hpp"
-#include "core/templates/production.hpp"
 #include "core/templates/library.hpp"
+#include "core/templates/production.hpp"
 #include "core/templates/selection.hpp"
+#include "core/templates/template_io.hpp"
+#include "tools/execution_trace.hpp"
+#include "tools/serving.hpp"
 
 namespace {
 
@@ -49,21 +51,19 @@ struct ObservedSource {
 
     explicit ObservedSource(JsonValue input) : ObservedSource(read_coarse_graph(input), input) {}
 
-    explicit ObservedSource(CoarseGraph graph, JsonValue input)
-        : adapter(framework(*graph.environment)), declarations(adapter.describe(std::move(graph))) {
+    explicit ObservedSource(CoarseGraph graph, JsonValue input) : declarations(sglang::NativeTemplates::describe(std::move(graph))) {
         if (input.contains("evidence")) {
             const auto evidence = input.at("evidence");
             if (evidence.contains("window_ns")) window = evidence.at("window_ns").materialize();
         }
     }
 
-    const Framework & adapter;
     TemplateDeclarations declarations;
     Json window;
 };
 
 nlohmann::json work_identities(const ObservedSource & source, const nlohmann::json & observation_window, const DomainContext & context) {
-    const auto observed = source.adapter.observed_work(source.declarations);
+    const auto observed = sglang::NativeTemplates::observed_work(source.declarations);
     prologue::WorkCoordinates coordinates(source.declarations.graph);
     auto features = nlohmann::json::array();
     auto intervals = nlohmann::json::array();
@@ -81,20 +81,25 @@ nlohmann::json work_identities(const ObservedSource & source, const nlohmann::js
     }
 
     auto definitions = nlohmann::json::array();
-    for (const auto & definition : observed.definitions) definitions.push_back(definition->document());
-    return {{"domain", observed.domain}, {"window_ns", observation_window},
-            {"definitions", std::move(definitions)}, {"features", std::move(features)}, {"intervals", std::move(intervals)}};
+    for (const auto & definition : observed.definitions) definitions.push_back(template_document(*definition));
+    return {
+        {      "domain", parse_json(observed.domain.raw) },
+        {   "window_ns",              observation_window },
+        { "definitions",          std::move(definitions) },
+        {    "features",             std::move(features) },
+        {   "intervals",            std::move(intervals) }
+    };
 }
 
 nlohmann::json work_costs(const ObservedSource & source, const CostLibrary & costs, const DomainContext & context,
                           ExtrapolationPolicy policy, bool bindings) {
-    const auto observed = source.adapter.observed_work(source.declarations);
+    const auto observed = sglang::NativeTemplates::observed_work(source.declarations);
     const auto service = bind_costs(costs, observed.domain, observed.definitions);
     std::optional<CostGapInfo> missing;
     ExtrapolationLedger ledger;
     auto result = service_estimates(service.timing(source.declarations.graph, observed.origins, context, policy, ledger, missing, bindings));
-    result["domain"] = observed.domain;
-    result["first_cost_gap"] = missing ? gap_document(costs, service, *missing) : Json();
+    result["domain"] = parse_json(observed.domain.raw);
+    result["first_cost_gap"] = missing ? gap_document(costs, service.identity(), *missing) : Json();
     result["extrapolation"] = ledger_document(costs, ledger);
     return result;
 }
@@ -190,7 +195,7 @@ Result templates_command(const Arguments & args) {
         std::erase_if(entries, [&](const auto & entry) { return graph.scopes.at(entry.scope).info.site != root->second; });
         if (entries.empty()) throw std::invalid_argument("requested root site has no observed template entry");
     }
-    return source.adapter.compile(source.declarations).document();
+    return template_document(sglang::NativeTemplates::compile(source.declarations));
 }
 
 std::filesystem::path option_path(const Arguments & arguments, std::string_view name);
@@ -241,7 +246,7 @@ Result action_layouts(const Arguments & args) {
 
 Result link_templates(const Arguments & args) {
     std::vector<prologue::TemplateLibrary> libraries;
-    for (const auto & path : read_json(args.files[0])) libraries.push_back(prologue::TemplateLibrary::read(JsonFile(path.get<std::string>()).root()));
+    for (const auto & path : read_json(args.files[0])) libraries.push_back(prologue::read_template_library(JsonFile(path.get<std::string>()).root()));
     if (libraries.empty()) throw std::invalid_argument("template linking requires a source library set");
     std::vector<prologue::TemplateLibrary *> sources;
     for (auto & library : libraries) sources.push_back(&library);
@@ -250,7 +255,7 @@ Result link_templates(const Arguments & args) {
     if (!std::filesystem::create_directory(directory)) throw std::invalid_argument("template output directory already exists");
     try {
         for (const auto & library : libraries)
-            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(library.document());
+            Publication(directory / (std::to_string(library.resources.at(0).rank) + ".json")).write(template_document(library));
     }
     catch (...) {
 
@@ -263,43 +268,53 @@ Result link_templates(const Arguments & args) {
 }
 
 Result query_template(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    return TemplateSelection(library).query(read_json(args.files[1]));
+    const auto library = read_template_library(JsonFile(args.files[0]).root());
+    return query_template(TemplateSelection(library), read_json(args.files[1]));
 }
 
 Result template_evidence(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    const auto observed = TemplateLibrary::read(JsonFile(args.files[1]).root());
-    return observed.evidence(read_json(args.files[2]), library);
+    const auto library = read_template_library(JsonFile(args.files[0]).root());
+    const auto observed = read_template_library(JsonFile(args.files[1]).root());
+    return template_evidence(observed, read_json(args.files[2]), library);
 }
 
 Result join_observation(const Arguments & args) {
-    auto worker = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    worker.join_observation(TemplateLibrary::read(JsonFile(args.files[1]).root()));
-    return worker.document();
+    auto worker = read_template_library(JsonFile(args.files[0]).root());
+    const auto joined = worker.join_observation(read_template_library(JsonFile(args.files[1]).root()));
+    if (!joined)
+        throw TemplateGap({
+            {   "status", "unbound_evidence_resource" },
+            { "resource",  graph_json(joined.error()) }
+        });
+    return template_document(worker);
 }
 
 Result supplement_template(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
-    return library.supplement(read_json(args.files[1]), read_json(args.files[2])).document();
+    const auto library = read_template_library(JsonFile(args.files[0]).root());
+    return template_document(supplement_template(library, read_json(args.files[1]), read_json(args.files[2])));
 }
 
 Result instantiate(const Arguments & args) {
-    const auto library = TemplateLibrary::read(JsonFile(args.files[0]).root());
+    const auto library = read_template_library(JsonFile(args.files[0]).root());
     const auto source = read_json(args.files[1]);
     const auto environment = std::make_shared<const Json>(source.at("environment"));
-    const auto domain = framework(*environment).domain(*environment);
+    const auto domain = canonical_json(sglang::NativeTemplates::domain(*environment));
     const auto parameters = read_parameters(source.at("parameters"));
     std::vector<Resource> resources;
     for (const auto & resource : source.at("resources").get_ref<const Json::array_t &>())
         resources.push_back(read_resource(resource));
 
-    GraphInvocation call{ parameters, resources, std::make_shared<const Json>(source.at("work")),
-                          source.at("identity").get<std::string>(), environment, domain, {} };
+    GraphInvocation call{ parameters,
+                          resources,
+                          read_scope_work(source.at("work")),
+                          source.at("identity").get<std::string>(),
+                          std::make_shared<const CanonicalJson>(CanonicalJson{ environment->dump() }),
+                          domain,
+                          {} };
     call.pools = source.at("pools").get<std::map<std::string, std::string>>();
     if (source.contains("signals")) call.signals = source.at("signals").get<std::map<std::string, std::string>>();
     if (source.contains("state_inputs")) {
-        for (const auto & [name, value] : source.at("state_inputs").items()) call.state_inputs.emplace(name, StateBindings::read(value));
+        for (const auto & [name, value] : source.at("state_inputs").items()) call.state_inputs.emplace(name, read_state_bindings(value));
     }
     for (const auto & [name, storage] : source.at("storage").get_ref<const Json::object_t &>()) {
         const auto version = read_integer(storage.at("version"), "version");
@@ -307,7 +322,10 @@ Result instantiate(const Arguments & args) {
     }
     const TemplateSelection selection(library);
     const auto & action = source.at("action").get_ref<const std::string &>();
-    return graph_document(library.instantiate(selection.select(action, source.at("condition"), parameters, call.state_inputs, *call.work), call));
+    const auto entry =
+        selection.select(action, canonical_json(source.at("condition")), parameters, call.state_inputs, call.work->admitted_members(), call.work.get());
+    if (!entry) throw TemplateGap(template_document(entry.error()));
+    return graph_document(library.instantiate(*entry, call));
 }
 
 Result replay_command(const Arguments & args) {
@@ -327,19 +345,48 @@ std::filesystem::path option_path(const Arguments & arguments, std::string_view 
     return found == arguments.options.end() ? std::filesystem::path{} : std::filesystem::path(found->second);
 }
 
+std::optional<GapCollectionConfig> gap_options(const Arguments & args) {
+    const auto fallback = args.options.find("--gap-fallback-ns");
+    if (!args.options.contains("--collect-gaps")) {
+        if (fallback != args.options.end()) throw std::invalid_argument("--gap-fallback-ns requires --collect-gaps");
+        return std::nullopt;
+    }
+    if (!args.options.contains("--costs") || args.options.contains("--execution-inputs") || args.options.contains("--trace"))
+        throw std::invalid_argument("--collect-gaps requires --costs and excludes --execution-inputs and --trace");
+    GapCollectionConfig config;
+    if (fallback != args.options.end()) {
+        const std::string_view value(fallback->second);
+        const auto end = value.data() + value.size();
+        const auto [next, error] = std::from_chars(value.data(), end, config.fallback_ns);
+        if (error != std::errc{} || next != end || config.fallback_ns < 0)
+            throw std::invalid_argument("--gap-fallback-ns requires a nonnegative signed 64-bit integer");
+    }
+    return config;
+}
+
 Result serve_command(const Arguments & args) {
-    return serve_one(args.files[0], args.files[1], args.files[2], {
-        option_path(args, "--execution-inputs"), option_path(args, "--costs"),
-        option_path(args, "--trace"), option_path(args, "--control-socket"),
-        policy_option(args, ExtrapolationMode::Controlled), option_path(args, "--topology-context")
-    });
+    return serve_one(args.files[0],
+                     args.files[1],
+                     args.files[2],
+                     { option_path(args, "--execution-inputs"),
+                       option_path(args, "--costs"),
+                       option_path(args, "--trace"),
+                       option_path(args, "--control-socket"),
+                       policy_option(args, ExtrapolationMode::Controlled),
+                       option_path(args, "--topology-context"),
+                       option_path(args, "--collect-gaps"),
+                       gap_options(args) });
 }
 
 Result serve_batch_command(const Arguments & args) {
-    serve_batch(args.files[0], args.files[1], args.files[2], {
-        .costs = option_path(args, "--costs"), .socket = option_path(args, "--control-socket"),
-        .policy = policy_option(args, ExtrapolationMode::Controlled), .topology_context = option_path(args, "--topology-context")
-    });
+    serve_batch(args.files[0],
+                args.files[1],
+                args.files[2],
+                { .costs = option_path(args, "--costs"),
+                  .socket = option_path(args, "--control-socket"),
+                  .policy = policy_option(args, ExtrapolationMode::Controlled),
+                  .topology_context = option_path(args, "--topology-context"),
+                  .collection = gap_options(args) });
     return std::nullopt;
 }
 
@@ -348,14 +395,37 @@ struct Option {
     bool takes_value;
 };
 
-constexpr Option evidence[]{{"--evidence", false}}, root_site[]{{"--root-site", true}}, trace[]{{"--trace", true}};
-constexpr Option extrapolation{"--extrapolation", true}, max_ratio{"--max-extrapolation-ratio", true},
-    topology{"--topology-context", true}, bindings{"--bindings", false};
-constexpr Option identities[]{topology}, points[]{bindings, extrapolation, max_ratio},
-    work_options[]{bindings, extrapolation, max_ratio, topology};
-constexpr Option serving[]{trace[0], {"--execution-inputs", true}, {"--costs", true}, {"--control-socket", true},
-                            extrapolation, max_ratio, topology};
-constexpr Option batch[]{{"--costs", true}, {"--control-socket", true}, extrapolation, max_ratio, topology};
+constexpr std::array evidence{
+    Option{ "--evidence", false }
+};
+constexpr std::array root_site{
+    Option{ "--root-site", true }
+};
+constexpr std::array trace{
+    Option{ "--trace", true }
+};
+constexpr Option extrapolation{ "--extrapolation", true }, max_ratio{ "--max-extrapolation-ratio", true }, topology{ "--topology-context", true },
+    bindings{ "--bindings", false }, fallback{ "--gap-fallback-ns", true };
+constexpr std::array identities{ topology };
+constexpr std::array points{ bindings, extrapolation, max_ratio };
+constexpr std::array work_options{ bindings, extrapolation, max_ratio, topology };
+constexpr std::array serving{
+    trace[0],
+    Option{ "--execution-inputs", true },
+    Option{            "--costs", true },
+    Option{   "--control-socket", true },
+    extrapolation,
+    max_ratio,
+    topology,
+    Option{     "--collect-gaps", true },
+    fallback
+};
+constexpr std::array batch{
+    Option{          "--costs",  true },
+    Option{ "--control-socket",  true },
+    extrapolation, max_ratio, topology, Option{   "--collect-gaps", false },
+    fallback
+};
 
 struct Command {
     std::string_view name;
@@ -365,24 +435,45 @@ struct Command {
     std::span<const Option> options{};
 };
 
-constexpr Command commands[]{
-    {"project", "<native-facts.json> <coarse.json> [--evidence]", 2, project, evidence},
-    {"action-layouts", "<observed-coarse.json> <layouts.json>", 2, action_layouts},
-    {"templates", "<coarse.json> <templates.json> [--root-site <site>]", 2, templates_command, root_site},
-    {"work-identities", "<observed-coarse.json> <work.json> [--topology-context <path>]", 2, identities_command, identities},
-    {"work-costs", "<observed-coarse.json> <costs.json> <services.json> [--bindings] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, costs_command, work_options},
-    {"cost-points", "<points.json> <costs.json> <estimates.json> [--bindings] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, points_command, points},
-    {"link-templates", "<source-libraries.json> <output-directory>", 2, link_templates},
-    {"query-template", "<templates.json> <query.json> <answer.json>", 3, query_template},
-    {"join-observation", "<worker.json> <observed.json> <candidate.json>", 3, join_observation},
-    {"template-evidence", "<templates.json> <observed-templates.json> <measured-call.json> <evidence.json>", 4, template_evidence},
-    {"supplement-template", "<templates.json> <query.json> <evidence.json> <candidate.json>", 4, supplement_template},
-    {"instantiate", "<templates.json> <invocation.json> <coarse.json>", 3, instantiate},
-    {"execute", "<coarse.json> <given-timing.json> <execution.json> [--trace <execution.jsonl>]", 3, execute_command, trace},
-    {"replay", "<fixed-execution.json> <services.json> <event-times.json>", 3, replay_command},
-    {"serve", "<templates-directory> <task.json> <result.json> [--trace <execution.jsonl>] [--execution-inputs <conditions.json> | --costs <costs.json>] [--control-socket <path>] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]", 3, serve_command, serving},
-    {"serve-batch", "<templates-directory> <program.json> <jobs-directory> --control-socket <path> [--costs <costs.json>] [--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]",
-        3, serve_batch_command, batch},
+constexpr std::array<Command, 16> commands{
+    {
+     { "project", "<native-facts.json> <coarse.json> [--evidence]", 2, project, evidence },
+     { "action-layouts", "<observed-coarse.json> <layouts.json>", 2, action_layouts },
+     { "templates", "<coarse.json> <templates.json> [--root-site <site>]", 2, templates_command, root_site },
+     { "work-identities", "<observed-coarse.json> <work.json> [--topology-context <path>]", 2, identities_command, identities },
+     { "work-costs",
+          "<observed-coarse.json> <costs.json> <services.json> [--bindings] [--topology-context <path>] [--extrapolation strict|controlled] "
+          "[--max-extrapolation-ratio <R>]",
+          3,
+          costs_command,
+          work_options },
+     { "cost-points",
+          "<points.json> <costs.json> <estimates.json> [--bindings] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]",
+          3,
+          points_command,
+          points },
+     { "link-templates", "<source-libraries.json> <output-directory>", 2, link_templates },
+     { "query-template", "<templates.json> <query.json> <answer.json>", 3, query_template },
+     { "join-observation", "<worker.json> <observed.json> <candidate.json>", 3, join_observation },
+     { "template-evidence", "<templates.json> <observed-templates.json> <measured-call.json> <evidence.json>", 4, template_evidence },
+     { "supplement-template", "<templates.json> <query.json> <evidence.json> <candidate.json>", 4, supplement_template },
+     { "instantiate", "<templates.json> <invocation.json> <coarse.json>", 3, instantiate },
+     { "execute", "<coarse.json> <given-timing.json> <execution.json> [--trace <execution.jsonl>]", 3, execute_command, trace },
+     { "replay", "<fixed-execution.json> <services.json> <event-times.json>", 3, replay_command },
+     { "serve",
+          "<templates-directory> <task.json> <result.json> [--trace <execution.jsonl>] [--execution-inputs <conditions.json> | --costs <costs.json>] "
+          "[--collect-gaps <gaps.json>] [--gap-fallback-ns <ns>] [--control-socket <path>] [--topology-context <path>] [--extrapolation strict|controlled] "
+          "[--max-extrapolation-ratio <R>]",
+          3,
+          serve_command,
+          serving },
+     { "serve-batch",
+          "<templates-directory> <program.json> <jobs-directory> --control-socket <path> [--costs <costs.json>] [--collect-gaps] [--gap-fallback-ns <ns>] "
+          "[--topology-context <path>] [--extrapolation strict|controlled] [--max-extrapolation-ratio <R>]",
+          3,
+          serve_batch_command,
+          batch },
+     }
 };
 
 std::string help(const Command & command) {
@@ -428,9 +519,9 @@ void run_commands(std::span<char * const> words) {
     if (const auto result = command->run(args)) {
         Publication(destination).write(*result);
         std::cerr << "Created " << destination.string() << '\n';
-    } else {
-        std::cerr << "Created " << destination << '\n';
     }
+    else if (name == "serve" && args.options.contains("--collect-gaps")) { std::cerr << "Created " << args.options.at("--collect-gaps") << '\n'; }
+    else { std::cerr << "Created " << destination << '\n'; }
 }
 
 } // namespace prologue

@@ -12,7 +12,7 @@
 
 namespace prologue {
 
-enum class PageReuse { Prepend, DeferredSorted };
+enum class PageReuse : std::uint8_t { Prepend, DeferredSorted };
 
 struct KvResidence {
     std::optional<std::size_t> slot;

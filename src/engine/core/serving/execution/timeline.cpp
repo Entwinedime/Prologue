@@ -48,7 +48,12 @@ Timeline::Timeline(std::vector<Resource> resources, ExecutionObserver * observer
       tails_(resources_.size()),
       queued_(resources_.size()),
       completed_commands_(resources_.size()),
-      observer_(observer) {}
+      observer_(observer) {
+    for (std::size_t i = 0; i < resources_.size(); ++i) {
+        const auto & resource = resources_[i];
+        resource_ids_.try_emplace(std::tuple{ resource.kind, resource.rank, resource.identity }, i);
+    }
+}
 
 void Timeline::Events::append(std::size_t identity, Event event) {
     const auto block_index = identity / block_size;
@@ -117,9 +122,9 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     std::vector<std::size_t> resources;
     resources.reserve(graph.resources.size());
     for (const auto & resource : graph.resources) {
-        const auto found = std::ranges::find(resources_, resource);
-        if (found == resources_.end()) throw std::invalid_argument("action uses an undeclared execution resource");
-        resources.push_back(static_cast<std::size_t>(found - resources_.begin()));
+        const auto found = resource_ids_.find(std::tie(resource.kind, resource.rank, resource.identity));
+        if (found == resource_ids_.end() || resources_[found->second] != resource) throw std::invalid_argument("action uses an undeclared execution resource");
+        resources.push_back(found->second);
     }
     for (const auto duration : work_ns) {
         if (duration && *duration < 0) throw std::invalid_argument("service duration must be nonnegative nanoseconds");
@@ -129,9 +134,9 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     }
     std::vector<const BoundaryCondition *> conditions(boundaries.empty() ? 0 : graph.events.size());
     for (const auto & boundary : boundaries) {
-        if (boundary.event >= graph.events.size() || (!boundary.window && !boundary.source_event))
+        if (boundary.event >= graph.events.size() || (!boundary.effective_window() && !boundary.source_event))
             throw std::invalid_argument("invalid invocation boundary condition");
-        if (const auto & window = boundary.window; window && (window->begin_ns < 0 || window->end_ns < std::max(now_ns_, window->begin_ns)))
+        if (const auto & window = boundary.effective_window(); window && (window->begin_ns < 0 || window->end_ns < std::max(now_ns_, window->begin_ns)))
             throw std::invalid_argument("invalid completion window for event " + std::to_string(boundary.event)
                                         + " at submission " + std::to_string(now_ns_));
         if (std::exchange(conditions[boundary.event], &boundary)) throw std::invalid_argument("duplicate invocation boundary condition");
@@ -140,7 +145,7 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     for (std::size_t index = 0; index < graph.work.size(); ++index) {
         if (work_ns[index]) continue;
         const auto * finish = conditions.empty() ? nullptr : conditions[graph.work[index].finish];
-        if (!finish || !finish->window)
+        if (!finish || !finish->effective_window())
             throw std::invalid_argument("missing service cost and completion condition for work " + std::to_string(index)
                                         + " in scope " + std::to_string(graph.work[index].scope));
     }
@@ -172,12 +177,12 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     for (std::size_t event = 0; event < conditions.size(); ++event) {
         const auto * boundary = conditions[event];
         if (!boundary) continue;
-        if (const auto & window = boundary->window) {
+        if (const auto & window = boundary->effective_window()) {
             auto & node = events_.at(offset + event);
             node.ready_ns = std::max(now_ns_, window->begin_ns);
             node.latest_ns = window->end_ns;
         }
-        if (observer_) observer_->conditioned({ offset + event, boundary->window, boundary->source_event });
+        if (observer_) observer_->conditioned({ offset + event, boundary->measured_window, boundary->source_event, boundary->derived_window });
     }
 
     std::vector<bool> has_previous(graph.events.size()), has_next(graph.events.size());

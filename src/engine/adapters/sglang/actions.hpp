@@ -7,7 +7,6 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
 
 #include "adapters/sglang/workers.hpp"
 #include "core/serving/action_graphs.hpp"
@@ -18,24 +17,27 @@ namespace prologue::sglang {
 
 class NativeActionGraphs final : public ActionGraphs {
 public:
-    NativeActionGraphs(const TemplateSelection & selection, nlohmann::json environment, std::vector<Resource> resources,
+    NativeActionGraphs(const TemplateSelection & selection, CanonicalJson environment, WorkerPlacement placement, std::vector<Resource> resources,
                        std::string group, std::string instance);
-    CoarseGraph build(const ServingAction & action, const nlohmann::json & bindings,
-                      std::vector<TemplateInterval> * origins) override;
-    std::map<std::string, TensorLayout> outputs(std::string_view action, const nlohmann::json & condition, const Parameters & parameters) const override;
+    std::expected<CoarseGraph, TemplateGapInfo> build(const ServingAction & action, const InvocationBindings & bindings,
+                                                      std::vector<TemplateInterval> * origins, InstantiationMode mode) override;
+    std::expected<std::map<std::string, TensorLayout>, TemplateGapInfo> outputs(std::string_view action, const CanonicalJson & condition,
+                                                                                const Parameters & parameters) const override;
     void append_retained_bindings(std::vector<std::string_view> & bindings) const override;
 
 private:
-    TemplateEntry select(std::string_view action, const nlohmann::json & condition, const Parameters & parameters,
-                         const std::map<std::string, StateBindings> & state_inputs = {}, const nlohmann::json & work = nullptr) const;
-    std::set<std::string> bind_values(const TemplateEntry & entry, const nlohmann::json & values, Direction direction, GraphInvocation & call) const;
+    std::expected<TemplateEntry, TemplateGapInfo> select(std::string_view action, const CanonicalJson & condition, const Parameters & parameters,
+                                                         const std::map<std::string, StateBindings> & state_inputs = {},
+                                                         std::span<const BatchMember> members = {}, const ScopeWork * context = nullptr) const;
+    std::set<std::string> bind_values(const TemplateEntry & entry, const std::map<std::string, StorageBinding> & values, Direction direction,
+                                      GraphInvocation & call) const;
     void bind_inputs(const TemplateFrame & frame, const std::map<std::string, StorageBinding> & fields, const std::set<std::string> & explicit_inputs,
                      GraphInvocation & call) const;
     void bind_buffers(const TemplateFrame & frame, GraphInvocation & call);
 
     const TemplateLibrary & library_;
     const TemplateSelection & selection_;
-    std::shared_ptr<const nlohmann::json> environment_;
+    std::shared_ptr<const CanonicalJson> environment_;
     std::vector<Resource> resources_;
     WorkerBindings worker_;
     std::string group_;

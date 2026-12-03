@@ -9,8 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json_fwd.hpp>
-
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
@@ -103,7 +101,7 @@ struct NativeMeasurements {
 
 // The adapter summarizes native payload presence; no kernel graph or operator ownership table is required.
 struct NativeObservation {
-    std::shared_ptr<const nlohmann::json> environment;
+    std::shared_ptr<const CanonicalJson> environment;
     std::vector<NativeResource> resources;
     std::vector<NativeScope> scopes;
     std::vector<NativeSpan> spans;

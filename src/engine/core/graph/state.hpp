@@ -25,9 +25,12 @@ struct TokenRegion {
     bool operator==(const TokenRegion &) const = default;
 };
 
-struct TokenMember {
-    std::string request;
-    Parameters parameters;
+struct BatchMember {
+    std::string id;
+    std::int64_t context_tokens = 0;
+    std::int64_t new_tokens = 0;
+
+    bool operator==(const BatchMember &) const = default;
 };
 
 // Each member supplies logical token positions; physical pages remain owned by the resource service.
@@ -35,7 +38,8 @@ struct TokenRangeRule {
     Expression begin;
     Expression end;
 
-    std::vector<TokenRegion> evaluate(std::span<const TokenMember> members) const;
+    std::vector<TokenRegion> evaluate(std::span<const BatchMember> members) const;
+    auto operator<=>(const TokenRangeRule &) const = default;
 };
 
 struct PackedSlice {
@@ -55,7 +59,8 @@ struct RowPacking {
     Expression row_extent;
     TokenRangeRule range;
 
-    std::vector<PackedSlice> bind(std::span<const TokenMember> members, const Parameters & parameters, std::span<const std::int64_t> shape) const;
+    std::vector<PackedSlice> bind(std::span<const BatchMember> members, const Parameters & parameters, std::span<const std::int64_t> shape) const;
+    auto operator<=>(const RowPacking &) const = default;
 };
 
 // The caller owns the table and destination; each child sees one admitted row and produces one slice.
@@ -64,6 +69,7 @@ struct RowCall {
     std::string parent_port;
     std::string source_port;
     std::string destination_port;
+    auto operator<=>(const RowCall &) const = default;
 };
 
 // A token's K/V payload is one logical row; transfers may populate only part of it.
@@ -74,7 +80,7 @@ struct KvSlice {
 
     void validate() const;
     std::vector<std::pair<std::int64_t, std::int64_t>> ranges(std::int64_t token_begin, std::int64_t token_end) const;
-    bool operator==(const KvSlice &) const = default;
+    auto operator<=>(const KvSlice &) const = default;
 };
 
 struct KvAccess {

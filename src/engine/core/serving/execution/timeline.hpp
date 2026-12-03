@@ -5,18 +5,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <set>
 #include <span>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "core/serving/execution/observer.hpp"
-#include "core/serving/execution/timing.hpp"
 #include "core/graph/graph.hpp"
+#include "core/serving/execution/timing.hpp"
+#include "core/serving/observer.hpp"
 
 namespace prologue {
 
@@ -117,6 +119,7 @@ private:
     void schedule(std::size_t event);
 
     std::vector<Resource> resources_;
+    std::map<std::tuple<ResourceKind, std::int64_t, std::string>, std::size_t, std::less<>> resource_ids_;
     Events events_;
     std::vector<std::size_t> completed_events_;
     std::unordered_map<std::size_t, Command> commands_;

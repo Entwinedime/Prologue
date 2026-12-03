@@ -15,14 +15,6 @@ CpuMessages::CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObser
 void CpuMessages::add_actor(const std::string & group, CpuActor actor) { actors_.emplace(group, std::move(actor)); }
 void CpuMessages::prime() { priming_ = false; }
 
-void CpuMessages::observe(const nlohmann::json & key, const Endpoint & endpoint, const nlohmann::json & fields) {
-    if (!observer_) return;
-    auto record = fields;
-    record["rank"] = endpoint.actor;
-    record["key"] = key;
-    observer_->native_protocol(endpoint.group, record, timeline_.now_ns());
-}
-
 std::vector<std::size_t> CpuMessages::Message::posts() const {
     std::vector<std::size_t> result;
     for (const auto & endpoint : endpoints) {
@@ -31,50 +23,56 @@ std::vector<std::size_t> CpuMessages::Message::posts() const {
     return result;
 }
 
-void CpuMessages::declare_ready(const nlohmann::json & key, Endpoint & endpoint, std::size_t side) {
+void CpuMessages::declare_ready(const CpuMessageKey & key, Endpoint & endpoint, std::size_t side) {
     if (endpoint.ready_event || endpoint.ready) return;
     endpoint.ready_event = timeline_.defer();
     completions_[*endpoint.ready_event].push_back({ Phase::Ready, key, side, {} });
-    observe(key, endpoint, {{ "phase", "readiness" }, { "event", *endpoint.ready_event }});
+    if (observer_) observer_->native_protocol(endpoint.group, cpu_record(CpuPhase::Readiness, endpoint.actor, key, endpoint.ready_event), timeline_.now_ns());
 }
 
-void CpuMessages::publish_ready(const nlohmann::json & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites) {
+void CpuMessages::publish_ready(const CpuMessageKey & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites) {
     endpoint.ready = true;
     ++ready_count_;
-    const auto service = endpoint.readiness.service_ns;
-    observe(key, endpoint, {
-        { "phase", "ready" },
-        { "event", endpoint.ready_event ? nlohmann::json(*endpoint.ready_event) : nlohmann::json(nullptr) },
-        { "prerequisites", std::vector<std::size_t>(prerequisites.begin(), prerequisites.end()) },
-        { "service_ns", service ? nlohmann::json(*service) : nlohmann::json(nullptr) }
-    });
+    if (observer_)
+        observer_->native_protocol(
+            endpoint.group,
+            cpu_record(CpuPhase::Ready, endpoint.actor, key, endpoint.ready_event, nullptr, nullptr, prerequisites, endpoint.readiness.service_ns),
+            timeline_.now_ns());
     if (endpoint.wait_call && !endpoint.wait_return) consume(key, endpoint);
 }
 
-ServiceDuration CpuMessages::estimate(const Endpoint & owner, const nlohmann::json & execution, std::string_view operation, WorkKind kind) {
-    const auto & route = execution.at("work").at("context").at("cpu_transfer");
+std::expected<ServiceDuration, ExternalGapInfo> CpuMessages::estimate(const Endpoint & owner, const CpuExecution & execution, std::string_view operation,
+                                                                      WorkKind kind) {
     const auto & descriptor = owner.descriptor;
-
-    // A logical route stays stable when native group IDs, message ordinals and payload lengths change.
-    const nlohmann::json identity{
-        { "operation", operation }, { "channel", route.at("group") },
-        { "source", descriptor.at("source") }, { "target", descriptor.at("target") },
-        { "dtype", descriptor.at("dtype") }
+    const auto & route = owner.key;
+    const ExternalService identity{
+        std::string(operation),
+        ExternalService::CpuRoute{ execution.channel, route.source, route.target, descriptor.dtype }
     };
     const WorkFeatures features(Parameters{
-        { "elements", descriptor.at("elements").get<std::int64_t>() },
-        { "element_bytes", descriptor.at("element_bytes").get<std::int64_t>() }
+        {      "elements",      descriptor.elements },
+        { "element_bytes", descriptor.element_bytes }
     });
     return times_.external(owner.group, identity, kind, features);
 }
 
-CpuMessages::Service CpuMessages::service(const nlohmann::json & key, const Endpoint & endpoint,
-                                         const nlohmann::json & execution, bool posting, std::optional<std::size_t> prerequisite) {
+std::expected<CpuMessages::Service, ExternalGapInfo> CpuMessages::service(const CpuMessageKey & key, const Endpoint & endpoint, const CpuExecution & execution,
+                                                                          bool posting, std::optional<std::size_t> prerequisite) {
     const auto & resource = actors_.at(endpoint.group).control;
-    ScopeInfo info{ {}, "cpu_service", "cpu_protocol", "cpu_protocol", {}, {}, {}, std::make_shared<const nlohmann::json>(execution.at("work")),
-                    {{ "cpu_protocol", {{ "key", key }, { "descriptor", endpoint.descriptor }, { "execution", execution }} }}, {} };
+    ScopeInfo info{ {},
+                    "cpu_service",
+                    "cpu_protocol",
+                    "cpu_protocol",
+                    {},
+                    {},
+                    {},
+                    execution.work,
+                    observer_ ? cpu_binding(key, endpoint.descriptor, execution) : std::make_shared<const ScopeBindings>(),
+                    {}
+
+    };
     CoarseGraph graph;
-    static const auto environment = std::make_shared<const nlohmann::json>(nlohmann::json::object());
+    static const auto environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     graph.environment = environment;
     graph.resources.push_back(resource);
     const auto finish = posting ? 2U : 1U;
@@ -95,32 +93,31 @@ CpuMessages::Service CpuMessages::service(const nlohmann::json & key, const Endp
     GraphTiming timing;
     std::optional<InputPosition> position;
     if (auto * observed = times_.conditions()) {
-        auto supplied = observed->invocation(endpoint.group, "cpu", {
-            { "operation", execution.at("operation") }, { "work", ExecutionInputs::work_identity(execution.at("work")) }
-        });
+        auto supplied = observed->invocation(endpoint.group, CpuInputKey{ execution.operation, execution.identity });
         timing = supplied.timing(graph);
         position = std::move(supplied.position);
     } else {
-        const auto & operation = execution.at("operation").get_ref<const std::string &>();
+        const auto & operation = execution.operation;
         if (posting) {
-            timing.work_ns.push_back(estimate(endpoint, execution, operation + "_before_post", WorkKind::Host));
-            timing.work_ns.push_back(estimate(endpoint, execution, operation + "_after_post", WorkKind::Host));
-        } else {
-            timing.work_ns.push_back(estimate(endpoint, execution, operation, WorkKind::Host));
+            const auto before = estimate(endpoint, execution, operation + "_before_post", WorkKind::Host);
+            if (!before) return std::unexpected(before.error());
+            timing.work_ns.push_back(*before);
         }
+        const auto duration = estimate(endpoint, execution, posting ? operation + "_after_post" : operation, WorkKind::Host);
+        if (!duration) return std::unexpected(duration.error());
+        timing.work_ns.push_back(*duration);
     }
     const auto events = timeline_.insert(graph, timing, inputs);
     service_count_ += graph.work.size();
-    return { events.front(), posting ? std::optional(events[1]) : std::nullopt, events.back(), std::move(position) };
+    return Service{ events.front(), posting ? std::optional(events[1]) : std::nullopt, events.back(), std::move(position) };
 }
 
-void CpuMessages::resolve(const nlohmann::json & key, Message & message) {
-    if (!message.endpoints[0] || !message.endpoints[1]) return;
+std::expected<void, ExternalGapInfo> CpuMessages::resolve(const CpuMessageKey & key, Message & message) {
+    if (!message.endpoints[0] || !message.endpoints[1]) return {};
     auto & sender = *message.endpoints[0];
     const auto & receiver = *message.endpoints[1];
-    if (sender.descriptor.at("dtype") != receiver.descriptor.at("dtype")
-        || sender.descriptor.at("elements") != receiver.descriptor.at("elements")
-        || sender.descriptor.at("element_bytes") != receiver.descriptor.at("element_bytes"))
+    if (sender.descriptor.dtype != receiver.descriptor.dtype || sender.descriptor.elements != receiver.descriptor.elements
+        || sender.descriptor.element_bytes != receiver.descriptor.element_bytes)
         throw std::invalid_argument("CPU protocol endpoints disagree on wire geometry");
 
     const auto prerequisites = message.posts();
@@ -135,7 +132,7 @@ void CpuMessages::resolve(const nlohmann::json & key, Message & message) {
                 publish_ready(key, *endpoint, prerequisites);
             }
         }
-        return;
+        return {};
     }
 
     std::optional<std::array<TimeWindow, 2>> measured;
@@ -156,47 +153,39 @@ void CpuMessages::resolve(const nlohmann::json & key, Message & message) {
         } else {
             const auto & execution = endpoint.posted ? endpoint.execution : message.endpoints[1 - side]->execution;
             const auto operation = side == 0 ? "cpu_send_ready" : "cpu_receive_ready";
-            endpoint.readiness = { estimate(endpoint, execution, operation, WorkKind::Transfer), {} };
+            const auto duration = estimate(endpoint, execution, operation, WorkKind::Transfer);
+            if (!duration) return std::unexpected(duration.error());
+            endpoint.readiness = { *duration, {} };
         }
         timeline_.resolve(*endpoint.ready_event, prerequisites, Relation::Communication,
                           endpoint.readiness.window, endpoint.readiness.service_ns);
     }
+    return {};
 }
 
-void CpuMessages::post(std::size_t call, const std::string & group, const nlohmann::json & request) {
-    const auto & key = request.at("key");
-    const auto & descriptor = request.at("descriptor");
-    const auto & execution = request.at("execution");
-    if (!key.is_array() || key.size() != 5 || !execution.is_object() || !execution.at("in_flow").is_boolean()
-        || !execution.at("work").is_object())
-        throw std::invalid_argument("CPU post requires its route, native operation and entering execution context");
-    const bool receiving = descriptor.at("receiving").get<bool>();
-    const auto side = receiving ? 1U : 0U;
-    const auto operation = execution.at("operation").get<std::string>();
-    if ((receiving && operation != "recv" && operation != "irecv") || (!receiving && operation != "send" && operation != "isend")
-        || key[0] != descriptor.at("group") || key[1] != descriptor.at("source") || key[2] != descriptor.at("target")
-        || key[3] != descriptor.at("tag") || key[1] == key[2] || !key[4].is_number_integer() || key[4].get<std::int64_t>() < 0
-        || descriptor.at("elements").get<std::int64_t>() < 0 || descriptor.at("element_bytes").get<std::int64_t>() <= 0)
-        throw std::invalid_argument("CPU post has an inconsistent operation, route or wire geometry");
-    const auto source = request.at("source").get<std::string>();
-    const auto target = request.at("target").get<std::string>();
-    if (source == target || group != (receiving ? target : source) || actors_.at(source).instance != actors_.at(target).instance)
+std::expected<void, ExternalGapInfo> CpuMessages::post(std::size_t call, const std::string & group, const CpuPost & request) {
+    const auto & [key, descriptor, execution, source, target] = request;
+    const auto side = descriptor.receiving ? 1U : 0U;
+    const auto & operation = execution.operation;
+    if (source == target || group != (descriptor.receiving ? target : source) || actors_.at(source).instance != actors_.at(target).instance)
         throw std::invalid_argument("CPU post crosses native worlds or changes its actor");
     auto & message = messages_[key];
     if (message.endpoints[side]) throw std::invalid_argument("CPU post repeats a live endpoint");
 
     auto & endpoint = message.endpoints[side].emplace();
     endpoint.group = group;
-    endpoint.actor = key[receiving ? 2 : 1].get<std::size_t>();
+    endpoint.actor = static_cast<std::size_t>(descriptor.receiving ? key.target : key.source);
+    endpoint.key = key;
     endpoint.descriptor = descriptor;
     endpoint.execution = execution;
-    const bool in_flow = execution.at("in_flow").get<bool>();
+    const bool in_flow = execution.in_flow;
     if (priming_ && in_flow) throw std::invalid_argument("native CPU startup cannot submit serving work");
     const bool blocking = operation == "send" || operation == "recv";
     if (in_flow) {
         if (blocking) declare_ready(key, endpoint, side);
-        const auto [entered, posted, returned, position] =
-            service(key, endpoint, execution, true, blocking ? endpoint.ready_event : std::nullopt);
+        const auto result = service(key, endpoint, execution, true, blocking ? endpoint.ready_event : std::nullopt);
+        if (!result) return std::unexpected(result.error());
+        const auto & [entered, posted, returned, position] = *result;
         endpoint.entered = entered;
         endpoint.posted = posted;
         endpoint.returned = returned;
@@ -205,52 +194,61 @@ void CpuMessages::post(std::size_t call, const std::string & group, const nlohma
         if (!blocking) completions_[returned].push_back({ Phase::Return, key, side, call });
     }
     else {
-        observe(key, endpoint, {{ "phase", "post" }, { "event", nullptr }, { "descriptor", descriptor }, { "execution", execution }});
-        replies_.emplace_back(call, nlohmann::json{{ "key", key }});
+        if (observer_) observer_->native_protocol(group, cpu_record(CpuPhase::Post, endpoint.actor, key, {}, &execution, &descriptor), timeline_.now_ns());
+        replies_.emplace_back(call, key);
     }
-    resolve(key, message);
+    return resolve(key, message);
 }
 
-void CpuMessages::consume(const nlohmann::json & key, Endpoint & endpoint) {
+void CpuMessages::consume(const CpuMessageKey & key, Endpoint & endpoint) {
     if (!endpoint.wait_call || endpoint.consumed) throw std::logic_error("CPU service released a consumer twice");
     endpoint.consumed = true;
     ++consumed_count_;
-    observe(key, endpoint, {{ "phase", "consumed" }, { "event", endpoint.wait_return ? nlohmann::json(*endpoint.wait_return) : nlohmann::json(nullptr) },
-                            { "execution", endpoint.wait_execution }});
-    replies_.emplace_back(*endpoint.wait_call, nlohmann::json{{ "key", key }});
+    if (observer_)
+        observer_->native_protocol(endpoint.group,
+                                   cpu_record(CpuPhase::Consumed, endpoint.actor, key, endpoint.wait_return, &endpoint.wait_execution),
+                                   timeline_.now_ns());
+    replies_.emplace_back(*endpoint.wait_call, key);
     endpoint.wait_call.reset();
 }
 
-void CpuMessages::wait(std::size_t call, const std::string & group, const nlohmann::json & request) {
-    const auto & key = request.at("key");
+std::expected<void, ExternalGapInfo> CpuMessages::wait(std::size_t call, const std::string & group, const CpuWait & request) {
+    const auto & [key, execution] = request;
     auto & message = messages_.at(key);
     const auto endpoint_it = std::ranges::find_if(message.endpoints, [&](const auto & endpoint) { return endpoint && endpoint->group == group; });
     if (endpoint_it == message.endpoints.end()) throw std::invalid_argument("CPU wait has no local post");
     auto & endpoint = **endpoint_it;
-    const auto & execution = request.at("execution");
-    const auto operation = endpoint.execution.at("operation").get<std::string>();
+    const auto operation = endpoint.execution.operation;
     const bool blocking = operation == "send" || operation == "recv";
-    if (!execution.is_object() || execution.at("operation") != (blocking ? operation : operation + "_wait")
-        || !execution.at("in_flow").is_boolean() || !execution.at("work").is_object() || endpoint.wait_call || endpoint.consumed)
+    if (execution.operation != (blocking ? operation : operation + "_wait") || endpoint.wait_call || endpoint.consumed)
         throw std::invalid_argument("CPU wait changes its operation or repeats a consumer");
     endpoint.wait_call = call;
     endpoint.wait_execution = execution;
-    const bool in_flow = execution.at("in_flow").get<bool>();
+    const bool in_flow = execution.in_flow;
     if (in_flow) {
         const auto side = static_cast<std::size_t>(endpoint_it - message.endpoints.begin());
         if (!message.endpoints[1 - side]) declare_ready(key, endpoint, side);
         if (blocking) endpoint.wait_return = endpoint.returned;
-        else endpoint.wait_return = service(key, endpoint, execution, false, endpoint.ready_event).returned;
+        else {
+            const auto result = service(key, endpoint, execution, false, endpoint.ready_event);
+            if (!result) return std::unexpected(result.error());
+            endpoint.wait_return = result->returned;
+        }
         if (!endpoint.wait_return) throw std::invalid_argument("blocking CPU service lost its entering execution interval");
         if (timeline_.completed(*endpoint.wait_return)) consume(key, endpoint);
         else completions_[*endpoint.wait_return].push_back({ Phase::Consume, key, static_cast<std::size_t>(endpoint_it - message.endpoints.begin()), {} });
     }
     if (!in_flow && endpoint.ready) consume(key, endpoint);
+    return {};
 }
 
-void CpuMessages::call(std::size_t call, const std::string & group, const nlohmann::json & message) {
-    if (message.at("kind") == "cpu_post") post(call, group, message);
-    else wait(call, group, message);
+std::expected<void, ExternalGapInfo> CpuMessages::call(std::size_t call, const std::string & group, const CpuCall & message) {
+    return std::visit(
+        [&](const auto & request) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(request)>, CpuPost>) return post(call, group, request);
+            else return wait(call, group, request);
+        },
+        message);
 }
 
 void CpuMessages::notify(std::size_t event) {
@@ -259,16 +257,20 @@ void CpuMessages::notify(std::size_t event) {
     for (const auto & completion : found->second) {
         auto & message = messages_.at(completion.key);
         auto & endpoint = *message.endpoints[completion.endpoint];
-        if (completion.phase == Phase::Post)
-            observe(completion.key, endpoint, {{ "phase", "post" }, { "event", event }, { "descriptor", endpoint.descriptor }, { "execution", endpoint.execution }});
+        if (completion.phase == Phase::Post) {
+            if (observer_)
+                observer_->native_protocol(endpoint.group,
+                                           cpu_record(CpuPhase::Post, endpoint.actor, completion.key, event, &endpoint.execution, &endpoint.descriptor),
+                                           timeline_.now_ns());
+        }
         else if (completion.phase == Phase::Ready) publish_ready(completion.key, endpoint, message.posts());
         else if (completion.phase == Phase::Consume) consume(completion.key, endpoint);
-        if (completion.call) replies_.emplace_back(*completion.call, nlohmann::json{{ "key", completion.key }});
+        if (completion.call) replies_.emplace_back(*completion.call, completion.key);
     }
     completions_.erase(found);
 }
 
-std::vector<std::pair<std::size_t, nlohmann::json>> CpuMessages::take_replies() {
+std::vector<std::pair<std::size_t, CpuMessageKey>> CpuMessages::take_replies() {
     auto replies = std::exchange(replies_, {});
 
     // Both Work handles have been consumed; later messages use the broker's next native channel position.
@@ -293,17 +295,16 @@ bool CpuMessages::shutdown_ready() const {
     if (!completions_.empty()) return false;
     for (const auto & [_, message] : messages_) {
         for (const auto & endpoint : message.endpoints) {
-            if (endpoint && endpoint->wait_call && endpoint->wait_execution.at("in_flow").get<bool>()) return false;
+            if (endpoint && endpoint->wait_call && endpoint->wait_execution.in_flow) return false;
         }
     }
     return true;
 }
 
-nlohmann::json CpuMessages::summary() const {
+CpuProtocolSummary CpuMessages::summary() const {
     const auto basis = times_.conditions() ? "checked_execution_inputs"
         : times_.modeled() ? "independent_service_costs_outside_native_startup" : "given_service_duration_outside_native_startup";
-    return {{ "cpu_protocol", {{ "service_intervals", service_count_ }, { "ready_endpoints", ready_count_ }, { "consumptions", consumed_count_ },
-                               { "timing_basis", basis }} }};
+    return { service_count_, ready_count_, consumed_count_, basis };
 }
 
 } // namespace prologue

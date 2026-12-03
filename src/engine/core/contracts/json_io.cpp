@@ -4,6 +4,9 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -83,6 +86,33 @@ bool JsonValue::contains(std::string_view key) const {
 bool JsonValue::is_null() const { return tree_ ? tree_->is_null() : yyjson_is_null(static_cast<yyjson_val *>(wire_)); }
 bool JsonValue::is_object() const { return tree_ ? tree_->is_object() : yyjson_is_obj(static_cast<yyjson_val *>(wire_)); }
 
+bool JsonValue::is_string() const { return tree_ ? tree_->is_string() : yyjson_is_str(static_cast<yyjson_val *>(wire_)); }
+
+bool JsonValue::is_boolean() const { return tree_ ? tree_->is_boolean() : yyjson_is_bool(static_cast<yyjson_val *>(wire_)); }
+
+bool JsonValue::is_array() const { return tree_ ? tree_->is_array() : yyjson_is_arr(static_cast<yyjson_val *>(wire_)); }
+
+std::map<std::string_view, JsonValue> JsonValue::object() const {
+    std::map<std::string_view, JsonValue> result;
+    if (tree_) {
+        for (const auto & [name, value] : tree_->get_ref<const Json::object_t &>()) result.emplace(name, JsonValue(value));
+    }
+    else {
+        if (!is_object()) throw std::invalid_argument("JSON value requires an object");
+        auto fields = yyjson_obj_iter_with(static_cast<yyjson_val *>(wire_));
+        while (auto * key = yyjson_obj_iter_next(&fields)) result.insert_or_assign(prologue::text(key), JsonValue(yyjson_obj_iter_get_val(key)));
+    }
+    return result;
+}
+
+std::string JsonValue::wire_json() const {
+    if (tree_) return tree_->dump();
+    std::size_t size = 0;
+    std::unique_ptr<char, decltype(&std::free)> serialized(yyjson_val_write(static_cast<yyjson_val *>(wire_), 0, &size), std::free);
+    if (!serialized) throw std::runtime_error("cannot retain JSON wire value");
+    return std::string(serialized.get(), size);
+}
+
 std::string_view JsonValue::text() const {
     return tree_ ? tree_->get_ref<const std::string &>() : prologue::text(static_cast<yyjson_val *>(wire_));
 }
@@ -139,6 +169,12 @@ JsonFile::JsonFile(const std::filesystem::path & path) {
     if (!document_) throw std::invalid_argument("cannot read JSON " + path.string() + " at " + std::to_string(error.pos) + ": " + error.msg);
 }
 
+JsonFile::JsonFile(std::string_view wire, Input) {
+    yyjson_read_err error{};
+    document_.reset(yyjson_read_opts(const_cast<char *>(wire.data()), wire.size(), YYJSON_READ_BIGNUM_AS_RAW, nullptr, &error));
+    if (!document_) throw std::invalid_argument("invalid JSON at " + std::to_string(error.pos) + ": " + error.msg);
+}
+
 JsonValue JsonFile::root() const { return JsonValue(yyjson_doc_get_root(static_cast<yyjson_doc *>(document_.get()))); }
 
 void JsonFile::Release::operator()(void * document) const { yyjson_doc_free(static_cast<yyjson_doc *>(document)); }
@@ -147,14 +183,7 @@ nlohmann::json read_json(const std::filesystem::path & path) {
     return JsonFile(path).root().materialize();
 }
 
-Json parse_json(std::string_view frame) {
-    yyjson_read_err error{};
-    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(
-        yyjson_read_opts(const_cast<char *>(frame.data()), frame.size(), YYJSON_READ_BIGNUM_AS_RAW, nullptr, &error),
-        yyjson_doc_free);
-    if (!document) throw std::invalid_argument("invalid JSON at " + std::to_string(error.pos) + ": " + error.msg);
-    return tree(yyjson_doc_get_root(document.get()));
-}
+Json parse_json(std::string_view frame) { return JsonFile(frame, JsonFile::Input::Wire).root().materialize(); }
 
 std::string sha256(std::string_view bytes) {
     std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
@@ -169,6 +198,198 @@ std::string sha256(std::string_view bytes) {
         key += hex[byte & 15];
     }
     return key;
+}
+
+std::int64_t read_integer(const nlohmann::json & value, std::string_view name) {
+    if (!value.is_number_integer() || (value.is_number_unsigned() && !std::in_range<std::int64_t>(value.get<std::uint64_t>())))
+        throw std::invalid_argument("parameter must be a signed 64-bit integer: " + std::string(name));
+    return value.get<std::int64_t>();
+}
+
+std::int64_t read_nonnegative_integer(const nlohmann::json & value, std::string_view name) {
+    const auto integer = read_integer(value, name);
+    if (integer < 0) throw std::invalid_argument("parameter must be nonnegative: " + std::string(name));
+    return integer;
+}
+
+std::vector<Request> read_requests(const nlohmann::json & source) {
+    if (!source.is_array() || source.empty()) throw std::invalid_argument("serving needs a nonempty request array");
+    constexpr std::array fields{ "id", "arrival_ns", "prompt_tokens", "output_tokens", "prefix_id" };
+    std::vector<Request> requests;
+    for (const auto & request : source) {
+        for (const auto & [name, _] : request.items()) {
+            if (std::ranges::find(fields, name) == fields.end()) throw std::invalid_argument("request has unsupported field: " + name);
+        }
+        requests.push_back({ request.at("id").get<std::string>(),
+                             read_integer(request.at("arrival_ns"), "arrival_ns"),
+                             read_integer(request.at("prompt_tokens"), "prompt_tokens"),
+                             read_integer(request.at("output_tokens"), "output_tokens") });
+        if (request.contains("prefix_id")) requests.back().prefix_id = request.at("prefix_id").get<std::string>();
+    }
+
+    // Stable arrival order gives both simulation and recorded batches the same request identities.
+    std::stable_sort(requests.begin(), requests.end(), [](const Request & left, const Request & right) { return left.arrival_ns < right.arrival_ns; });
+    std::set<std::string> identities;
+    for (const auto & request : requests) {
+        if (request.id.empty() || !identities.insert(request.id).second) throw std::invalid_argument("request IDs must be nonempty and unique");
+        if (request.arrival_ns < 0 || request.prompt_tokens <= 0 || request.output_tokens <= 0)
+            throw std::invalid_argument("request needs nonnegative arrival and positive token lengths: " + request.id);
+        if (request.output_tokens - 1 > std::numeric_limits<std::int64_t>::max() - request.prompt_tokens)
+            throw std::invalid_argument("request token length overflows: " + request.id);
+    }
+    return requests;
+}
+
+Parameters read_parameters(const Json & source) {
+    if (!source.is_object()) throw std::invalid_argument("parameters must be an object");
+
+    Parameters result;
+    for (const auto & [name, value] : source.items()) result.emplace(name, read_integer(value, name));
+    return result;
+}
+
+Expression read_expression(const Json & value) {
+    if (value.is_number_integer()) return Expression(read_integer(value, "expression"));
+    if (value.is_string()) return Expression(value.get<std::string>());
+
+    const auto & terms = value.get_ref<const Json::array_t &>();
+    if (terms.empty()) throw std::invalid_argument("invalid expression arity");
+    const auto & name = terms.front().get_ref<const std::string &>();
+    const auto op = std::ranges::find(expression_op_names, name);
+    if (op == expression_op_names.end()) throw std::invalid_argument("unknown expression operator: " + name);
+    std::vector<Expression> arguments;
+    arguments.reserve(terms.size() - 1);
+    for (std::size_t i = 1; i < terms.size(); ++i) arguments.push_back(read_expression(terms[i]));
+    return Expression::make(static_cast<ExpressionOp>(op - expression_op_names.begin()), std::move(arguments));
+}
+
+Json expression_json(const Expression & expression) {
+    if (const auto * constant = std::get_if<std::int64_t>(&expression.value())) return *constant;
+    if (const auto * parameter = std::get_if<std::string>(&expression.value())) return *parameter;
+
+    const auto & operation = std::get<Expression::Operation>(expression.value());
+    auto result = Json::array({ expression_op_names[static_cast<std::size_t>(operation.op)] });
+    for (const auto & argument : operation.arguments) result.push_back(expression_json(argument));
+    if (expression.swaps_arguments()) std::swap(result[1], result[2]);
+    return result;
+}
+
+Json expression_json(const Expression & expression, const std::map<std::string, Expression> & arguments) {
+    return expression_json(arguments.empty() ? expression : expression.substitute(arguments));
+}
+
+namespace {
+
+void append_key_string(std::string & output, std::string_view value) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    output += '"';
+    for (const auto byte : value) {
+        switch (byte) {
+        case '"':
+            output += "\\\"";
+            break;
+        case '\\':
+            output += "\\\\";
+            break;
+        case '\b':
+            output += "\\b";
+            break;
+        case '\f':
+            output += "\\f";
+            break;
+        case '\n':
+            output += "\\n";
+            break;
+        case '\r':
+            output += "\\r";
+            break;
+        case '\t':
+            output += "\\t";
+            break;
+        default:
+            if (static_cast<unsigned char>(byte) < 0x20) {
+                output += "\\u00";
+                output += hex[static_cast<unsigned char>(byte) >> 4];
+                output += hex[static_cast<unsigned char>(byte) & 0xf];
+            }
+            else output += byte;
+        }
+    }
+    output += '"';
+}
+
+template <class Number> void append_number(std::string & output, Number number) {
+    std::array<char, 40> buffer;
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), number);
+    if (result.ec != std::errc{}) throw std::logic_error("cannot format comparison number");
+    output.append(buffer.data(), result.ptr);
+    if constexpr (std::is_same_v<Number, double>) {
+        if (std::string_view(buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())).find_first_of(".e") == std::string_view::npos) output += ".0";
+    }
+}
+
+void append_object_key(std::string & output, const std::map<std::string_view, JsonValue> & fields, std::string_view replaced = {},
+                       const CanonicalJson & replacement = {}) {
+    output += '{';
+    bool first = true;
+    for (const auto & [name, field] : fields) {
+        if (!std::exchange(first, false)) output += ',';
+        append_key_string(output, name);
+        output += ':';
+        if (!replacement.empty() && name == replaced) output += replacement.raw;
+        else field.append_comparison_key(output);
+    }
+    output += '}';
+}
+
+void append_real_key(std::string & output, double number) {
+    if (!std::isfinite(number)) output += "null";
+    else if (std::trunc(number) == number && number >= -0x1p63 && number < 0x1p63) append_number(output, static_cast<std::int64_t>(number));
+    else append_number(output, number);
+}
+
+} // namespace
+
+void JsonValue::append_comparison_key(std::string & output) const {
+    if (is_object()) append_object_key(output, object());
+    else if (is_array()) {
+        output += '[';
+        bool first = true;
+        for (const auto value : array()) {
+            if (!std::exchange(first, false)) output += ',';
+            value.append_comparison_key(output);
+        }
+        output += ']';
+    }
+    else if (is_string()) append_key_string(output, text());
+    else if (tree_) {
+        if (tree_->is_number_unsigned()) append_number(output, tree_->get<std::uint64_t>());
+        else if (tree_->is_number_integer()) append_number(output, tree_->get<std::int64_t>());
+        else if (tree_->is_number_float()) append_real_key(output, tree_->get<double>());
+        else if (tree_->is_boolean()) output += tree_->get<bool>() ? "true" : "false";
+        else output += "null";
+    }
+    else {
+        auto * value = static_cast<yyjson_val *>(wire_);
+        if (yyjson_is_uint(value)) append_number(output, yyjson_get_uint(value));
+        else if (yyjson_is_sint(value)) append_number(output, yyjson_get_sint(value));
+        else if (yyjson_is_real(value)) append_real_key(output, yyjson_get_real(value));
+        else if (yyjson_is_bool(value)) output += yyjson_get_bool(value) ? "true" : "false";
+        else if (yyjson_is_raw(value)) JsonValue(materialize()).append_comparison_key(output);
+        else output += "null";
+    }
+}
+
+CanonicalJson canonical_json(const Json & source) {
+    CanonicalJson result;
+    JsonValue(source).append_comparison_key(result.raw);
+    return result;
+}
+
+CanonicalJson canonical_object(const std::map<std::string_view, JsonValue> & fields, std::string_view replaced, const CanonicalJson & replacement) {
+    CanonicalJson result;
+    append_object_key(result.raw, fields, replaced, replacement);
+    return result;
 }
 
 Publication::Publication(std::filesystem::path destination) : destination_(std::move(destination)) {

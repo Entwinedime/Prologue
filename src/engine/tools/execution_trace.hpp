@@ -10,11 +10,9 @@
 #include <string>
 #include <string_view>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
-#include "core/serving/execution/observer.hpp"
 #include "core/serving/observer.hpp"
-#include "core/serving/resources/observer.hpp"
 
 namespace prologue {
 
@@ -30,20 +28,18 @@ public:
     void activated(std::size_t event, std::int64_t time_ns) override;
     void completed(std::size_t event, std::int64_t time_ns) override;
     void conditioned(const BoundaryCondition & condition) override;
-    void initialized(const nlohmann::json & instances, const nlohmann::json & requests, std::int64_t clock_epoch_ns) override;
-    void condition_used(std::string_view group, std::size_t step, std::string_view operation, const nlohmann::json & source) override;
-    void input_read(const nlohmann::json & identity, std::span<const std::size_t> requests, bool in_flow,
-                    std::int64_t time_ns, std::optional<std::int64_t> poll_deadline_ns) override;
-    void observed_values(std::string_view group, std::size_t boundary, const nlohmann::json & values, std::int64_t time_ns) override;
-    void native_protocol(std::string_view group, const nlohmann::json & record, std::int64_t time_ns) override;
-    void queried(std::string_view group, std::size_t boundary, const nlohmann::json & result,
-                                    const nlohmann::json & clocks, std::int64_t time_ns) override;
+    void initialized(const CanonicalJson & instances, const CanonicalJson & requests, std::int64_t clock_epoch_ns) override;
+    void condition_used(std::string_view group, std::size_t step, std::string_view operation, const CanonicalJson & source) override;
+    void input_read(const CanonicalJson & identity, std::span<const std::size_t> requests, bool in_flow, std::int64_t time_ns,
+                    std::optional<std::int64_t> poll_deadline_ns) override;
+    void observed_values(std::string_view group, std::size_t boundary, const CanonicalJson & values, std::int64_t time_ns) override;
+    void native_protocol(std::string_view group, const CanonicalJson & record, std::int64_t time_ns) override;
+    void queried(std::string_view group, std::size_t boundary, const CanonicalJson & result, const CanonicalJson & clocks, std::int64_t time_ns) override;
     void completion_read(std::string_view group, std::size_t boundary, std::string_view signal, std::size_t event,
                          bool result, std::int64_t time_ns) override;
-    void notification_declared(const nlohmann::json & identity, std::size_t event) override;
-    void notification_ready(const nlohmann::json & identity, std::size_t event,
-                            std::span<const std::size_t> prerequisites, std::int64_t time_ns) override;
-    void applied(std::string_view group, const nlohmann::json & operation, const nlohmann::json & result, const ResourceChanges & changes,
+    void notification_declared(const CanonicalJson & identity, std::size_t event) override;
+    void notification_ready(const CanonicalJson & identity, std::size_t event, std::span<const std::size_t> prerequisites, std::int64_t time_ns) override;
+    void applied(std::string_view group, const CanonicalJson & operation, const CanonicalJson & result, const ResourceChanges & changes,
                  std::int64_t time_ns) override;
     void bound(std::size_t invocation, std::string_view pool, std::string_view request, std::optional<std::size_t> slot, std::int64_t begin,
                std::span<const KvPageRange> ranges) override;

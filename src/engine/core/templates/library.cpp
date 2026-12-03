@@ -1,424 +1,323 @@
-#include "core/contracts/json_io.hpp"
-#include "core/graph/graph_io.hpp"
 #include "core/templates/library.hpp"
+#include "core/graph/dependency_order.hpp"
 
-#include <map>
+#include <algorithm>
+#include <functional>
+#include <iterator>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
-
-#include "core/templates/selection.hpp"
 
 namespace prologue {
 namespace {
 
-std::size_t index(const nlohmann::json & value) {
-    if (!value.is_number_integer() || value.get<std::int64_t>() < 0) throw std::invalid_argument("template index must be a nonnegative integer");
-    return value.get<std::size_t>();
-}
-
-std::vector<std::size_t> indices(const nlohmann::json & source) {
-    std::vector<std::size_t> result;
-    for (const auto & item : source.get_ref<const nlohmann::json::array_t &>()) result.push_back(index(item));
-    return result;
-}
+auto member_extent(const BatchMember & member) { return std::pair{ member.context_tokens, member.new_tokens }; }
 
 } // namespace
 
-ObservedArguments ObservedArguments::read(nlohmann::json source) {
-    ObservedArguments point;
-    if (const auto extents = source.find("member_extents"); extents != source.end()) {
-        for (const auto & pair : extents->get_ref<const nlohmann::json::array_t &>()) {
-            if (!pair.is_array() || pair.size() != 2) throw std::invalid_argument("an observed member needs its context and new token counts");
-            point.member_extents.emplace_back(index(pair[0]), index(pair[1]));
-        }
-        source.erase(extents);
+TemplateCall::Inputs TemplateCall::bind(const Parameters & parent, std::span<const BatchMember> members) const {
+    if (row) {
+        if (row->member >= members.size()) throw std::invalid_argument("row call has no admitted member at " + std::to_string(row->member));
+        members = members.subspan(row->member, 1);
     }
-    point.parameters = read_parameters(source);
+    Inputs result{ {}, members };
+    for (const auto & [name, expression] : arguments)
+        result.parameters.emplace(name, row ? expression.evaluate(members.front().context_tokens, members.front().new_tokens) : expression.evaluate(parent));
+    return result;
+}
+
+std::expected<Parameters, ParameterBindError> TemplateDefinition::bind(Parameters arguments, const Parameters & constants) const {
+    for (const auto & [name, value] : constants) {
+        const auto [bound, inserted] = arguments.try_emplace(name, value);
+        if (!inserted && bound->second != value)
+            return std::unexpected(ParameterBindError{
+                ParameterBindError::Fixed{ name, value, bound->second }
+            });
+    }
+
+    const auto names = std::views::keys(arguments);
+    if (std::ranges::equal(parameters, names)) return arguments;
+
+    std::vector<std::string> missing, unexpected;
+    std::ranges::set_difference(parameters, names, std::back_inserter(missing));
+    std::ranges::set_difference(names, parameters, std::back_inserter(unexpected));
+    return std::unexpected(ParameterBindError{
+        ParameterBindError::Names{ std::move(missing), std::move(unexpected) }
+    });
+}
+
+Parameters TemplateFrame::bind(const TemplateDefinition & body, Parameters arguments) const {
+    auto input = body.bind(std::move(arguments), constants);
+    if (!input) throw std::invalid_argument("template parameter contract at " + site);
+    return std::move(input.value());
+}
+
+ObservedArguments ObservedArguments::capture(const Parameters & parameters, std::span<const BatchMember> members) {
+    ObservedArguments point{ parameters, {} };
+    for (const auto & member : members) point.member_extents.push_back(member_extent(member));
     return point;
 }
 
-nlohmann::json ObservedArguments::document() const {
-    nlohmann::json result = parameters;
-    if (result.contains("member_extents")) throw std::invalid_argument("member_extents belongs to the observation, outside its scalar parameters");
-    if (!member_extents.empty()) result["member_extents"] = member_extents;
+bool ObservedArguments::matches(const Parameters & arguments, std::span<const BatchMember> members) const {
+    return parameters == arguments && (member_extents.empty() || std::ranges::equal(member_extents, members, {}, std::identity{}, member_extent));
+}
+
+bool TemplateGuard::evaluate(const Parameters & parameters) const {
+    return extents.evaluate(parameters) && std::ranges::all_of(branches, [&](const Expression & rule) { return rule.evaluate(parameters) != 0; });
+}
+
+std::set<std::string> TemplateGuard::variables() const {
+    auto result = extents.variables();
+    for (const auto & rule : branches) result.merge(rule.variables());
     return result;
 }
 
-nlohmann::json ObservedArguments::work() const {
-    auto members = nlohmann::json::array();
-    for (const auto & [context, added] : member_extents) members.push_back({{ "context_tokens", context }, { "new_tokens", added }});
-    return {{ "members", std::move(members) }};
-}
+StateContract StateBindings::contract() const {
+    std::map<std::string_view, std::pair<std::int64_t, std::int64_t>> bases;
+    for (const auto & value : kv) {
+        auto & [layer, byte] = bases.try_emplace(value.pool, value.layer, value.slice.begin).first->second;
+        layer = std::min(layer, value.layer);
+        byte = std::min(byte, value.slice.begin);
+    }
+    std::map<std::string_view, std::size_t> pools;
+    const auto pool = [&](std::string_view name) { return pools.try_emplace(name, pools.size()).first->second; };
+    StateContract result;
+    result.kv.reserve(kv.size());
+    result.slots.reserve(slots.size());
 
-nlohmann::json TemplateGuard::document() const {
-    auto rules = nlohmann::json::array();
-    for (const auto & rule : branches) rules.push_back(rule.document());
-    return { { "branches", std::move(rules) }, { "extents", extents.document() } };
-}
-
-TemplateGuard TemplateGuard::read(const nlohmann::json & source) {
-    TemplateGuard result{ {}, Expression::read(source.at("extents")) };
-    for (const auto & rule : source.at("branches").get_ref<const nlohmann::json::array_t &>()) result.branches.push_back(Expression::read(rule));
+    // Whole-pool relocation preserves relative layers and byte aliases.
+    for (const auto & value : kv) {
+        const auto & [first_layer, first_byte] = bases.at(value.pool);
+        result.kv.push_back(
+            { pool(value.pool), value.layer - first_layer, value.slice.begin - first_byte, value.slice.token_bytes, value.slice.end - value.slice.begin });
+    }
+    for (const auto & name : slots) result.slots.push_back(pool(name));
     return result;
 }
 
-StateBindings StateBindings::read(const nlohmann::json & source) {
-    StateBindings result;
-    for (const auto & value : source.at("kv"))
-        result.kv.push_back({ value.at("pool").get<std::string>(), static_cast<std::int64_t>(index(value.at("layer"))), read_kv_slice(value.at("slice")) });
-    result.slots = source.at("slots").get<std::vector<std::string>>();
+std::strong_ordering TemplateWork::operator<=>(const TemplateWork & other) const {
+    if (const auto order = std::tie(resource, kind, start, finish) <=> std::tie(other.resource, other.kind, other.start, other.finish); order != 0)
+        return order;
+    if (copy && other.copy) return *copy <=> *other.copy;
+    return bool(copy) <=> bool(other.copy);
+}
+
+bool TemplateWork::operator==(const TemplateWork & other) const { return (*this <=> other) == 0; }
+
+std::strong_ordering TemplateCall::operator<=>(const TemplateCall & other) const {
+    if (const auto order = std::tie(contract, arguments, imports) <=> std::tie(other.contract, other.arguments, other.imports); order != 0) return order;
+    if (row && other.row) return *row <=> *other.row;
+    return bool(row) <=> bool(other.row);
+}
+
+bool TemplateCall::operator==(const TemplateCall & other) const { return (*this <=> other) == 0; }
+
+std::strong_ordering TemplateFrame::operator<=>(const TemplateFrame & other) const {
+    return std::tie(definition,
+                    guard,
+                    site,
+                    bindings->comparison_key,
+                    constants,
+                    resources,
+                    tensors,
+                    children,
+                    state,
+                    state_input,
+                    communication,
+                    allocations,
+                    alternatives)
+           <=> std::tie(other.definition,
+                        other.guard,
+                        other.site,
+                        other.bindings->comparison_key,
+                        other.constants,
+                        other.resources,
+                        other.tensors,
+                        other.children,
+                        other.state,
+                        other.state_input,
+                        other.communication,
+                        other.allocations,
+                        other.alternatives);
+}
+
+bool TemplateFrame::operator==(const TemplateFrame & other) const { return (*this <=> other) == 0; }
+
+std::vector<BatchMember> ObservedArguments::members() const {
+    std::vector<BatchMember> result;
+    result.reserve(member_extents.size());
+    for (const auto & [context, added] : member_extents) result.push_back({ {}, context, added });
     return result;
 }
 
-nlohmann::json StateBindings::document() const {
-    nlohmann::json result{{ "kv", nlohmann::json::array() }, { "slots", slots }};
-    for (const auto & value : kv)
-        result["kv"].push_back({{ "pool", value.pool }, { "layer", value.layer }, { "slice", graph_json(value.slice) }});
-    return result;
+bool TemplateFrame::accepts_state(const std::map<std::string, StateBindings> & inputs) const {
+    if (!state_input) return true;
+    const auto it = inputs.find(*state_input);
+    return it != inputs.end() && it->second.contract() == state.contract();
 }
 
-TemplateReference TemplateReference::read(const nlohmann::json & source) {
-    const auto & child = source.at("child");
-    return { index(source.at("event")), child.is_null() ? std::nullopt : std::optional(index(child)), source.at("imported").get<bool>() };
-}
-
-nlohmann::json TemplateReference::document() const {
-    return {
-        {    "event",                                                    event },
-        {    "child", child ? nlohmann::json(*child) : nlohmann::json(nullptr) },
-        { "imported",                                                 imported }
-    };
-}
-
-nlohmann::json TemplatePort::operand(const std::map<std::string, Expression> & arguments) const {
-    return {
-        {      "name",                      name },
-        { "direction", direction_name(direction) },
-        {       "use",        port_use_name(use) },
-        {  "relation",   relation_name(relation) },
-        {    "tensor", tensor ? graph_json(*tensor, arguments) : nlohmann::json(nullptr) }
-    };
-}
-
-nlohmann::json TemplatePort::document() const {
-    auto result = operand();
-    result["event"] = event.document();
-    if (rendezvous) result["rendezvous"] = rendezvous->document();
-    if (wait)
-        result["wait"] = {
-            { "resource",         wait->resource },
-            {    "begin", wait->begin.document() }
-        };
-    return result;
-}
-
-TemplateInterface TemplateInterface::read(const nlohmann::json & source) {
-    TemplateInterface result{ source.at("role").get<std::string>(),
-                              source.at("implementation").get<std::string>(),
-                              source.at("parameters").get<std::set<std::string>>(),
-                              source.at("fixed").get<std::set<std::string>>(),
-                              {},
-                              indices(source.at("imports")),
-                              indices(source.at("exports")),
-                              indices(source.at("boundaries")),
-                              source.at("ports"),
-                              {} };
-    for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>())
-        result.resources.push_back(read_resource_class(resource));
-    for (const auto & relation : source.at("causality")) result.causality.emplace_back(index(relation.at(0)), index(relation.at(1)));
-    return result;
-}
-
-nlohmann::json TemplateInterface::document() const {
-    nlohmann::json result{
-        {           "role",                    role },
-        { "implementation",          implementation },
-        {     "parameters",              parameters },
-        {          "fixed",                   fixed },
-        {        "imports",                 imports },
-        {        "exports",                 exports },
-        {     "boundaries",              boundaries },
-        {          "ports",                   ports },
-        {      "causality",               causality },
-        {      "resources", nlohmann::json::array() }
-    };
-    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
-    return result;
-}
-
-TemplateDefinition TemplateDefinition::read(const nlohmann::json & source) {
-    TemplateDefinition result;
-    result.role = source.at("role").get<std::string>();
-    result.implementation = source.at("implementation").get<std::string>();
-    result.parameters = source.at("parameters").get<std::set<std::string>>();
-    result.fixed = source.at("fixed").get<std::set<std::string>>();
-    result.events = indices(source.at("events"));
-    result.imports = indices(source.at("imports"));
-    for (const auto & endpoint : source.at("exports").get_ref<const nlohmann::json::array_t &>()) result.exports.push_back(TemplateReference::read(endpoint));
-    for (const auto & access : source.at("slot_accesses"))
-        result.slot_accesses.push_back({ access.at("field").get<std::string>(),
-                                         state_access(access.at("access").get<std::string>()),
-                                         access.at("members").get<std::string>(),
-                                         TemplateReference::read(access.at("start")),
-                                         TemplateReference::read(access.at("finish")),
-                                         access.value("publication", std::string{}) });
-    for (const auto & access : source.at("kv_accesses").get_ref<const nlohmann::json::array_t &>())
-        result.kv_accesses.push_back({ state_access(access.at("access").get<std::string>()),
-                                       read_token_range_rule(access.at("rule")),
-                                       TemplateReference::read(access.at("start")),
-                                       TemplateReference::read(access.at("finish")) });
-    for (const auto & resource : source.at("resources").get_ref<const nlohmann::json::array_t &>())
-        result.resources.push_back(read_resource_class(resource));
-
-    for (const auto & piece : source.at("work").get_ref<const nlohmann::json::array_t &>())
-        result.work.push_back({ index(piece.at("resource")),
-                                work_kind(piece.at("kind").get<std::string>()),
-                                TemplateReference::read(piece.at("start")),
-                                TemplateReference::read(piece.at("finish")), read_tensor_copy(piece) });
-    for (const auto & edge : source.at("edges").get_ref<const nlohmann::json::array_t &>())
-        result.edges.push_back(
-            { TemplateReference::read(edge.at("source")), TemplateReference::read(edge.at("target")), relation_kind(edge.at("kind").get<std::string>()) });
-
-    for (const auto & port : source.at("ports").get_ref<const nlohmann::json::array_t &>()) {
-        TemplatePort boundary{ port.at("name").get<std::string>(),          direction_kind(port.at("direction").get<std::string>()),
-                               port_use(port.at("use").get<std::string>()), relation_kind(port.at("relation").get<std::string>()),
-                               TemplateReference::read(port.at("event")),   std::nullopt };
-        if (port.contains("wait")) {
-            const auto & wait = port.at("wait");
-            boundary.wait = StreamWait<TemplateReference>{ index(wait.at("resource")), TemplateReference::read(wait.at("begin")) };
+std::map<std::string, StateBindings> TemplateFrame::state_inputs() const {
+    std::map<std::string, StateBindings> result;
+    std::vector<const TemplateFrame *> pending{ this };
+    for (std::size_t index = 0; index < pending.size(); ++index) {
+        const auto & frame = *pending[index];
+        if (frame.state_input) {
+            const auto [found, inserted] = result.emplace(*frame.state_input, frame.state);
+            if (!inserted && found->second != frame.state)
+                throw std::invalid_argument("template state input has conflicting source bindings: " + *frame.state_input);
         }
-        if (!port.at("tensor").is_null()) boundary.tensor = read_tensor_rule(port.at("tensor"));
-        if (port.contains("rendezvous")) boundary.rendezvous = TemplateReference::read(port.at("rendezvous"));
-        result.ports.push_back(std::move(boundary));
-    }
-    for (const auto & child : source.at("children").get_ref<const nlohmann::json::array_t &>()) {
-        TemplateCall call{ TemplateInterface::read(child.at("contract")), {}, {} };
-        if (child.contains("row_call")) call.row = std::make_shared<RowCall>(read_row_call(child.at("row_call")));
-        const auto & arguments = child.at("arguments").get_ref<const nlohmann::json::object_t &>();
-        for (const auto & [name, expression] : arguments) call.arguments.emplace(name, Expression::read(expression));
-        for (const auto & imported : child.at("imports").get_ref<const nlohmann::json::array_t &>()) call.imports.push_back(TemplateReference::read(imported));
-        result.children.push_back(std::move(call));
+        for (const auto & child : frame.children) pending.push_back(&child);
     }
     return result;
 }
 
-nlohmann::json TemplateDefinition::document() const {
-    nlohmann::json result{
-        {           "role",                    role },
-        { "implementation",          implementation },
-        {     "parameters",              parameters },
-        {          "fixed",                   fixed },
-        {         "events",                  events },
-        {        "imports",                 imports },
-        {        "exports", nlohmann::json::array() },
-        {      "resources", nlohmann::json::array() },
-        {           "work", nlohmann::json::array() },
-        {          "edges", nlohmann::json::array() },
-        {          "ports", nlohmann::json::array() },
-        {       "children", nlohmann::json::array() }
-    };
-    result["slot_accesses"] = nlohmann::json::array();
-    for (const auto & access : slot_accesses) {
-        result["slot_accesses"].push_back({
-            {   "field",                     access.field },
-            {  "access", state_access_name(access.access) },
-            { "members",                   access.members },
-            {   "start",          access.start.document() },
-            {  "finish",         access.finish.document() }
-        });
-
-        if (!access.publication.empty()) result["slot_accesses"].back()["publication"] = access.publication;
+std::shared_ptr<const ScopeCostSpec> scope_cost_spec(const TemplateDefinition & definition, const TemplateGuard & guard, const Parameters & constants) {
+    auto spec = std::make_shared<ScopeCostSpec>();
+    spec->has_members_parameter = definition.parameters.contains("members");
+    if (spec->has_members_parameter) {
+        std::set<std::string> axes;
+        for (const auto & port : definition.ports) {
+            if (port.use != PortUse::Data || !port.tensor) continue;
+            for (const auto & dimension : port.tensor->shape) axes.merge(dimension.variables());
+        }
+        for (const auto & branch : guard.branches) axes.merge(branch.variables());
+        spec->parameter_axes.assign(axes.begin(), axes.end());
     }
-    result["kv_accesses"] = nlohmann::json::array();
-    for (const auto & endpoint : exports) result["exports"].push_back(endpoint.document());
-    for (const auto & access : kv_accesses)
-        result["kv_accesses"].push_back({
-            { "access", state_access_name(access.access) },
-            {   "rule",           graph_json(access.rule) },
-            {  "start",          access.start.document() },
-            { "finish",         access.finish.document() }
-        });
-    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
-    for (const auto & piece : work) {
-        result["work"].push_back({
-            { "resource",          piece.resource },
-            {     "kind",   work_name(piece.kind) },
-            {    "start",  piece.start.document() },
-            {   "finish", piece.finish.document() }
-        });
-
-        if (piece.copy) result["work"].back()["copy"] = graph_json(*piece.copy);
+    else {
+        for (const auto & name : definition.parameters) {
+            if (!constants.contains(name)) spec->parameter_axes.push_back(name);
+        }
     }
-    for (const auto & edge : edges)
-        result["edges"].push_back({
-            { "source",   edge.source.document() },
-            { "target",   edge.target.document() },
-            {   "kind", relation_name(edge.kind) }
-        });
-
-    for (const auto & port : ports) result["ports"].push_back(port.document());
-    for (const auto & child : children) {
-        nlohmann::json arguments = nlohmann::json::object();
-        for (const auto & [name, expression] : child.arguments) arguments[name] = expression.document();
-        auto imports_json = nlohmann::json::array();
-        for (const auto & imported : child.imports) imports_json.push_back(imported.document());
-        result["children"].push_back({
-            {  "contract", child.contract.document() },
-            { "arguments",      std::move(arguments) },
-            {   "imports",   std::move(imports_json) }
-        });
-        if (child.row) result["children"].back()["row_call"] = graph_json(*child.row);
-    }
-    return result;
+    return spec;
 }
 
 namespace {
 
-TemplateFrame read_frame(const nlohmann::json & source, const std::map<std::size_t, std::size_t> & definitions,
-                         const nlohmann::json & entry, const nlohmann::json & domain) {
-    TemplateFrame result;
-    const auto id = index(source.at("definition"));
-    const auto found = definitions.find(id);
-    if (found == definitions.end())
-        throw TemplateGap({ { "status", "missing_definition" }, { "action", entry.at("action") }, { "call", entry.at("frame").at("site") },
-                            { "site", source.at("site") }, { "definition", id }, { "domain", domain } });
+class InterfaceConstruction {
+public:
+    InterfaceConstruction(const TemplateLibrary & library, const TemplateFrame & frame) : library_(library) {
+        const auto & definition = *library.definitions.at(frame.definition);
+        result_ = { definition.role, definition.implementation, definition.parameters, definition.fixed, {}, {}, {}, {}, {}, {} };
+        for (std::size_t imported = 0; imported < definition.imports.size(); ++imported) result_.imports.push_back(boundary(frame, { imported, {}, true }));
+        for (const auto & exported : definition.exports) result_.exports.push_back(boundary(frame, exported));
+        for (const auto & port : definition.ports) {
+            InterfacePort contract{ port.name, port.direction, port.use, port.relation, boundary(frame, port.event), port.tensor, {}, {} };
+            if (port.rendezvous) contract.rendezvous = boundary(frame, *port.rendezvous);
+            if (port.wait) contract.wait = StreamWait<std::size_t>{ resource(frame.resources[port.wait->resource]), boundary(frame, port.wait->begin) };
+            result_.ports.push_back(std::move(contract));
+        }
 
-    result.definition = found->second;
-    result.guard = TemplateGuard::read(source.at("guard"));
-    if (source.contains("communication")) result.communication = read_communication_group(source.at("communication"));
-    result.site = source.at("site").get<std::string>();
-    result.bindings = source.at("bindings");
-    result.constants = read_parameters(source.at("constants"));
-    result.resources = indices(source.at("resources"));
-    if (const auto owned = source.find("allocations"); owned != source.end())
-        result.allocations = owned->get<std::set<std::string>>();
-    result.state = StateBindings::read(source.at("state"));
+        for (const auto & work : definition.work) connect(event(frame, work.start), event(frame, work.finish));
+        for (const auto & edge : definition.edges) connect(event(frame, edge.source), event(frame, edge.target));
+        std::vector<std::map<std::size_t, std::size_t>> child_boundaries(definition.children.size());
+        for (std::size_t child = 0; child < definition.children.size(); ++child) {
+            const auto & call = definition.children[child];
+            auto & visible = child_boundaries[child];
+            for (std::size_t imported = 0; imported < call.imports.size(); ++imported)
+                visible.emplace(call.contract.imports[imported], event(frame, call.imports[imported]));
+            for (std::size_t exported = 0; exported < call.contract.exports.size(); ++exported)
+                visible.emplace(call.contract.exports[exported], event(frame, { exported, child, false }));
 
-    if (!source.at("state_input").is_null()) result.state_input = source.at("state_input").get<std::string>();
-    for (const auto & tensor : source.at("tensors").get_ref<const nlohmann::json::array_t &>()) {
-        if (tensor.is_null()) result.tensors.push_back(std::nullopt);
-        else {
-            const auto version = index(tensor.at("version"));
-            result.tensors.push_back(TensorBinding{ tensor.at("value").get<std::string>(),
-                                                    tensor.at("storage").get<std::string>(),
-                                                    static_cast<std::int64_t>(version),
-                                                    tensor.at("external").get<bool>(),
-                                                    std::nullopt,
-                                                    tensor.at("buffer").get<std::string>() });
-            if (!tensor.at("writer").is_null()) result.tensors.back()->writer = indices(tensor.at("writer"));
+            // A parent composes the child's boundary guarantees without inspecting its internal work or edges.
+            for (const auto & [source, target] : call.contract.causality) {
+                const auto from = visible.find(source), to = visible.find(target);
+                if (from != visible.end() && to != visible.end()) connect(from->second, to->second);
+            }
+        }
+
+        // Internal paths must also be acyclic before a caller uses this contract.
+        if (dependency_order(successors_).size() != successors_.size())
+            throw std::invalid_argument("template graph contains cyclic dependencies at " + frame.site);
+
+        for (std::size_t child = 0; child < definition.children.size(); ++child) {
+            const auto & call = definition.children[child];
+            const auto & row = call.row;
+            if (!row) continue;
+            const auto output = [](const auto & ports, const std::string & name) {
+                return std::ranges::find_if(ports, [&](const auto & port) { return port.direction == Direction::Output && port.name == name; })->event;
+            };
+            const auto destination = output(call.contract.ports, row->destination_port);
+            const auto target = event(frame, output(definition.ports, row->parent_port));
+            const auto & visible = child_boundaries[child];
+            const auto reaches_target = [&](std::size_t source) { return source == target || reachable(source)[target]; };
+            const auto source = visible.find(destination);
+            const bool ordered =
+                source != visible.end() ? reaches_target(source->second) : std::ranges::any_of(call.contract.causality, [&](const auto & edge) {
+                    if (edge.first != destination) return false;
+                    const auto next = visible.find(edge.second);
+                    return next != visible.end() && reaches_target(next->second);
+                });
+            if (!ordered) throw std::invalid_argument("template packed output can publish before its row writer at " + frame.children[child].site);
+        }
+
+        // Publish reachability only between public boundaries; internal event counts and paths remain private.
+        for (std::size_t origin = 0; origin < result_.boundaries.size(); ++origin) {
+            const auto reached = reachable(origin);
+            for (std::size_t target = 0; target < result_.boundaries.size(); ++target) {
+                if (reached[target]) result_.causality.emplace_back(origin, target);
+            }
         }
     }
-    for (const auto & child : source.at("children").get_ref<const nlohmann::json::array_t &>())
-        result.children.push_back(read_frame(child, definitions, entry, domain));
-    if (const auto alternatives = source.find("alternatives"); alternatives != source.end()) {
-        for (const auto & branch : alternatives->get_ref<const nlohmann::json::array_t &>())
-            result.alternatives.push_back({read_frame(branch.at("frame"), definitions, entry, domain), ObservedArguments::read(branch.at("input"))});
+
+    TemplateInterface take() { return std::move(result_); }
+
+private:
+    std::vector<bool> reachable(std::size_t origin) const {
+        std::vector<bool> reached(successors_.size());
+        auto pending = successors_[origin];
+        while (!pending.empty()) {
+            const auto current = pending.back();
+            pending.pop_back();
+            if (reached[current]) continue;
+            reached[current] = true;
+            pending.insert(pending.end(), successors_[current].begin(), successors_[current].end());
+        }
+        return reached;
     }
-    return result;
-}
+
+    std::size_t boundary(const TemplateFrame & frame, const TemplateReference & reference) {
+        const auto & definition = *library_.definitions.at(frame.definition);
+        if (reference.child) {
+            const auto & child = frame.children.at(*reference.child);
+            return boundary(child, library_.definitions.at(child.definition)->exports.at(reference.event));
+        }
+
+        // Boundary aliases and named port meanings survive internal event renumbering or different child bodies.
+        const auto identity = event(frame, reference);
+        if (identity == result_.boundaries.size()) {
+            const auto slot = reference.imported ? definition.imports.at(reference.event) : definition.events.at(reference.event);
+            result_.boundaries.push_back(resource(frame.resources.at(slot)));
+        }
+        return identity;
+    }
+
+    std::size_t event(const TemplateFrame & frame, const TemplateReference & reference) {
+        if (reference.child) {
+            const auto & child = frame.children.at(*reference.child);
+            return event(child, library_.definitions.at(child.definition)->exports.at(reference.event));
+        }
+        const auto [found, inserted] = endpoints_.try_emplace(std::tuple{ &frame, reference.imported, reference.event }, endpoints_.size());
+        if (inserted) successors_.emplace_back();
+        return found->second;
+    }
+
+    void connect(std::size_t source, std::size_t target) { successors_[source].push_back(target); }
+
+    std::size_t resource(std::size_t identity) {
+        const auto [found, inserted] = resources_.try_emplace(identity, resources_.size());
+        if (inserted) result_.resources.push_back(library_.resources.at(identity));
+        return found->second;
+    }
+
+    const TemplateLibrary & library_;
+    TemplateInterface result_;
+    std::map<std::size_t, std::size_t> resources_;
+    std::map<std::tuple<const TemplateFrame *, bool, std::size_t>, std::size_t> endpoints_;
+    std::vector<std::vector<std::size_t>> successors_;
+};
 
 } // namespace
 
-nlohmann::json TensorBinding::document() const {
-    return {{ "value", value }, { "storage", storage }, { "version", version }, { "external", external }, { "buffer", buffer },
-            { "writer", writer ? nlohmann::json(*writer) : nlohmann::json(nullptr) }};
-}
-
-nlohmann::json TemplateFrame::local_document() const {
-    nlohmann::json result{
-        { "definition",              definition },
-        {      "guard",        guard.document() },
-        {       "site",                    site },
-        {   "bindings",                bindings },
-        {  "constants",               constants },
-        {  "resources",               resources },
-        {    "tensors", nlohmann::json::array() },
-        {      "state",        state.document() },
-        { "state_input", state_input ? nlohmann::json(*state_input) : nlohmann::json(nullptr) }
-    };
-    for (const auto & tensor : tensors) result["tensors"].push_back(tensor ? tensor->document() : nlohmann::json(nullptr));
-    if (!allocations.empty()) result["allocations"] = allocations;
-    if (communication) result["communication"] = graph_json(*communication);
-    return result;
-}
-
-nlohmann::json TemplateFrame::document() const {
-    auto result = local_document();
-    result["children"] = nlohmann::json::array();
-    for (const auto & child : children) result["children"].push_back(child.document());
-    for (const auto & alternative : alternatives)
-        result["alternatives"].push_back({{"frame", alternative.frame.document()}, {"input", alternative.input.document()}});
-    return result;
-}
-
-TemplateLibrary TemplateLibrary::read(JsonValue source, const nlohmann::json * published_header,
-                                      const DefinitionLoader & load_definition) {
-    auto result = decode(source, published_header, load_definition);
-    result.validate();
-    return result;
-}
-
-TemplateLibrary TemplateLibrary::decode(JsonValue source, const nlohmann::json * published_header,
-                                        const DefinitionLoader & load_definition) {
-    TemplateLibrary result;
-    const auto header = published_header ? JsonValue(*published_header) : source;
-    result.domain = header.at("domain").materialize();
-    result.local_domain = header.at("local_domain").materialize();
-    for (const auto & resource : header.at("resources").array()) result.resources.push_back(read_resource(resource.materialize()));
-
-    std::map<std::size_t, std::size_t> definitions;
-    for (const auto & definition : source.at("definitions").array()) {
-        const auto position = result.definitions.size();
-        const auto id = published_header ? index(definition.at("id").materialize()) : position;
-        if (!definitions.emplace(id, position).second) throw std::invalid_argument("duplicate published template definition id");
-        const auto value = definition.materialize();
-        result.definitions.push_back(load_definition ? load_definition(value) : TemplateDefinition::freeze(TemplateDefinition::read(value)));
-    }
-
-    for (const auto record : source.at("entries").array()) {
-        const auto entry = record.materialize({"observations"});
-        TemplateEntry value{ entry.at("action").get<std::string>(), entry.at("condition"),
-                             read_frame(entry.at("frame"), definitions, entry, result.domain), {} };
-        for (const auto & observation : record.at("observations").array())
-            value.observations.insert(ObservedArguments::read(observation.materialize()));
-        result.entries.push_back(std::move(value));
-    }
-    for (const auto & local : source.at("implementations").array()) {
-        const auto id = index(local.at("definition").materialize());
-        const auto found = definitions.find(id);
-        if (found == definitions.end())
-            throw TemplateGap({ { "status", "missing_definition" }, { "contract", local.at("contract").materialize() },
-                                { "definition", id }, { "domain", result.domain } });
-        result.implementations.push_back({ local.at("contract").materialize(), found->second, TemplateGuard::read(local.at("guard").materialize()) });
-    }
-    return result;
-}
-
-nlohmann::json TemplateLibrary::document() const {
-    nlohmann::json result{
-        {      "domain",                  domain },
-        { "local_domain",           local_domain },
-        { "implementations", nlohmann::json::array() },
-        {   "resources", nlohmann::json::array() },
-        { "definitions", nlohmann::json::array() },
-        {     "entries", nlohmann::json::array() }
-    };
-    for (const auto & resource : resources) result["resources"].push_back(graph_json(resource));
-    for (const auto & definition : definitions) result["definitions"].push_back(definition->document());
-    for (const auto & local : implementations)
-        result["implementations"].push_back({ { "contract", local.contract }, { "definition", local.definition }, { "guard", local.guard.document() } });
-    for (const auto & entry : entries) {
-        auto observations = nlohmann::json::array();
-        for (const auto & point : entry.observations) observations.push_back(point.document());
-        result["entries"].push_back({
-            {       "action",            entry.action },
-            {    "condition",         entry.condition },
-            {        "frame",  entry.frame.document() },
-            { "observations", std::move(observations) }
-        });
-    }
-    return result;
-}
-
+TemplateInterface TemplateLibrary::call_interface(const TemplateFrame & frame) const { return InterfaceConstruction(*this, frame).take(); }
 
 } // namespace prologue

@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "core/serving/execution/timeline.hpp"
+#include "core/serving/observer.hpp"
 #include "core/serving/resources/kv_pool.hpp"
-#include "core/serving/resources/observer.hpp"
 #include "core/serving/resources/service.hpp"
 
 namespace prologue {

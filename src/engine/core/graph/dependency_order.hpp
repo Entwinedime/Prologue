@@ -36,6 +36,19 @@ private:
     std::vector<std::size_t> targets_;
 };
 
+struct Resource;
+struct GraphEvent;
+struct GraphWork;
+struct GraphEdge;
+
+struct ValidatedSchedule {
+    EventAdjacency successors;
+    std::vector<std::size_t> order;
+};
+
+ValidatedSchedule validate_schedule(std::span<const Resource> resources, std::span<const GraphEvent> events, std::span<const GraphWork> work,
+                                    std::span<const GraphEdge> edges);
+
 // Both graph qualification and time propagation need the same dependency order.
 template <class Adjacency>
 [[nodiscard]] std::vector<std::size_t> dependency_order(const Adjacency & successors) {

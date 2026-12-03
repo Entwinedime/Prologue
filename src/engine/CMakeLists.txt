@@ -24,14 +24,11 @@ add_library(prologue_core
     core/serving/resources/service.cpp
     core/serving/resources/slot_pool.cpp
     core/serving/resources/prefix_index.cpp
-    core/contracts/json_io.cpp
     core/contracts/expression.cpp
-    core/contracts/serving.cpp
     core/graph/types.cpp
     core/graph/state.cpp
     core/graph/observation.cpp
     core/graph/graph.cpp
-    core/graph/graph_io.cpp
     core/graph/coarsen.cpp
     core/serving/execution/timeline.cpp
     core/serving/execution/timing.cpp
@@ -40,7 +37,6 @@ add_library(prologue_core
     core/serving/session.cpp
     core/serving/service_times.cpp
     core/serving/execution_inputs.cpp
-    core/performance/performance_io.cpp
     core/performance/service_model.cpp
     core/performance/work_costs.cpp
     core/performance/work_features.cpp
@@ -48,14 +44,19 @@ add_library(prologue_core
     core/templates/production.cpp
     core/templates/entries.cpp
     core/templates/library.cpp
-    core/templates/bindings.cpp
-    core/templates/interface.cpp
     core/templates/local.cpp
     core/templates/families.cpp
     core/templates/selection.cpp
     core/templates/supplement.cpp
     core/templates/validation.cpp
     core/templates/instance.cpp
+
+    # Serialization and external asset decoding.
+    core/contracts/json_io.cpp
+    core/graph/graph_io.cpp
+    core/performance/performance_io.cpp
+    core/templates/template_io.cpp
+    core/serving/serving_io.cpp
 )
 add_dependencies(prologue_core prologue_performance_catalog)
 target_include_directories(prologue_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -64,11 +65,12 @@ set_source_files_properties(core/performance/service_model.cpp PROPERTIES COMPIL
 target_link_libraries(prologue_core PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto yyjson)
 
 add_library(prologue_sglang
-    adapters/registry.cpp
-    adapters/sglang/templates.cpp
+    adapters/sglang/templates_io.cpp
+    adapters/sglang/workers_io.cpp
     adapters/sglang/workers.cpp
     adapters/sglang/actions.cpp
     adapters/sglang/serving.cpp
+    adapters/sglang/serving_io.cpp
 )
 target_link_libraries(prologue_sglang PUBLIC prologue_core)
 
@@ -82,12 +84,12 @@ foreach(target prologue_core prologue_sglang prologue prologue_local_graphs)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endforeach()
 
-add_executable(prologue_performance_tests core/performance/tests.cpp)
-target_link_libraries(prologue_performance_tests PRIVATE prologue_core)
-target_compile_options(prologue_performance_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-add_test(NAME prologue_performance_tests COMMAND prologue_performance_tests)
+foreach(suite performance graph templates serving)
+    set(target prologue_${suite}_tests)
+    add_executable(${target} core/${suite}/tests.cpp)
+    target_link_libraries(${target} PRIVATE prologue_core)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    add_test(NAME ${target} COMMAND ${target})
+endforeach()
 
-add_executable(prologue_graph_tests core/graph/tests.cpp)
-target_link_libraries(prologue_graph_tests PRIVATE prologue_core)
-target_compile_options(prologue_graph_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-add_test(NAME prologue_graph_tests COMMAND prologue_graph_tests)
+target_link_libraries(prologue_serving_tests PRIVATE prologue_sglang)

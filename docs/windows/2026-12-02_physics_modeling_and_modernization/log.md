@@ -75,3 +75,18 @@
 - **Layer 3（Ascend 910B3 同镜像长窗 4 模式实测）**：2,048 output tokens 中位 E2E 依次为无插桩基线 `35.919 s`、全量 Structural `262.580 s`（`3.56 GB`）、轻量 `--performance-timing` `38.518 s`（`+7.24%`，较全量降 `85.3%`、落盘降 `87.4%`、0 JSONL，导出 `253,077` kernel + `38,036` HCCL）、`host-timing` `44.967 s`；长流 `extended` rank 0 Host 压缩至 `0.7473×`、Edges 降至 `0.9641×`（`-93,178` 边），跨 dequeue exact 配对短窗 `9,799/9,799`、长窗 `78,411/78,414`。
 
 **结论与交接：** Phase 3（Closure B）正式收官，显式提交并推送 `physics-modeling-and-modernization`，第一重心（Phase 2–3）圆满落地，立即转入 **Phase 4（Closure C：C++23 仿真引擎全核心收口闭包）**。
+
+## 2026-12-03 — Phase 4 收官（PASS）：Closure C C++23 仿真引擎全核心收口、零 JSON 纯核与单轨迹缺口扫描落地
+
+**范围：** 完成 **Phase 4（Closure C：`src/engine/core/{contracts,templates,serving}/` + `src/engine/{adapters,tools}/` + `CMakeLists.txt`）** 及明确登记的 Phase 2/3 C++ 过渡缝收口（详见 [phase4/plan.md](phase4/plan.md)）。
+
+**核心改动与工程质量：**
+- **全核心与全适配器零 JSON 闭环及热路径优化**：删除 10 份薄包装/旧实现文件（`adapters/registry.{hpp,cpp}`、`adapters/sglang/templates.{hpp,cpp}`、`core/contracts/{context_values.hpp,serving.cpp}`、`core/templates/{bindings,interface}.cpp`、`core/serving/{execution,resources}/observer.hpp`），新增薄边缘 `*_io.{hpp,cpp}` 与核心单测，实现 `src/engine/core/` 与 `src/engine/adapters/` 全部 **74/74** 非 I/O 文件预处理零 `nlohmann/json` 命中；`serving_io.cpp` 直接以 `yyjson` 单次解码热路径 `"action"` 帧并保留原始 `invocation_condition` 供缺口输出，消除正常热路径 `nlohmann::json::dump()`。
+- **校验所有权统一、错误语义三分与单轨迹 `--collect-gaps`**：抽离共享单源 `validate_schedule`（`core/graph/{dependency_order.hpp,graph.cpp}`），将无环、串行链与 `row_call` 因果校验收归模板加载与候选组合静态阶段，使 `InstantiationMode::Runtime` 热路径免除重复 `CoarseGraph::validate()` 而保留 `InstantiationMode::Full` 完整校验；落地 donor 绑定 `ScopeCostSpec`、`BoundaryCondition::derived_window` 逻辑边界分离、全链 `std::expected` 业务缺口返回、先查重后分配的 `--collect-gaps` 扫描、POSIX `UniqueFd`/`MSG_NOSIGNAL`/`EINTR` 帧传输与 `serve-batch` 单次 `reset` 握手；统一根 `CMakeLists.txt` 探针与 sanitizer 测试矩阵。
+
+**验证与审查闭环：**
+- 经过 3 轮跨模型严格审查（[review-r1.md](phase4/reviews/review-r1.md) 6 项 Must Fix → [review-r2.md](phase4/reviews/review-r2.md) 3 项真实回归/校验定点闭环 → [review-r3.md](phase4/reviews/review-r3.md) 经反钻牛角尖守门定稿 **PASS**，0 Must Fix，所有临时 `*.gpt-suggestions.md` 均已核验后删除）；
+- **Layer 1**：74/74 文件 `g++ -std=c++23 -E -H` 零 `nlohmann` 命中；Release（5/5）、ASan/UBSan CPU（5/5）与 CANN SDK（6/6）、TSan（2/2）、GCC 11.4 独立探针（3/3 构型零编译告警 + 默认 `LD_PRELOAD` 2/2 CTest）、`clang-format 18.1.3`（86/86）与 `ruff` 全绿；
+- **Layer 2**：Phase 2 5,695 点物理等价性（`2,566/2,566` 0 ns + `3,129` 缺口一致 + `7/7` 契约）、7 拓扑 + PD `receiver.json` 归档样本 + 16 子命令对照、`residual`（8/8）/`primitive`（4/4）/`external`（3/3）展开重查、实时 1,102 动作 `verify structure`（`full_node_coverage=True`, `unconsumed=0`）与实时 512-token `long-decode-c1` 0-gap（`completed_ns=52,369,057,121` 相对 `0b441f0` 0 ns 偏差，中位墙钟 `-8.6%`、user CPU `-31.1%`）全绿。
+
+**结论与交接：** Phase 4（Closure C）正式收官，显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 5（Closure D：Python 公共底座与 SGLang 框架适配闭包）**。

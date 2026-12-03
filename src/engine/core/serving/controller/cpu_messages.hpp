@@ -10,16 +10,21 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
-#include "core/serving/observer.hpp"
-#include "core/serving/execution_inputs.hpp"
-#include "core/serving/execution/timing.hpp"
+#include "core/serving/controller/control_peer.hpp"
 #include "core/serving/execution/timeline.hpp"
+#include "core/serving/execution/timing.hpp"
+#include "core/serving/execution_inputs.hpp"
+#include "core/serving/observer.hpp"
+#include "core/serving/service_times.hpp"
 
 namespace prologue {
 
-class ServiceTimes;
+struct CpuProtocolSummary {
+    std::size_t service_intervals;
+    std::size_t ready_endpoints;
+    std::size_t consumptions;
+    std::string_view timing_basis;
+};
 
 struct CpuActor {
     std::string instance;
@@ -32,26 +37,27 @@ public:
     CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer);
     void add_actor(const std::string & group, CpuActor actor);
     void prime();
-    void call(std::size_t call, const std::string & group, const nlohmann::json & message);
+    std::expected<void, ExternalGapInfo> call(std::size_t call, const std::string & group, const CpuCall & message);
     void notify(std::size_t event);
-    std::vector<std::pair<std::size_t, nlohmann::json>> take_replies();
+    std::vector<std::pair<std::size_t, CpuMessageKey>> take_replies();
     void append_retained_events(std::vector<std::size_t> & events) const;
     bool shutdown_ready() const;
-    nlohmann::json summary() const;
+    CpuProtocolSummary summary() const;
 
 private:
     struct Endpoint {
         std::string group;
         std::size_t actor;
-        nlohmann::json descriptor;
-        nlohmann::json execution;
+        CpuMessageKey key;
+        CpuDescriptor descriptor;
+        CpuExecution execution;
         std::optional<std::size_t> entered;
         std::optional<std::size_t> posted;
         std::optional<std::size_t> returned;
         std::optional<std::size_t> wait_call;
         std::optional<std::size_t> wait_return;
         std::optional<std::size_t> ready_event;
-        nlohmann::json wait_execution;
+        CpuExecution wait_execution;
         std::optional<InputPosition> input;
         EventTiming readiness;
         bool ready = false;
@@ -63,10 +69,10 @@ private:
         std::vector<std::size_t> posts() const;
     };
 
-    enum class Phase { Post, Return, Ready, Consume };
+    enum class Phase : std::uint8_t { Post, Return, Ready, Consume };
     struct Completion {
         Phase phase;
-        nlohmann::json key;
+        CpuMessageKey key;
         std::size_t endpoint;
         std::optional<std::size_t> call;
     };
@@ -78,24 +84,24 @@ private:
         std::optional<InputPosition> input;
     };
 
-    void observe(const nlohmann::json & key, const Endpoint & endpoint, const nlohmann::json & fields);
-    void declare_ready(const nlohmann::json & key, Endpoint & endpoint, std::size_t side);
-    void publish_ready(const nlohmann::json & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites);
-    void resolve(const nlohmann::json & key, Message & message);
-    ServiceDuration estimate(const Endpoint & owner, const nlohmann::json & execution, std::string_view operation, WorkKind kind);
-    Service service(const nlohmann::json & key, const Endpoint & endpoint,
-                    const nlohmann::json & execution, bool posting, std::optional<std::size_t> prerequisite);
-    void consume(const nlohmann::json & key, Endpoint & endpoint);
-    void post(std::size_t call, const std::string & group, const nlohmann::json & message);
-    void wait(std::size_t call, const std::string & group, const nlohmann::json & message);
+
+    void declare_ready(const CpuMessageKey & key, Endpoint & endpoint, std::size_t side);
+    void publish_ready(const CpuMessageKey & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites);
+    std::expected<void, ExternalGapInfo> resolve(const CpuMessageKey & key, Message & message);
+    std::expected<ServiceDuration, ExternalGapInfo> estimate(const Endpoint & owner, const CpuExecution & execution, std::string_view operation, WorkKind kind);
+    std::expected<Service, ExternalGapInfo> service(const CpuMessageKey & key, const Endpoint & endpoint, const CpuExecution & execution, bool posting,
+                                                    std::optional<std::size_t> prerequisite);
+    void consume(const CpuMessageKey & key, Endpoint & endpoint);
+    std::expected<void, ExternalGapInfo> post(std::size_t call, const std::string & group, const CpuPost & message);
+    std::expected<void, ExternalGapInfo> wait(std::size_t call, const std::string & group, const CpuWait & message);
 
     Timeline & timeline_;
     ServiceTimes & times_;
     ControlObserver * observer_;
     std::map<std::string, CpuActor> actors_;
-    std::map<nlohmann::json, Message> messages_;
+    std::map<CpuMessageKey, Message> messages_;
     std::map<std::size_t, std::vector<Completion>> completions_;
-    std::vector<std::pair<std::size_t, nlohmann::json>> replies_;
+    std::vector<std::pair<std::size_t, CpuMessageKey>> replies_;
     bool priming_ = true;
     std::size_t service_count_ = 0;
     std::size_t ready_count_ = 0;

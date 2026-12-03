@@ -1,6 +1,6 @@
 #include "core/templates/production.hpp"
-#include "core/graph/graph_io.hpp"
 #include "core/templates/entries.hpp"
+
 
 #include <algorithm>
 #include <cstdint>
@@ -29,7 +29,7 @@ struct ScopeCompilation {
 
 class LibraryCompilation {
 public:
-    LibraryCompilation(const CoarseGraph & source, TemplateLibrary & library, std::map<nlohmann::json, std::size_t> & shared)
+    LibraryCompilation(const CoarseGraph & source, TemplateLibrary & library, std::map<TemplateDefinition, std::size_t> & shared)
         : source_(source),
           library_(library),
           shared_(shared),
@@ -145,7 +145,7 @@ public:
         }
         const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) { return bool(scope.info.row_call); });
         const auto & root = source_.scopes[0].info;
-        const auto point = ObservedArguments::capture(root.parameters, uses_members ? admitted_members(*root.work) : std::span<const nlohmann::json>{});
+        const auto point = ObservedArguments::capture(root.parameters, uses_members ? root.work->admitted_members() : std::span<const BatchMember>{});
         return { entry.action, entry.condition, std::move(scopes_[0].frame), {point} };
     }
 
@@ -240,7 +240,7 @@ private:
             if (port.rendezvous) reference(scope, *port.rendezvous, definition, frame);
         }
 
-        std::set<nlohmann::json> predicates;
+        std::set<Expression> predicates;
         for (const auto & predicate : observed.info.guards) {
             if (predicate.evaluate(observed.info.parameters) == 0) throw std::invalid_argument("native guard contradicts source at " + observed.info.site);
             frame.guard.branches.push_back(predicate);
@@ -250,14 +250,11 @@ private:
 
         // A template retains the binding site; observed row counts belong to a concrete invocation.
         if (frame.communication) frame.communication->peer_rows.reset();
-        frame.bindings = *observed.info.bindings;
-        if (frame.bindings.contains("state_input")) {
-            frame.state_input = frame.bindings.at("state_input").get<std::string>();
-            frame.bindings.erase("state_input");
-        }
+        frame.bindings = observed.info.bindings;
+        if (!frame.bindings->state_input.empty()) frame.state_input = frame.bindings->state_input;
         frame.constants = observed.info.constants;
         for (const auto & access : observed.slot_accesses) {
-            if (observed.info.work->at(access.value.members).get<std::vector<std::string>>() != access.value.requests)
+            if (observed.info.work->slot_members.at(access.value.members) != access.value.requests)
                 throw std::invalid_argument("slot member binding differs from observation at " + frame.site);
             frame.state.slots.push_back(access.value.pool);
             definition.slot_accesses.push_back({ access.value.field,
@@ -269,7 +266,7 @@ private:
         }
         for (const auto & access : observed.kv_accesses) {
             if (!access.value.rule) throw std::invalid_argument("KV access has no declared member range rule at " + frame.site);
-            if (access.value.rule->evaluate(read_token_members(*observed.info.work)) != access.value.regions)
+            if (access.value.rule->evaluate(observed.info.work->admitted_members()) != access.value.regions)
                 throw std::invalid_argument("declared KV range differs from observation at " + frame.site);
 
             definition.kv_accesses.push_back({ access.value.access,
@@ -311,7 +308,8 @@ private:
                         throw std::invalid_argument("declared boundary shape differs from observation at " + frame.site + ":" + port.name);
 
                     // Empty dimensions can omit work and child calls; resizing cannot invent the missing structure.
-                    if (dimension.parameterized()) predicates.insert(nlohmann::json{ tensor.shape[axis] == 0 ? "eq" : "lt", 0, dimension.document() });
+                    if (dimension.parameterized())
+                        predicates.insert(Expression::make(tensor.shape[axis] == 0 ? ExpressionOp::Eq : ExpressionOp::Lt, { Expression(0), dimension }));
                 }
                 binding = tensor_binding(tensor);
             }
@@ -320,16 +318,16 @@ private:
             frame.tensors.push_back(std::move(binding));
         }
 
-        nlohmann::json guard = { "and", 1 };
-        for (const auto & predicate : predicates) guard.push_back(predicate);
-        frame.guard.extents = Expression::read(guard);
+        std::vector<Expression> guard{ Expression(1) };
+        guard.insert(guard.end(), predicates.begin(), predicates.end());
+        frame.guard.extents = Expression::make(ExpressionOp::And, std::move(guard));
 
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
             const auto & info = source_.scopes[child].info;
             const auto & child_definition = *library_.definitions[result.frame.definition];
             TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
-            auto bound = call.bind(observed.info.parameters, admitted_members(*observed.info.work));
+            auto bound = call.bind(observed.info.parameters, observed.info.work->admitted_members());
             if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
                 throw std::invalid_argument("declared call arguments differ from observation at " + info.site);
             for (const auto imported : result.imports) call.imports.push_back(reference(scope, imported, definition, frame));
@@ -338,15 +336,14 @@ private:
         }
 
         // Equality uses the normalized structure only; source sites, resources and tensor identities stay in the frame.
-        const auto key = definition.document();
-        const auto [found, inserted] = shared_.try_emplace(key, library_.definitions.size());
+        const auto [found, inserted] = shared_.try_emplace(definition, library_.definitions.size());
         frame.definition = found->second;
         if (inserted) library_.definitions.push_back(TemplateDefinition::freeze(std::move(definition)));
     }
 
     const CoarseGraph & source_;
     TemplateLibrary & library_;
-    std::map<nlohmann::json, std::size_t> & shared_;
+    std::map<TemplateDefinition, std::size_t> & shared_;
     std::vector<ScopeCompilation> scopes_;
     std::vector<std::size_t> child_positions_;
     std::vector<std::size_t> event_positions_;
@@ -358,21 +355,20 @@ private:
 
 } // namespace
 
-TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, nlohmann::json domain,
+TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, CanonicalJson domain,
                                           std::vector<TemplateInterval> * origins) {
-    source.validate();
     TemplateLibrary library;
     library.domain = std::move(domain);
     library.resources = source.resources;
-    std::map<nlohmann::json, std::size_t> shared;
-    std::map<std::tuple<std::string, nlohmann::json, nlohmann::json>, std::size_t> shared_entries;
+    std::map<TemplateDefinition, std::size_t> shared;
+    std::map<std::tuple<std::string, CanonicalJson, TemplateFrame>, std::size_t> shared_entries;
     ObservedIntervals evidence;
     const EntryExtraction extraction(source);
     for (const auto & specification : entries) {
         std::vector<std::size_t> original_events;
         const auto cut = extraction.extract(specification.scope, origins ? &original_events : nullptr);
         auto entry = LibraryCompilation(cut, library, shared).compile(specification, original_events, origins ? &evidence : nullptr);
-        auto key = std::tuple{ entry.action, entry.condition, entry.frame.document() };
+        auto key = std::tuple{ entry.action, entry.condition, entry.frame };
         const auto [found, inserted] = shared_entries.try_emplace(std::move(key), library.entries.size());
         if (inserted) library.entries.push_back(std::move(entry));
         else library.entries[found->second].observations.merge(entry.observations);

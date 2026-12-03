@@ -22,7 +22,7 @@ ServingSession::ServingSession(ServingControl & control, Timeline & timeline, Se
       times_(times),
       participants_(std::move(participants)) {}
 
-nlohmann::json ServingSession::run() {
+std::expected<ServingResult, ServingGap> ServingSession::run() {
     CommunicationLinks communication;
     std::map<std::string, GraphDependencies *> pools;
     for (auto & [group, participant] : participants_) pools.emplace(group, &participant.dependencies);
@@ -37,32 +37,35 @@ nlohmann::json ServingSession::run() {
     std::vector<TemplateInterval> origins;
     std::vector<std::string_view> live_bindings;
     std::vector<std::size_t> retained;
-    auto outputs = nlohmann::json::array();
-    const auto no_bindings = nlohmann::json::object();
+    std::vector<TokenPublication> outputs;
     bool plan = true;
+    const auto mode = times_.requires_full_graph() ? InstantiationMode::Full : InstantiationMode::Runtime;
 
     while (!control_.done() || !timeline_.done()) {
         const bool planning = plan;
         while (plan) {
-            auto action = control_.plan(timeline_.now_ns());
+            auto planned = control_.plan(timeline_.now_ns());
+            if (!planned) return std::unexpected(std::move(planned.error()));
+            auto & action = *planned;
             if (!action) {
                 plan = false;
                 break;
             }
             auto & participant = participants_.at(action->task.group);
             const auto supplied = times_.action_input(*action);
-            const auto * native_bindings = supplied ? supplied->bindings() : nullptr;
-            const auto inferred = action->work.find("bindings");
-            const auto & bindings = native_bindings ? *native_bindings
-                : inferred == action->work.end() ? no_bindings : *inferred;
-            const auto graph = participant.graphs.build(*action, bindings, times_.modeled() ? &origins : nullptr);
+            const auto native_bindings = supplied ? supplied->bindings() : std::nullopt;
+            const auto & bindings = native_bindings ? *native_bindings : action->work.bindings;
+            const auto graph = participant.graphs.build(*action, bindings, times_.modeled() ? &origins : nullptr, mode);
+
+            if (!graph) return std::unexpected(ServingGap(graph.error()));
 
             // Resolve all service times before this action can commit any events or dependency bindings.
-            const auto timing = times_.action(*action, graph, origins, supplied);
-            const auto events = participant.dependencies.insert(graph, timeline_, timing, pools, communication.preceding_service(graph));
-            communication.insert(graph, events, timing.work_ns, timeline_);
+            const auto timing = times_.action(*action, *graph, origins, supplied);
+            if (!timing) return std::unexpected(ServingGap(timing.error()));
+            const auto events = participant.dependencies.insert(*graph, timeline_, *timing, pools, communication.preceding_service(*graph));
+            communication.insert(*graph, events, timing->work_ns, timeline_);
             // Returning the native caller and publishing a storage version are separate effects of one submission.
-            const auto & root = graph.scopes.front();
+            const auto & root = graph->scopes.front();
             const auto returned = events.at(root.port("call.return", Direction::Output).event);
             auto caller_returned = returned;
             std::map<std::string, StorageBinding> values;
@@ -107,13 +110,8 @@ nlohmann::json ServingSession::run() {
         // CPU return releases only its native caller. Device tails remain in the same live timeline.
         const auto & action = returned->second.action;
         for (const auto & output : action.outputs) {
-            if (!output.at("emits_output").get<bool>()) continue;
-            outputs.push_back({
-                {          "request", control_.request(output.at("request").get<std::size_t>()).id },
-                { "generated_tokens",                                output.at("generated_tokens") },
-                {         "finished",                                        output.at("finished") },
-                {          "time_ns",                                          completion->time_ns }
-            });
+            if (!output.emits_output) continue;
+            outputs.push_back({ control_.request(output.request).id, output.generated_tokens, output.finished, completion->time_ns });
         }
         control_.finish(action, completion->event, returned->second.caller_returned, completion->time_ns, returned->second.values);
         pending.erase(returned);
@@ -121,18 +119,8 @@ nlohmann::json ServingSession::run() {
     }
     if (!communication.empty()) throw std::runtime_error("serving ended with missing communication participants");
 
-    nlohmann::json result{
-        {     "completed_ns",       timeline_.now_ns() },
-        {          "actions",                  actions },
-        { "completed_events",              event_count },
-        {   "work_intervals",     timeline_.work_count() },
-        { "communication_payloads", communication.payload_coverage() },
-        {         "requests", control_.request_count() },
-        {       "free_pages",    control_.free_pages() },
-        {          "outputs",       std::move(outputs) }
-    };
-    result.update(times_.finish());
-    return result;
+    return ServingResult{ timeline_.now_ns(),       std::move(actions),    event_count,       timeline_.work_count(), communication.payload_coverage(),
+                          control_.request_count(), control_.free_pages(), std::move(outputs) };
 }
 
 } // namespace prologue

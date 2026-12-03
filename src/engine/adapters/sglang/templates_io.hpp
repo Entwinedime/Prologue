@@ -8,8 +8,12 @@
 #include <nlohmann/json.hpp>
 
 #include "core/graph/graph.hpp"
-#include "core/templates/production.hpp"
 #include "core/templates/library.hpp"
+#include "core/templates/production.hpp"
+
+namespace prologue {
+class JsonValue;
+}
 
 namespace prologue::sglang {
 
@@ -19,7 +23,7 @@ public:
     static TemplateDeclarations describe(CoarseGraph graph);
     static TemplateLibrary compile(const TemplateDeclarations & source);
     static ObservedTemplateWork observed_work(const TemplateDeclarations & source);
-    static nlohmann::json condition(std::string_view action, nlohmann::json facts);
+    static CanonicalJson condition(std::string_view action, JsonValue facts);
     static nlohmann::json domain(const nlohmann::json & environment);
 };
 

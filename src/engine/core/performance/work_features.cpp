@@ -5,18 +5,21 @@
 #include <stdexcept>
 #include <utility>
 
-#include "core/graph/graph_io.hpp"
+#include "core/graph/graph.hpp"
 
 namespace prologue {
 
 namespace {
 
-std::string transport_operand(const GraphScope & scope, NamedFeatures & axes) {
-    if (!scope.communication || std::ranges::any_of(scope.ports, [](const auto & port) { return port.tensor && !port.tensor->shape_rule; })) return {};
-    auto ports = nlohmann::json::object();
+TransportIdentity transport_operand(const GraphScope & scope, NamedFeatures & axes) {
+    if (!scope.communication) return {};
+    const bool missing_rule = scope.cost_spec ? !scope.cost_spec->all_tensors_have_shape_rule
+                                              : std::ranges::any_of(scope.ports, [](const auto & port) { return port.tensor && !port.tensor->shape_rule; });
+    if (missing_rule) return {};
+    const auto & group = *scope.communication;
+    CollectiveTransport identity{ group.operation, group.members, group.required, group.rank, scope.info.implementation };
     for (const auto & port : scope.ports) {
         if (!port.tensor) continue;
-
         const auto direction = std::string(direction_name(port.direction));
         const auto axis = "collective." + direction + "." + port.name + ".elements";
         std::int64_t elements = 1;
@@ -24,40 +27,25 @@ std::string transport_operand(const GraphScope & scope, NamedFeatures & axes) {
             if (__builtin_mul_overflow(elements, extent, &elements)) throw std::overflow_error("collective operand element count exceeds the supported range");
         }
         axes.emplace(axis, elements);
-        ports[direction][port.name] = {
-            {         "dtype",        port.tensor->dtype },
-            {    "dimensions", port.tensor->shape.size() },
-            { "elements_axis",                      axis },
-        };
+        identity.ports[direction].insert_or_assign(port.name, CollectiveOperand{ port.tensor->dtype, port.tensor->shape.size(), axis });
     }
-    if (ports.empty()) return {};
+    if (identity.ports.empty()) return {};
 
     // Layout and placement identify the service. Concrete payload sizes are model coordinates.
-    const auto & group = *scope.communication;
-    nlohmann::json identity{
-        {      "operation",           group.operation },
-        {        "members",             group.members },
-        {       "required",            group.required },
-        {           "rank",                group.rank },
-        { "implementation", scope.info.implementation },
-        {          "ports",          std::move(ports) },
-    };
-    const auto local = scope.info.bindings->find("local_implementation");
-    if (local != scope.info.bindings->end()) identity["local_implementation"] = *local;
+    identity.local_implementation = scope.info.bindings->local_implementation;
     if (group.peer_rows) {
-        auto names = nlohmann::json::array();
+        auto & names = identity.row_axes.emplace();
         for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
             if (group.members[peer] == group.rank) continue;
-            const auto prefix = "collective.peer." + std::to_string(group.members[peer]);
-            const auto send = prefix + ".send_rows", receive = prefix + ".receive_rows";
+            const auto prefix = "collective.peer." + std::to_string(group.members[peer]) + ".";
+            const auto send = prefix + "send_rows", receive = prefix + "receive_rows";
             axes.emplace(send, group.peer_rows->send[peer]);
             axes.emplace(receive, group.peer_rows->receive[peer]);
             names.push_back(send);
             names.push_back(receive);
         }
-        identity["row_axes"] = std::move(names);
     }
-    return identity.dump();
+    return identity;
 }
 
 } // namespace
@@ -68,45 +56,48 @@ WorkFeatures::WorkFeatures(Parameters parameters) {
 
 WorkFeatures::WorkFeatures(const TensorCopy & copy, const GraphScope & scope, const Resource & resource)
     : copy_bytes(copy.bytes(scope.info.parameters)),
-      transport(nlohmann::json{{"operation", "local_copy"}, {"caller", copy.caller}, {"implementation", copy.implementation},
-                              {"direction", copy.direction}, {"resource", {resource_name(resource.kind), resource.role}}}.dump()) {
+      transport(LocalCopyTransport{
+          copy.caller, copy.implementation, copy.direction, { std::string(resource_name(resource.kind)), resource.role }
+}) {
     axes.emplace("transfer.bytes", static_cast<double>(*copy_bytes));
 }
 
 WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     if (kind == WorkKind::Collective) transport = transport_operand(scope, axes);
     const auto & info = scope.info;
-    if (!info.parameters.contains("members")) {
-
-        // Local calls declare their own inputs. The enclosing batch can identify the call without driving its cost.
-        for (const auto & [name, value] : info.parameters) {
-            if (!info.constants.contains(name)) axes.emplace("parameter." + name, value);
+    if (scope.cost_spec) {
+        for (const auto & name : scope.cost_spec->parameter_axes) axes.emplace("parameter." + name, info.parameters.at(name));
+        if (!scope.cost_spec->has_members_parameter) return;
+    }
+    else {
+        if (!info.parameters.contains("members")) {
+            // Local calls declare their own inputs. The enclosing batch can identify the call without driving its cost.
+            for (const auto & [name, value] : info.parameters) {
+                if (!info.constants.contains(name)) axes.emplace("parameter." + name, value);
+            }
+            return;
         }
-        return;
+
+        // Metadata describes backing storage. Data ports and local guards describe the call's actual shape.
+        std::set<std::string> geometry;
+        for (const auto & port : scope.ports) {
+            if (port.use != PortUse::Data || !port.tensor || !port.tensor->shape_rule) continue;
+            for (const auto & dimension : *port.tensor->shape_rule) geometry.merge(dimension.variables());
+        }
+        for (const auto & guard : info.guards) geometry.merge(guard.variables());
+        for (const auto & name : geometry) axes.emplace("parameter." + name, info.parameters.at(name));
     }
-
-    std::set<std::string> geometry;
-
-    // Metadata describes backing storage. Data ports and local guards describe the call's actual shape.
-    for (const auto & port : scope.ports) {
-        if (port.use != PortUse::Data || !port.tensor || !port.tensor->shape_rule) continue;
-        for (const auto & dimension : *port.tensor->shape_rule) geometry.merge(dimension.variables());
-    }
-    for (const auto & guard : info.guards) geometry.merge(guard.variables());
-
-    // Inherited values enter the cost coordinate only when the work's own ports or guards use them.
-    for (const auto & name : geometry) axes.emplace("parameter." + name, info.parameters.at(name));
-    const auto batch = info.work->find("members");
-    if (batch == info.work->end()) return;
-    phase = info.work->value("phase", "");
+    const auto & batch = info.work->members;
+    if (!batch) return;
+    phase = info.work->phase;
 
     // A local KV read gives the work an independent context-length and attention coordinate.
     const bool reads_kv = kind != WorkKind::Host && std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
     auto & members = axes["batch.members"];
     auto & tokens = axes["batch.query_tokens"];
     for (const auto & member : *batch) {
-        const auto query = member.at("new_tokens").get<double>();
-        const auto context = member.at("context_tokens").get<double>();
+        const auto query = static_cast<double>(member.new_tokens);
+        const auto context = static_cast<double>(member.context_tokens);
         ++members;
         tokens += query;
         if (!reads_kv) continue;
@@ -123,8 +114,7 @@ namespace {
 constexpr auto work_kinds = static_cast<std::size_t>(WorkKind::Boundary) + 1;
 } // namespace
 
-WorkCoordinates::WorkCoordinates(const CoarseGraph & graph)
-    : graph_(graph), by_scope_((graph.scopes.size() * work_kinds + 1) / 2) {}
+WorkCoordinates::WorkCoordinates(const CoarseGraph & graph) : graph_(graph), by_scope_(graph.scopes.size() * work_kinds) {}
 
 std::size_t WorkCoordinates::index(const GraphWork & work) {
     const auto & scope = graph_.scopes[work.scope];
@@ -134,7 +124,7 @@ std::size_t WorkCoordinates::index(const GraphWork & work) {
     }
 
     const auto offset = work.scope * work_kinds + static_cast<std::size_t>(work.kind);
-    auto & index = by_scope_[offset / 2][offset % 2];
+    auto & index = by_scope_[offset];
     if (!index) {
         index = points_.size();
         points_.emplace_back(scope, work.kind);
@@ -181,9 +171,8 @@ std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size
     else if (!context.attributes.contains("topology_link")) return {};
     local.attributes.emplace("group_size", static_cast<std::int64_t>(group.members.size()));
 
-    const auto implementation = scope.info.bindings->find("local_implementation");
-    if (implementation == scope.info.bindings->end()) return {};
-    const auto backend = implementation->value("backend", "");
+    if (scope.info.bindings->local_implementation.empty()) return {};
+    const auto & backend = scope.info.bindings->local_backend;
     const TensorObservation * operand = nullptr;
     for (const auto & port : scope.ports) {
         if (port.direction != Direction::Input || !port.tensor || (port.use != PortUse::Data && port.name != "input.layout")) continue;

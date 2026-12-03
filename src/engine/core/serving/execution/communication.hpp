@@ -10,13 +10,18 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "core/serving/execution/timeline.hpp"
 #include "core/serving/execution/timing.hpp"
 #include "core/graph/types.hpp"
 
 namespace prologue {
+
+struct PayloadCoverage {
+    std::size_t checked_endpoints = 0;
+    std::size_t undeclared_endpoints = 0;
+    std::size_t shape_fields = 0;
+    std::size_t dtype_only_fields = 0;
+};
 
 // Match device exchanges and retain the service frontier of ordered peer routes.
 class CommunicationLinks {
@@ -26,7 +31,7 @@ public:
                 std::span<const ServiceDuration> durations, Timeline & timeline);
     bool empty() const;
     void append_retained_events(std::vector<std::size_t> & events) const;
-    nlohmann::json payload_coverage() const;
+    const PayloadCoverage & payload_coverage() const { return coverage_; }
 
 private:
     struct ChannelPosition {
@@ -55,10 +60,7 @@ private:
 
     std::map<std::pair<std::string, std::int64_t>, ChannelPosition> channels_;
     std::map<std::pair<std::string, std::size_t>, Exchange> pending_;
-    std::size_t payload_endpoints_ = 0;
-    std::size_t unknown_endpoints_ = 0;
-    std::size_t shape_fields_ = 0;
-    std::size_t dtype_fields_ = 0;
+    PayloadCoverage coverage_;
 };
 
 } // namespace prologue

@@ -171,49 +171,32 @@ void CoarseGraph::validate_state_access(OrderedIntervals & ordered_intervals) co
     }
 }
 
-void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) const {
+ValidatedSchedule validate_schedule(std::span<const Resource> resources, std::span<const GraphEvent> events, std::span<const GraphWork> work,
+                                    std::span<const GraphEdge> edges) {
     // A work interval contributes start -> finish; waiting itself contributes no additional cost.
     std::vector<EventAdjacency::Edge> dependencies;
     dependencies.reserve(edges.size() + work.size());
     std::vector<std::optional<std::size_t>> work_finish(events.size());
-    std::set<std::size_t> collective_scopes;
     for (const auto & piece : work) {
-        if (piece.scope >= scopes.size() || piece.resource >= resources.size() || piece.start >= events.size() || piece.finish >= events.size()
-            || piece.start == piece.finish || piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary)
+        if (piece.resource >= resources.size() || piece.start >= events.size() || piece.finish >= events.size() || piece.start == piece.finish
+            || piece.kind == WorkKind::Wait || piece.kind == WorkKind::Boundary)
             throw std::invalid_argument("invalid coarse work interval");
         if (events[piece.start].resource != piece.resource || events[piece.finish].resource != piece.resource)
             throw std::invalid_argument("work interval changes resource between entry and completion");
-        if (!contains(events[piece.start].scope, piece.scope) || !contains(events[piece.finish].scope, piece.scope))
-            throw std::invalid_argument("work interval is owned by an unrelated semantic scope");
-        if (piece.copy) piece.copy->bytes(scopes[piece.scope].info.parameters);
-        if (piece.kind == WorkKind::Collective) {
-            const auto & group = scopes[piece.scope].communication;
-            if (!group || std::ranges::find(group->required, group->rank) == group->required.end()
-                || resources[piece.resource].rank != group->rank || !collective_scopes.insert(piece.scope).second)
-                throw std::invalid_argument("collective work requires one interval on its participating rank's resource");
-            if (group->ordered_service && resources[piece.resource].kind != ResourceKind::Service)
-                throw std::invalid_argument("ordered peer service requires a staged transport interval");
-        }
         if (work_finish[piece.start]) throw std::invalid_argument("coarse work is charged twice at one entry boundary");
 
         work_finish[piece.start] = piece.finish;
         dependencies.emplace_back(piece.start, piece.finish);
     }
-    if (scopes.front().communication && scopes.front().communication->ordered_service && !collective_scopes.contains(0))
-        throw std::invalid_argument("ordered peer service requires a collective interval");
     for (const auto & edge : edges) {
         if (edge.source >= events.size() || edge.target >= events.size() || edge.source == edge.target)
             throw std::invalid_argument("invalid coarse dependency endpoint");
         dependencies.emplace_back(edge.source, edge.target);
     }
-    const EventAdjacency successors(events.size(), std::move(dependencies));
-    const auto order = dependency_order(successors);
+    EventAdjacency successors(events.size(), std::move(dependencies));
+    auto order = dependency_order(successors);
     std::vector<std::optional<std::size_t>> frontiers(resources.size());
-    std::vector<std::size_t> positions(events.size());
-    for (std::size_t index = 0; index < order.size(); ++index) {
-        const auto event = order[index];
-        positions[event] = index;
-
+    for (const auto event : order) {
         // Serial resources must carry an explicit chain, not rely on a topological tie-break.
         const auto resource = events[event].resource;
         if (resources[resource].serial) {
@@ -225,6 +208,31 @@ void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) con
         }
     }
     if (order.size() != events.size()) throw std::invalid_argument("coarse graph contains a dependency cycle");
+    return { std::move(successors), std::move(order) };
+}
+
+void CoarseGraph::validate_edges(const OrderedIntervals & ordered_intervals) const {
+    const auto [successors, order] = validate_schedule(resources, events, work, edges);
+    std::set<std::size_t> collective_scopes;
+    for (const auto & piece : work) {
+        if (piece.scope >= scopes.size()) throw std::invalid_argument("invalid coarse work interval");
+        if (!contains(events[piece.start].scope, piece.scope) || !contains(events[piece.finish].scope, piece.scope))
+            throw std::invalid_argument("work interval is owned by an unrelated semantic scope");
+        if (piece.copy) piece.copy->bytes(scopes[piece.scope].info.parameters);
+        if (piece.kind == WorkKind::Collective) {
+            const auto & group = scopes[piece.scope].communication;
+            if (!group || std::ranges::find(group->required, group->rank) == group->required.end() || resources[piece.resource].rank != group->rank
+                || !collective_scopes.insert(piece.scope).second)
+                throw std::invalid_argument("collective work requires one interval on its participating rank's resource");
+            if (group->ordered_service && resources[piece.resource].kind != ResourceKind::Service)
+                throw std::invalid_argument("ordered peer service requires a staged transport interval");
+        }
+    }
+    if (scopes.front().communication && scopes.front().communication->ordered_service && !collective_scopes.contains(0))
+        throw std::invalid_argument("ordered peer service requires a collective interval");
+
+    std::vector<std::size_t> positions(events.size());
+    for (std::size_t index = 0; index < order.size(); ++index) positions[order[index]] = index;
 
     // Topological order alone cannot prove causality across resources or concurrent service intervals.
     for (const auto & [start, finish] : ordered_intervals) {

@@ -14,11 +14,11 @@ StateAccess state_access(std::string_view name) {
 
 std::string_view state_access_name(StateAccess access) { return access == StateAccess::Read ? "read" : "write"; }
 
-std::vector<TokenRegion> TokenRangeRule::evaluate(std::span<const TokenMember> members) const {
+std::vector<TokenRegion> TokenRangeRule::evaluate(std::span<const BatchMember> members) const {
     std::vector<TokenRegion> regions;
     regions.reserve(members.size());
     for (const auto & member : members) {
-        TokenRegion region{ member.request, begin.evaluate(member.parameters), end.evaluate(member.parameters) };
+        TokenRegion region{ member.id, begin.evaluate(member.context_tokens, member.new_tokens), end.evaluate(member.context_tokens, member.new_tokens) };
         if (region.begin < 0 || region.end < region.begin)
             throw std::invalid_argument("token range produces an invalid request region");
         regions.push_back(std::move(region));
@@ -26,7 +26,7 @@ std::vector<TokenRegion> TokenRangeRule::evaluate(std::span<const TokenMember> m
     return regions;
 }
 
-std::vector<PackedSlice> RowPacking::bind(std::span<const TokenMember> members, const Parameters & parameters, std::span<const std::int64_t> shape) const {
+std::vector<PackedSlice> RowPacking::bind(std::span<const BatchMember> members, const Parameters & parameters, std::span<const std::int64_t> shape) const {
     if (shape.empty() || shape.front() < 0) throw std::invalid_argument("packed rows require a leading tensor dimension");
     const auto regions = range.evaluate(members);
     if (!std::cmp_equal(regions.size(), member_count.evaluate(parameters)))

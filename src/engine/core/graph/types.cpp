@@ -1,5 +1,7 @@
 #include "core/graph/types.hpp"
 
+#include <tuple>
+
 #include <algorithm>
 #include <array>
 #include <set>
@@ -47,6 +49,26 @@ std::string_view direction_name(Direction direction) { return direction_names.at
 PortUse port_use(std::string_view name) { return read_kind<PortUse>(name, port_use_names); }
 std::string_view port_use_name(PortUse use) { return port_use_names.at(static_cast<std::size_t>(use)); }
 
+std::strong_ordering TensorRule::operator<=>(const TensorRule & other) const {
+    if (const auto order = std::tie(dtype, shape) <=> std::tie(other.dtype, other.shape); order != 0) return order;
+    if (packing && other.packing) return *packing <=> *other.packing;
+    return bool(packing) <=> bool(other.packing);
+}
+
+bool TensorRule::operator==(const TensorRule & other) const { return (*this <=> other) == 0; }
+
+TensorRule TensorRule::substitute(const std::map<std::string, Expression> & arguments) const {
+    auto result = *this;
+    for (auto & dimension : result.shape) dimension = dimension.substitute(arguments);
+    if (packing) {
+        auto rule = *packing;
+        rule.member_count = rule.member_count.substitute(arguments);
+        rule.row_extent = rule.row_extent.substitute(arguments);
+        result.packing = std::make_shared<const RowPacking>(std::move(rule));
+    }
+    return result;
+}
+
 TensorLayout TensorRule::evaluate(const Parameters & parameters) const {
     TensorLayout result{ dtype, {} };
     for (const auto & expression : shape) {
@@ -65,8 +87,29 @@ std::int64_t TensorCopy::bytes(const Parameters & parameters) const {
     return size;
 }
 
-void TensorObservation::bind_rows(const std::shared_ptr<const RowPacking> & rule, std::span<const TokenMember> members,
-                                  const Parameters & parameters) {
+ScopeInfo::ScopeInfo(std::optional<std::size_t> parent_id, std::string scope_role, std::string scope_site, std::string scope_implementation,
+                     Parameters observed_parameters, Parameters fixed_parameters, std::map<std::string, Expression> scope_arguments,
+                     std::shared_ptr<const ScopeWork> scope_work, std::shared_ptr<const ScopeBindings> native_bindings, std::vector<Expression> scope_guards,
+                     std::shared_ptr<const RowCall> row)
+    : parent(parent_id),
+      role(std::move(scope_role)),
+      site(std::move(scope_site)),
+      implementation(std::move(scope_implementation)),
+      parameters(std::move(observed_parameters)),
+      constants(std::move(fixed_parameters)),
+      arguments(std::move(scope_arguments)),
+      work(std::move(scope_work)),
+      bindings(std::move(native_bindings)),
+      guards(std::move(scope_guards)),
+      row_call(std::move(row)) {}
+
+bool ScopeInfo::admits_row_of(const ScopeInfo & source, std::size_t member, std::string_view request) const {
+    const auto members = work->admitted_members();
+    const auto source_members = source.work->admitted_members();
+    return members.size() == 1 && member < source_members.size() && members.front() == source_members[member] && members.front().id == request;
+}
+
+void TensorObservation::bind_rows(const std::shared_ptr<const RowPacking> & rule, std::span<const BatchMember> members, const Parameters & parameters) {
     packing = std::make_shared<const PackedRows>(rule, rule->bind(members, parameters, shape));
 }
 

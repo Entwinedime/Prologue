@@ -11,8 +11,6 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json_fwd.hpp>
-
 #include "core/graph/state.hpp"
 #include "core/graph/types.hpp"
 
@@ -49,6 +47,8 @@ struct GraphScope {
     std::optional<CommunicationGroup> communication{};
     std::vector<GraphSlotAccess> slot_accesses{};
 
+    std::shared_ptr<const ScopeCostSpec> cost_spec{};
+
     const GraphPort & port(std::string_view name, Direction direction) const;
 };
 
@@ -83,7 +83,7 @@ public:
     std::size_t common_scope(std::size_t left, std::size_t right) const;
     bool contains(std::size_t scope, std::size_t descendant) const;
 
-    std::shared_ptr<const nlohmann::json> environment;
+    std::shared_ptr<const CanonicalJson> environment;
     std::vector<Resource> resources;
     std::vector<GraphScope> scopes;
     std::vector<GraphEvent> events;

@@ -2,8 +2,9 @@
 #include <iostream>
 #include <span>
 
+#include "core/contracts/json_io.hpp"
+#include "core/templates/template_io.hpp"
 #include "tools/commands.hpp"
-#include "core/templates/selection.hpp"
 
 int main(int argc, char ** argv) {
     try {

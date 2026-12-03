@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "core/contracts/serving.hpp"
 #include "core/serving/action_graphs.hpp"
 #include "core/serving/control.hpp"
@@ -22,7 +20,6 @@
 #include "core/serving/execution/dependencies.hpp"
 #include "core/serving/execution/timing.hpp"
 #include "core/serving/resources/kv_pool.hpp"
-#include "core/serving/resources/observer.hpp"
 #include "core/serving/resources/service.hpp"
 
 namespace prologue {
@@ -43,17 +40,17 @@ struct NativeInstance {
     std::vector<NativeParticipant> participants;
     std::int64_t prefill_chunk_tokens = 0;
     bool mixed_batches = false;
-    nlohmann::json expert_routes = nullptr;
+    CanonicalJson expert_routes{ "null" };
+    std::optional<std::vector<IngressRound>> ingress{};
 };
 
 // The peer owns native queues and progress; this endpoint owns delivery and in-flight work only.
 class NativeController final : public ServingControl {
 public:
-    NativeController(std::vector<Request> requests, std::span<const NativeInstance> instances, ControlPeer & peer, const nlohmann::json & prefixes,
-                     Timeline & timeline, const nlohmann::json & ingress, ServiceTimes & times,
-                     ResourceObserver * observer, ControlObserver * control_observer);
+    NativeController(std::vector<Request> requests, std::span<const NativeInstance> instances, ControlPeer & peer, CanonicalJson prefixes, Timeline & timeline,
+                     ServiceTimes & times, ResourceObserver * observer, ControlObserver * control_observer);
 
-    std::optional<ServingAction> plan(std::int64_t now_ns) override;
+    std::expected<std::optional<ServingAction>, ServingGap> plan(std::int64_t now_ns) override;
     void finish(const ServingAction & action, std::size_t returned_event, std::size_t caller_returned_event, std::int64_t completed_ns,
                 const std::map<std::string, StorageBinding> & values) override;
     bool notify(std::size_t event) override;
@@ -63,42 +60,43 @@ public:
     std::size_t free_pages() const override;
     std::size_t request_count() const override;
     const Request & request(std::size_t identity) const override;
-    nlohmann::json cpu_summary() const;
+    CpuProtocolSummary cpu_summary() const;
 
 private:
     void flush_inputs(std::int64_t now_ns);
     bool try_shutdown();
-    std::optional<ServingAction> handle_message(nlohmann::json && call, std::int64_t now_ns);
-    void receive_input(std::size_t call, const std::string & group, const nlohmann::json & message, std::int64_t now_ns);
-    void declare_notification(std::size_t call, const std::string & group, const nlohmann::json & message);
-    std::optional<nlohmann::json> receive_call();
+    std::expected<std::optional<ServingAction>, ServingGap> handle_message(PeerCall call, std::int64_t now_ns);
+    void receive_input(std::size_t call, const std::string & group, const ReadInput & message, std::int64_t now_ns);
+    void declare_notification(std::size_t call, const std::string & group, const DeclareNotice & message);
+    PeerMessage receive_call();
     void send_turn(bool next);
-    void reply(std::size_t call, nlohmann::json result);
-    std::optional<std::pair<std::size_t, nlohmann::json>> reply_;
+    void reply(std::size_t call, PeerReply result);
+    std::optional<std::pair<std::size_t, PeerReply>> reply_;
     bool peer_waiting_ = false;
     void reach_idle(const std::string & group, std::size_t call, bool waiting);
     bool release_idle(const std::string & instance);
     std::optional<std::size_t> completion_event(const std::string & signal) const;
-    std::size_t read_boundary(const std::string & group, const nlohmann::json & message) const;
-    void resolve_notifications();
-    bool cpu_call(std::size_t call, const std::string & group, const nlohmann::json & message);
+    std::size_t read_boundary(const std::string & group, std::size_t boundary) const;
+    std::expected<void, ExternalGapInfo> resolve_notifications();
+    std::expected<void, ExternalGapInfo> cpu_call(std::size_t call, const std::string & group, const CpuCall & message);
     bool release_cpu();
     bool release_reads();
 
     struct CompletionNotice {
-        nlohmann::json identity;
+        NotificationKey identity;
         std::size_t request;
         std::optional<std::size_t> call;
         std::vector<std::string> signals;
         std::vector<std::size_t> prerequisites;
     };
-    std::size_t notification_event(const nlohmann::json & identity, std::size_t request);
+    std::size_t notification_event(const NotificationKey & identity, std::size_t request);
     void release_notifications(std::size_t request);
 
     struct Input {
         RequestDelivery delivery;
         std::optional<std::size_t> call = std::nullopt;
-        nlohmann::json identity = nullptr;
+        InputReadKey identity{};
+        CanonicalJson trace_context{};
         std::optional<std::int64_t> return_ns = std::nullopt;
         std::optional<std::int64_t> poll_deadline_ns = std::nullopt;
         bool waiting = false;
@@ -113,7 +111,7 @@ private:
         std::optional<std::size_t> reply;
     };
 
-    nlohmann::json resource_call(const std::string & group, const nlohmann::json & message);
+    ResourceReply resource_call(const std::string & group, const ResourceCall & message);
 
     struct Participant {
         ResourceService & resources;
@@ -135,7 +133,7 @@ private:
     ControlObserver * control_observer_;
     CpuMessages cpu_;
     std::map<std::size_t, std::set<std::string>> observed_;
-    std::map<nlohmann::json, std::size_t> notification_ids_;
+    std::map<NotificationKey, std::size_t> notification_ids_;
     std::map<std::size_t, CompletionNotice> notices_;
     std::set<std::size_t> pending_notices_;
     std::map<TaskIdentity, std::size_t> running_calls_;

@@ -4,7 +4,6 @@
 #include <utility>
 
 #include "core/graph/graph.hpp"
-#include "core/templates/library.hpp"
 
 namespace prologue {
 
@@ -58,6 +57,87 @@ void ExtrapolationLedger::record(ModelRef ref, const ModelEvaluation & result) {
     }
 }
 
+bool GapCollector::Key::operator<(const Key & other) const {
+    return std::tie(domain, interval, definition, kind, external, phase, *transport, primitive, *partition, *axes, modeled, reason) < std::tie(other.domain,
+                                                                                                                                               other.interval,
+                                                                                                                                               other.definition,
+                                                                                                                                               other.kind,
+                                                                                                                                               other.external,
+                                                                                                                                               other.phase,
+                                                                                                                                               *other.transport,
+                                                                                                                                               other.primitive,
+                                                                                                                                               *other.partition,
+                                                                                                                                               *other.axes,
+                                                                                                                                               other.modeled,
+                                                                                                                                               other.reason);
+}
+
+void GapCollector::record(std::string_view domain, std::string_view definition, std::size_t interval, WorkKind kind, bool external,
+                          const WorkFeatures & features, const std::optional<WorkDescriptor> & descriptor, const StepGap & failure,
+                          const std::function<CostGapInfo()> & detail, const CaptureInvocation & invocation) {
+    auto domain_id = domain_ids_.lower_bound(domain);
+    if (domain_id == domain_ids_.end() || domain_id->first != domain) {
+        domain_id = domain_ids_.emplace_hint(domain_id, domain, domains_.size());
+        domains_.push_back(domain_id->first);
+    }
+    const auto key_for = [&](std::string_view body, const WorkFeatures & point, const std::optional<WorkDescriptor> & steps, const StepGap & gap) -> Key {
+        const auto reason = gap.reason.transform([](const auto & model_gap) { return model_gap.reason; });
+        static const TransportIdentity absent;
+        if (steps)
+            return { domain_id->second,     0,     {}, {}, false, {}, &absent, gap.primitive, &gap.partition, &steps->steps[gap.step].features,
+                     gap.model.has_value(), reason };
+        return { domain_id->second,     interval, body, kind, external, point.phase, &point.transport, gap.primitive, &gap.partition, &point.axes,
+                 gap.model.has_value(), reason };
+    };
+    const auto key = key_for(definition, features, descriptor, failure);
+    ++total_hits_;
+    const auto position = keys_.lower_bound(key);
+    if (position != keys_.end() && !(key < position->first)) {
+        ++gaps_[position->second].count;
+        return;
+    }
+
+    const DefinitionKey definition_key{ definition, external ? std::optional(kind) : std::nullopt };
+    auto definition_id = definition_ids_.lower_bound(definition_key);
+    if (definition_id == definition_ids_.end() || definition_id->first != definition_key) {
+        definitions_.push_back({ std::string(definition), definition_key.second });
+        definition_id =
+            definition_ids_.emplace_hint(definition_id, DefinitionKey{ definitions_.back().identity, definition_key.second }, definitions_.size() - 1);
+    }
+    // Keys reference objects in the deques so repeat hits do not copy the feature vector or invocation.
+    auto & row = gaps_.emplace_back(domain_id->second, definition_id->second, detail(), invocation ? std::optional(invocation()) : std::nullopt);
+    row.detail.definition = definition_id->first.first;
+    keys_.emplace_hint(position, key_for(row.detail.definition, row.detail.features, row.detail.descriptor, row.detail.failure), gaps_.size() - 1);
+    const auto tier = kPrimitives[static_cast<std::size_t>(failure.primitive)].tier;
+    ++by_tier_[static_cast<std::size_t>(tier)];
+}
+
+void GapCollector::record_interval(std::string_view domain, std::string_view definition, std::size_t interval, WorkKind kind, const WorkFeatures & features,
+                                   const std::optional<WorkDescriptor> & descriptor, const StepGap & failure, const std::function<CostGapInfo()> & detail,
+                                   const CaptureInvocation & invocation) {
+    record(domain, definition, interval, kind, false, features, descriptor, failure, detail, invocation);
+}
+
+void GapCollector::record_external(std::string_view domain, std::string_view identity, std::string_view site, WorkKind kind, const WorkFeatures & features,
+                                   const StepGap & failure) {
+    struct Detail {
+        std::string_view site;
+        WorkKind kind;
+        const WorkFeatures & features;
+        const StepGap & failure;
+    } input{ site, kind, features, failure };
+    record(domain,
+           identity,
+           0,
+           kind,
+           true,
+           features,
+           {},
+           failure,
+           [&input] { return CostGapInfo{ input.failure, std::string(input.site), {}, {}, {}, {}, input.kind, 0, {}, 0, input.features, {} }; },
+           {});
+}
+
 WorkCosts::WorkCosts(const CostLibrary & library, std::string identity, std::vector<std::string> definitions)
     : library_(library),
       identity_(std::move(identity)),
@@ -71,16 +151,16 @@ WorkCosts::WorkCosts(const CostLibrary & library, std::string identity, std::vec
 }
 
 std::optional<ModelRef> WorkCosts::lookup(std::optional<std::size_t> definition, std::size_t interval, std::string_view phase,
-                                          std::string_view transport) const {
+                                          const TransportIdentity & transport) const {
     if (!definition) return {};
-    const auto model = domain_->models.find(std::tuple{ *definition, interval, phase, transport });
+    const auto model = domain_->models.find(std::tie(*definition, interval, phase, transport));
     if (model != domain_->models.end()) return model->second;
     return {};
 }
 
-std::optional<std::size_t> WorkCosts::external_index(std::string_view identity, WorkKind kind) const {
+std::optional<std::size_t> WorkCosts::external_index(const TransportIdentity & identity, WorkKind kind) const {
     if (!domain_) return {};
-    const auto found = domain_->external.find(std::tuple{ identity, kind });
+    const auto found = domain_->external.find(std::tie(identity, kind));
     if (found != domain_->external.end()) return found->second;
     return {};
 }
@@ -106,9 +186,10 @@ CostEstimate WorkCosts::evaluate(std::optional<ModelRef> ref, PrimitiveId primit
 }
 
 CostEstimate WorkCosts::evaluate_descriptor(const WorkDescriptor & work, ExtrapolationPolicy policy, ExtrapolationLedger & ledger, bool record_bindings,
-                                            bool record_axes) const {
+                                            bool record_axes, const RecordFailure & on_failure) const {
     ++ledger.work_queries;
     WorkEstimate total;
+    std::optional<StepGap> first;
     if (record_bindings && work.steps.size() > 1) {
         auto & references = total.bindings.emplace<std::vector<ModelRef>>();
         references.reserve(work.steps.size());
@@ -121,10 +202,18 @@ CostEstimate WorkCosts::evaluate_descriptor(const WorkDescriptor & work, Extrapo
         if (!cost) {
             cost.error().step = i;
             if (!ref) cost.error().partition = step.partition;
-            return std::unexpected(std::move(cost.error()));
+            if (!on_failure) return std::unexpected(std::move(cost.error()));
+            on_failure(cost.error());
+            if (!first) first = std::move(cost.error());
+            continue;
         }
-        if (__builtin_add_overflow(total.ns, cost->ns, &total.ns))
-            return std::unexpected(StepGap{ i, step.primitive, ref, ModelGap{ ModelGapReason::DurationOverflow }, step.partition });
+        if (!first && __builtin_add_overflow(total.ns, cost->ns, &total.ns)) {
+            StepGap overflow{ i, step.primitive, ref, ModelGap{ ModelGapReason::DurationOverflow }, step.partition };
+            if (!on_failure) return std::unexpected(std::move(overflow));
+            on_failure(overflow);
+            first = std::move(overflow);
+            continue;
+        }
         if (record_bindings) {
             if (work.steps.size() == 1) total.bindings = *ref;
             else std::get<std::vector<ModelRef>>(total.bindings).push_back(*ref);
@@ -135,6 +224,7 @@ CostEstimate WorkCosts::evaluate_descriptor(const WorkDescriptor & work, Extrapo
         total.max_ratio = std::max(total.max_ratio, cost->max_ratio);
         total.axes.insert(total.axes.end(), cost->axes.begin(), cost->axes.end());
     }
+    if (first) return std::unexpected(std::move(*first));
     return total;
 }
 
@@ -147,7 +237,7 @@ CostEstimate WorkCosts::interval(std::size_t definition, std::size_t ordinal, Wo
                                  ExtrapolationPolicy policy, ExtrapolationLedger & ledger, bool record_bindings, bool record_axes) const {
     ++ledger.work_queries;
     const auto primitive = residual_primitive(kind);
-    const auto external = features.transport.empty() ? std::nullopt : external_index(features.transport, kind);
+    const auto external = std::holds_alternative<std::monostate>(features.transport) ? std::nullopt : external_index(features.transport, kind);
     if (external && kind == WorkKind::Transfer)
         return evaluate(lookup(external, 0, features.phase, {}), primitive, coordinates, policy, ledger, record_bindings, record_axes);
 
@@ -159,7 +249,7 @@ CostEstimate WorkCosts::interval(std::size_t definition, std::size_t ordinal, Wo
     return cost;
 }
 
-CostEstimate WorkCosts::external(std::string_view identity, WorkKind kind, const WorkFeatures & features, ExtrapolationPolicy policy,
+CostEstimate WorkCosts::external(const TransportIdentity & identity, WorkKind kind, const WorkFeatures & features, ExtrapolationPolicy policy,
                                  ExtrapolationLedger & ledger, bool record_bindings, bool record_axes) const {
     ++ledger.work_queries;
     return evaluate(lookup(external_index(identity, kind), 0, features.phase, {}),
@@ -172,7 +262,8 @@ CostEstimate WorkCosts::external(std::string_view identity, WorkKind kind, const
 }
 
 GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, const DomainContext & context, ExtrapolationPolicy policy,
-                              ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool record_bindings, bool stop_at_gap) const {
+                              ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool record_bindings, bool stop_at_gap,
+                              GapCollector * collector, const GapCollector::CaptureInvocation & invocation) const {
     WorkCoordinates coordinates(graph);
     std::vector<FeatureVector> compiled;
     GraphTiming result;
@@ -185,26 +276,53 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
         const auto point = coordinates.index(work);
         const auto & features = coordinates[point];
         if (point == compiled.size()) compiled.emplace_back(library_.axes(), features.axes);
-        auto cost = descriptor ? evaluate_descriptor(*descriptor, policy, ledger, record_bindings)
+        const auto detail = [&](const StepGap & failure) {
+            const auto & scope = graph.scopes[work.scope].info;
+            return CostGapInfo{ failure,
+                                scope.site,
+                                graph.scopes.front().info.site,
+                                scope.role,
+                                scope.implementation,
+                                graph.resources[work.resource].role,
+                                work.kind,
+                                index,
+                                definitions_[origin.definition],
+                                origin.interval,
+                                features,
+                                descriptor };
+        };
+        const auto record = [&](const StepGap & failure) {
+            const auto make_detail = [&] { return detail(failure); };
+            collector->record_interval(
+                identity_,
+                definitions_[origin.definition],
+                origin.interval,
+                work.kind,
+                features,
+                descriptor,
+                failure,
+                [&make_detail] { return make_detail(); },
+                invocation);
+        };
+
+        auto cost = descriptor ? evaluate_descriptor(*descriptor,
+                                                     policy,
+                                                     ledger,
+                                                     record_bindings,
+                                                     false,
+                                                     collector ? RecordFailure([&record](const StepGap & gap) { record(gap); }) : RecordFailure{})
                                : interval(origin.definition, origin.interval, work.kind, features, compiled[point], policy, ledger, record_bindings);
 
-        if (!cost && !first_gap) {
-            const auto & scope = graph.scopes[work.scope].info;
-            first_gap.emplace(CostGapInfo{ std::move(cost.error()),
-                                           scope.site,
-                                           graph.scopes.front().info.site,
-                                           scope.role,
-                                           scope.implementation,
-                                           graph.resources[work.resource].role,
-                                           work.kind,
-                                           index,
-                                           definitions_[origin.definition],
-                                           origin.interval,
-                                           features,
-                                           std::move(descriptor) });
-            if (stop_at_gap) break;
+        if (!cost) {
+            if (collector) {
+                if (!descriptor) record(cost.error());
+            }
+            else if (!first_gap) {
+                first_gap = detail(cost.error());
+                if (stop_at_gap) break;
+            }
         }
-        result.work_ns.push_back(cost ? ServiceDuration(cost->ns) : std::nullopt);
+        result.work_ns.push_back(cost ? ServiceDuration(cost->ns) : collector ? ServiceDuration(collector->fallback()) : std::nullopt);
         if (record_bindings) result.model_bindings.push_back(cost ? std::move(cost->bindings) : ModelBindings{});
     }
     return result;

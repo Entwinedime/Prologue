@@ -25,19 +25,85 @@ nlohmann::json packed_slices_document(std::span<const PackedSlice> slices) {
 
 } // namespace
 
-std::vector<TokenMember> read_token_members(const nlohmann::json & work) {
-    const auto members = admitted_members(work);
-    std::vector<TokenMember> result;
-    result.reserve(members.size());
-    std::set<std::string> requests;
-    for (const auto & member : members) {
-        auto request = member.at("id").get<std::string>();
-        if (request.empty() || !requests.insert(request).second)
-            throw std::invalid_argument("token members require distinct request identities");
-        result.push_back({std::move(request), member_parameters(member)});
+std::shared_ptr<const ScopeWork> read_scope_work(const nlohmann::json & source) {
+    if (!source.is_object()) throw std::invalid_argument("scope work must be an object");
+    ScopeWork result;
+    result.raw_json = source.dump();
+    result.phase = source.value("phase", "");
+    result.phase_present = source.contains("phase");
+    if (source.contains("rank")) result.rank = read_integer(source.at("rank"), "rank");
+    if (source.contains("members")) {
+        result.members.emplace();
+        const auto members = admitted_members(source);
+        result.members->reserve(members.size());
+        std::set<std::string> requests;
+        for (const auto & member : members) {
+            auto request = member.at("id").get<std::string>();
+            if (request.empty() || !requests.insert(request).second) throw std::invalid_argument("token members require distinct request identities");
+            result.member_records.push_back(member.dump());
+            result.members->push_back({ std::move(request),
+                                        read_nonnegative_integer(member.at("context_tokens"), "context_tokens"),
+                                        read_nonnegative_integer(member.at("new_tokens"), "new_tokens") });
+        }
     }
+    for (const auto & [name, field] : source.items()) {
+        if (field.is_array() && std::ranges::all_of(field, &nlohmann::json::is_string))
+            result.slot_members.emplace(name, field.get<std::vector<std::string>>());
+    }
+    return std::make_shared<const ScopeWork>(std::move(result));
+}
+
+std::shared_ptr<const ScopeBindings> read_scope_bindings(const nlohmann::json & source) {
+    if (!source.is_object()) throw std::invalid_argument("scope bindings must be an object");
+    ScopeBindings result;
+    auto metadata = source;
+    metadata.erase("state_input");
+    result.raw_json = metadata.dump();
+    result.comparison_key = canonical_json(metadata);
+    result.collective_group = source.value("collective_group", "");
+    result.required_peers = source.value("required_peers", "");
+    result.state_input = source.value("state_input", "");
+    if (const auto implementation = source.find("local_implementation"); implementation != source.end()) {
+        result.local_implementation = canonical_json(*implementation);
+        result.local_backend = implementation->value("backend", "");
+    }
+    return std::make_shared<const ScopeBindings>(std::move(result));
+}
+
+nlohmann::json graph_json(const ScopeWork & work) {
+    if (!work.raw_json.empty()) {
+        auto document = parse_json(work.raw_json);
+        if (work.trace_bindings) {
+            document.erase("preparation");
+            document.erase("expert_traffic");
+            document["bindings"] = nlohmann::json::object();
+            if (const auto & order = work.trace_bindings->transport_order) document["bindings"]["transport_order"] = *order;
+        }
+        return document;
+    }
+    auto result = nlohmann::json::object();
+    if (work.members) {
+        result["members"] = nlohmann::json::array();
+        for (std::size_t index = 0; index < work.members->size(); ++index) {
+            const auto & member = (*work.members)[index];
+            if (index < work.member_records.size()) {
+                result["members"].push_back(parse_json(work.member_records[index]));
+                continue;
+            }
+            result["members"].push_back({
+                {             "id",             member.id },
+                { "context_tokens", member.context_tokens },
+                {     "new_tokens",     member.new_tokens }
+            });
+        }
+    }
+    if (work.phase_present || !work.phase.empty()) result["phase"] = work.phase;
+    if (work.rank) result["rank"] = *work.rank;
+    for (const auto & [name, members] : work.slot_members) result[name] = members;
     return result;
 }
+
+nlohmann::json graph_json(const ScopeBindings & bindings) { return bindings.raw_json.empty() ? nlohmann::json::object() : parse_json(bindings.raw_json); }
 
 TokenRegion read_token_region(const nlohmann::json & source) {
     TokenRegion result{ source.at("request").get<std::string>(), read_nonnegative_integer(source.at("begin"), "begin"), read_nonnegative_integer(source.at("end"), "end") };
@@ -56,7 +122,7 @@ nlohmann::json graph_json(const TokenRegion & record) {
 }
 
 TokenRangeRule read_token_range_rule(const nlohmann::json & source) {
-    TokenRangeRule result{ Expression::read(source.at("begin")), Expression::read(source.at("end")) };
+    TokenRangeRule result{ read_expression(source.at("begin")), read_expression(source.at("end")) };
     for (const auto * expression : { &result.begin, &result.end }) {
         for (const auto & variable : expression->variables()) {
             if (variable != "context_tokens" && variable != "new_tokens")
@@ -69,24 +135,28 @@ TokenRangeRule read_token_range_rule(const nlohmann::json & source) {
 
 nlohmann::json graph_json(const TokenRangeRule & record) {
     return {
-        { "begin", record.begin.document() },
-        {   "end",   record.end.document() }
+        { "begin", expression_json(record.begin) },
+        {   "end",   expression_json(record.end) }
     };
-
 }
 
 RowPacking read_row_packing(const nlohmann::json & source) {
-    RowPacking rule{ source.at("table").get<std::string>(), Expression::read(source.at("member_count")),
-                     Expression::read(source.at("row_extent")), read_token_range_rule(source.at("range")) };
+    RowPacking rule{ source.at("table").get<std::string>(),
+                     read_expression(source.at("member_count")),
+                     read_expression(source.at("row_extent")),
+                     read_token_range_rule(source.at("range")) };
     if (rule.table.empty()) throw std::invalid_argument("packed rows require a source table");
     return rule;
 
 }
 
 nlohmann::json graph_json(const RowPacking & record, const std::map<std::string, Expression> & arguments) {
-    return {{ "table", record.table }, { "member_count", record.member_count.document(arguments) },
-            { "row_extent", record.row_extent.document(arguments) }, { "range", graph_json(record.range) }};
-
+    return {
+        { "table", record.table },
+        { "member_count", expression_json(record.member_count, arguments) },
+        { "row_extent", expression_json(record.row_extent, arguments) },
+        { "range", graph_json(record.range) }
+    };
 }
 
 RowCall read_row_call(const nlohmann::json & source) {
@@ -230,8 +300,7 @@ nlohmann::json graph_json(const Resource & record) {
 
 TensorRule read_tensor_rule(const nlohmann::json & source) {
     TensorRule result{ source.at("dtype").get<std::string>(), {} };
-    for (const auto & dimension : source.at("shape").get_ref<const nlohmann::json::array_t &>())
-        result.shape.push_back(Expression::read(dimension));
+    for (const auto & dimension : source.at("shape").get_ref<const nlohmann::json::array_t &>()) result.shape.push_back(read_expression(dimension));
     if (result.dtype.empty()) throw std::invalid_argument("tensor geometry requires a dtype");
     if (source.contains("packing")) result.packing = std::make_shared<const RowPacking>(read_row_packing(source.at("packing")));
     return result;
@@ -240,7 +309,7 @@ TensorRule read_tensor_rule(const nlohmann::json & source) {
 
 nlohmann::json graph_json(const TensorRule & record, const std::map<std::string, Expression> & arguments) {
     auto dimensions = nlohmann::json::array();
-    for (const auto & expression : record.shape) dimensions.push_back(expression.document(arguments));
+    for (const auto & expression : record.shape) dimensions.push_back(expression_json(expression, arguments));
     nlohmann::json result{{ "dtype", record.dtype }, { "shape", std::move(dimensions) }};
     if (record.packing) result["packing"] = graph_json(*record.packing, arguments);
     return result;
@@ -283,7 +352,7 @@ TensorObservation read_tensor_observation(const nlohmann::json & source, const S
         const auto & rules = source.at("shape_rule");
         if (!rules.is_array() || rules.size() != result.shape.size()) throw std::invalid_argument("shape rule rank differs from observation");
         result.shape_rule.emplace();
-        for (const auto & rule : rules) result.shape_rule->push_back(Expression::read(rule));
+        for (const auto & rule : rules) result.shape_rule->push_back(read_expression(rule));
     }
     if (!source.at("writer").is_null()) {
         const auto writer = read_integer(source.at("writer"), "writer");
@@ -297,7 +366,7 @@ TensorObservation read_tensor_observation(const nlohmann::json & source, const S
     }
     result.buffer = source.at("buffer").get<std::string>();
     if (const auto found = source.find("packing"); found != source.end()) {
-        result.bind_rows(std::make_shared<const RowPacking>(read_row_packing(*found)), read_token_members(*scope.work), scope.parameters);
+        result.bind_rows(std::make_shared<const RowPacking>(read_row_packing(*found)), scope.work->admitted_members(), scope.parameters);
         if (packed_slices_document(result.packing->slices) != found->at("slices")) throw std::invalid_argument("declared row packing differs from observed writes");
     }
     return result;
@@ -317,7 +386,7 @@ nlohmann::json graph_json(const TensorObservation & record) {
     };
     if (record.shape_rule) {
         result["shape_rule"] = nlohmann::json::array();
-        for (const auto & rule : *record.shape_rule) result["shape_rule"].push_back(rule.document());
+        for (const auto & rule : *record.shape_rule) result["shape_rule"].push_back(expression_json(rule));
     }
     if (record.packing) {
         result["packing"] = graph_json(*record.packing->rule);
@@ -325,22 +394,6 @@ nlohmann::json graph_json(const TensorObservation & record) {
     }
     return result;
 
-}
-
-ScopeInfo::ScopeInfo(std::optional<std::size_t> parent_id, std::string scope_role, std::string scope_site,
-                     std::string scope_implementation, Parameters observed_parameters, Parameters fixed_parameters,
-                     std::map<std::string, Expression> scope_arguments, std::shared_ptr<const nlohmann::json> scope_work,
-                     nlohmann::json native_bindings, std::vector<Expression> scope_guards, std::shared_ptr<const RowCall> row)
-    : parent(parent_id), role(std::move(scope_role)), site(std::move(scope_site)),
-      implementation(std::move(scope_implementation)), parameters(std::move(observed_parameters)),
-      constants(std::move(fixed_parameters)), arguments(std::move(scope_arguments)), work(std::move(scope_work)),
-      bindings(std::make_shared<const nlohmann::json>(std::move(native_bindings))), guards(std::move(scope_guards)),
-      row_call(std::move(row)) {}
-
-bool ScopeInfo::admits_row_of(const ScopeInfo & source, std::size_t member, std::string_view request) const {
-    const auto members = admitted_members(*work);
-    return members.size() == 1 && members.front() == source.work->at("members").at(member)
-        && members.front().at("id") == request;
 }
 
 ScopeInfo read_scope_info(nlohmann::json source) {
@@ -356,10 +409,10 @@ ScopeInfo read_scope_info(nlohmann::json source) {
     result.implementation = source.at("implementation").get<std::string>();
     result.parameters = read_parameters(source.at("parameters"));
     result.constants = read_parameters(source.value("constants", nlohmann::json::object()));
-    result.work = std::make_shared<const nlohmann::json>(std::move(source.at("work")));
+    result.work = read_scope_work(source.at("work"));
     const auto bindings = source.find("bindings");
-    result.bindings = std::make_shared<const nlohmann::json>(bindings == source.end() ? nlohmann::json::object() : std::move(*bindings));
-    if (result.role.empty() || !result.work->is_object() || !result.bindings->is_object()) throw std::invalid_argument("invalid scope identity or bindings");
+    result.bindings = read_scope_bindings(bindings == source.end() ? nlohmann::json::object() : *bindings);
+    if (result.role.empty()) throw std::invalid_argument("invalid scope identity or bindings");
 
     // Fixed implementation facts must agree with the observation, never override it.
     for (const auto & [name, value] : result.constants) {
@@ -367,8 +420,8 @@ ScopeInfo read_scope_info(nlohmann::json source) {
     }
     const auto arguments = source.value("arguments", nlohmann::json::object());
     if (!arguments.is_object()) throw std::invalid_argument("scope arguments must be an object");
-    for (const auto & [name, value] : arguments.items()) result.arguments.emplace(name, Expression::read(value));
-    for (const auto & guard : source.value("guards", nlohmann::json::array())) result.guards.push_back(Expression::read(guard));
+    for (const auto & [name, value] : arguments.items()) result.arguments.emplace(name, read_expression(value));
+    for (const auto & guard : source.value("guards", nlohmann::json::array())) result.guards.push_back(read_expression(guard));
     if (source.contains("row_call")) result.row_call = std::make_shared<RowCall>(read_row_call(source.at("row_call")));
     return result;
 
@@ -376,20 +429,20 @@ ScopeInfo read_scope_info(nlohmann::json source) {
 
 nlohmann::json graph_json(const ScopeInfo & record) {
     nlohmann::json arguments_json = nlohmann::json::object();
-    for (const auto & [name, expression] : record.arguments) arguments_json[name] = expression.document();
+    for (const auto & [name, expression] : record.arguments) arguments_json[name] = expression_json(expression);
     auto conditions = nlohmann::json::array();
-    for (const auto & guard : record.guards) conditions.push_back(guard.document());
+    for (const auto & guard : record.guards) conditions.push_back(expression_json(guard));
     nlohmann::json result{
         {         "parent", record.parent ? nlohmann::json(*record.parent) : nlohmann::json(nullptr) },
-        {           "role",                                                       record.role },
-        {           "site",                                                       record.site },
-        { "implementation",                                             record.implementation },
-        {     "parameters",                                                 record.parameters },
-        {      "constants",                                                  record.constants },
-        {      "arguments",                                  std::move(arguments_json) },
-        {           "work",                                                      *record.work },
-        {       "bindings",                                                   *record.bindings },
-        {         "guards",                                      std::move(conditions) }
+        {           "role",                                                              record.role },
+        {           "site",                                                              record.site },
+        { "implementation",                                                    record.implementation },
+        {     "parameters",                                                        record.parameters },
+        {      "constants",                                                         record.constants },
+        {      "arguments",                                                std::move(arguments_json) },
+        {           "work",                                                 graph_json(*record.work) },
+        {       "bindings",                                             graph_json(*record.bindings) },
+        {         "guards",                                                    std::move(conditions) }
     };
     if (record.row_call) result["row_call"] = graph_json(*record.row_call);
     return result;
@@ -464,8 +517,9 @@ std::size_t identity(JsonValue value) {
 
 CoarseGraph read_coarse_graph(JsonValue source) {
     CoarseGraph result;
-    result.environment = std::make_shared<const nlohmann::json>(source.at("environment").materialize());
-    if (!result.environment->is_object()) throw std::invalid_argument("graph environment must be an object");
+    const auto environment = source.at("environment");
+    if (!environment.is_object()) throw std::invalid_argument("graph environment must be an object");
+    result.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ environment.materialize().dump() });
     for (const auto & resource : source.at("resources").array()) result.resources.push_back(read_resource(resource.materialize()));
 
     for (const auto & scope : source.at("scopes").array()) {
@@ -554,7 +608,7 @@ void graph_fields(const CoarseGraph & graph, bool include_environment, const Jso
     });
     if (include_environment) {
         static const Json empty;
-        value("environment", graph.environment ? *graph.environment : empty);
+        value("environment", graph.environment ? parse_json(graph.environment->raw) : empty);
     }
     array("events", graph.events, [](const GraphEvent & event) -> Json {
         return {{ "resource", event.resource }, { "scope", event.scope }};
@@ -782,8 +836,9 @@ NativeAnchor anchor(JsonValue source, const std::vector<NativeSpan> & spans) {
 
 NativeObservation read_native_observation(JsonValue source) {
     NativeObservation result;
-    result.environment = std::make_shared<const Json>(source.at("environment").materialize());
-    if (!result.environment->is_object()) throw std::invalid_argument("observation environment must be an object");
+    const auto environment = source.at("environment");
+    if (!environment.is_object()) throw std::invalid_argument("observation environment must be an object");
+    result.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ environment.materialize().dump() });
 
     for (const auto & resource : source.at("resources").array()) {
         NativeResource observed{ read_resource(resource.materialize({"payload"})), resource.at("observed").boolean(), {} };

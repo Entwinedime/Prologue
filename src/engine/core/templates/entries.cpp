@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -10,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/graph/dependency_order.hpp"
 #include "core/graph/state.hpp"
 
 namespace prologue {
@@ -263,23 +263,8 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source)
     std::vector<std::set<std::size_t>> next(source_.events.size());
     for (const auto & work : source_.work) next[work.start].insert(work.finish);
     for (const auto & edge : source_.edges) next[edge.source].insert(edge.target);
-    std::vector<std::size_t> remaining(next.size());
-    for (const auto & targets : next) {
-        for (const auto target : targets) ++remaining[target];
-    }
-    std::deque<std::size_t> ready;
-    for (std::size_t event = 0; event < remaining.size(); ++event) {
-        if (remaining[event] == 0) ready.push_back(event);
-    }
-    std::size_t position = 0;
-    while (!ready.empty()) {
-        const auto event = ready.front();
-        ready.pop_front();
-        event_order_[event] = position++;
-        for (const auto target : next[event]) {
-            if (--remaining[target] == 0) ready.push_back(target);
-        }
-    }
+    const auto order = dependency_order(next);
+    for (std::size_t position = 0; position < order.size(); ++position) event_order_[order[position]] = position;
 }
 
 CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins) const {

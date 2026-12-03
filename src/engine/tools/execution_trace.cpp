@@ -1,5 +1,7 @@
 #include "tools/execution_trace.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include "core/performance/performance_io.hpp"
 
 #include <algorithm>
@@ -7,8 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "core/contracts/context_values.hpp"
+#include "core/contracts/json_io.hpp"
 #include "core/graph/graph_io.hpp"
+#include "core/serving/resources/changes.hpp"
 #include "core/serving/resources/kv_pool.hpp"
 
 namespace prologue {
@@ -109,70 +112,94 @@ void ExecutionTrace::completed(std::size_t event, std::int64_t time_ns) {
 }
 
 void ExecutionTrace::conditioned(const BoundaryCondition & condition) {
-    nlohmann::json record{
-        { "kind", condition.window ? "boundary_time" : "logical_boundary" },
-        { "event", condition.event }
-    };
-    if (condition.window) {
-        record["begin_ns"] = condition.window->begin_ns;
-        record["end_ns"] = condition.window->end_ns;
+    if (condition.measured_window || condition.source_event) {
+        nlohmann::json record{
+            {  "kind", condition.measured_window ? "boundary_time" : "logical_boundary" },
+            { "event",                                                  condition.event }
+        };
+        if (condition.measured_window) {
+            record["begin_ns"] = condition.measured_window->begin_ns;
+            record["end_ns"] = condition.measured_window->end_ns;
+        }
+        if (condition.source_event) record["source_event"] = *condition.source_event;
+        stream_ << record << '\n';
     }
-    if (condition.source_event) record["source_event"] = *condition.source_event;
-    stream_ << record << '\n';
+    if (condition.derived_window) {
+        stream_ << nlohmann::json{
+            {     "kind",                    "boundary_time" },
+            {    "event",                    condition.event },
+            { "begin_ns", condition.derived_window->begin_ns },
+            {   "end_ns",   condition.derived_window->end_ns }
+        } << '\n';
+    }
 }
 
-void ExecutionTrace::initialized(const nlohmann::json & instances, const nlohmann::json & requests, std::int64_t clock_epoch_ns) {
+void ExecutionTrace::initialized(const CanonicalJson & instances, const CanonicalJson & requests, std::int64_t clock_epoch_ns) {
 
     // Request indices in resource operations resolve through this input order, not through graph event numbers.
     stream_ << nlohmann::json{
-        {      "kind", "resources" },
-        { "instances",   instances },
-        {  "requests",    requests },
-        { "clock_epoch_ns", clock_epoch_ns }
+        {           "kind",               "resources" },
+        {      "instances", parse_json(instances.raw) },
+        {       "requests",  parse_json(requests.raw) },
+        { "clock_epoch_ns",            clock_epoch_ns }
     } << '\n';
 }
 
-void ExecutionTrace::applied(std::string_view group, const nlohmann::json & operation, const nlohmann::json & result, const ResourceChanges & changes,
+void ExecutionTrace::applied(std::string_view group, const CanonicalJson & operation, const CanonicalJson & result, const ResourceChanges & changes,
                              std::int64_t time_ns) {
     stream_ << nlohmann::json{
-        {           "kind",             "resource" },
-        {          "group",                  group },
-        {        "time_ns",                time_ns },
-        {      "operation",              operation },
-        {         "result",                 result },
-        { "returned_pages", changes.returned_pages },
-        { "returned_slots", changes.returned_slots },
-        { "returned_fields", changes.returned_fields },
+        {               "kind",                 "resource" },
+        {              "group",                      group },
+        {            "time_ns",                    time_ns },
+        {          "operation",  parse_json(operation.raw) },
+        {             "result",     parse_json(result.raw) },
+        {     "returned_pages",     changes.returned_pages },
+        {     "returned_slots",     changes.returned_slots },
+        {    "returned_fields",    changes.returned_fields },
         { "capacity_increased", changes.capacity_increased }
     } << '\n';
 }
 
-void ExecutionTrace::condition_used(std::string_view group, std::size_t step, std::string_view operation, const nlohmann::json & source) {
+void ExecutionTrace::condition_used(std::string_view group, std::size_t step, std::string_view operation, const CanonicalJson & source) {
 
     // The observed graph or input read already owns the actual work identity.
     stream_ << nlohmann::json{
-        { "kind", "condition_used" }, { "group", group }, { "step", step }, { "operation", operation },
-        { "source", source }
+        {      "kind",       "condition_used" },
+        {     "group",                  group },
+        {      "step",                   step },
+        { "operation",              operation },
+        {    "source", parse_json(source.raw) }
     } << '\n';
 }
 
-void ExecutionTrace::observed_values(std::string_view group, std::size_t boundary, const nlohmann::json & values, std::int64_t time_ns) {
+void ExecutionTrace::observed_values(std::string_view group, std::size_t boundary, const CanonicalJson & values, std::int64_t time_ns) {
     stream_ << nlohmann::json{
-        { "kind", "action_values" }, { "group", group }, { "boundary", boundary }, { "values", values }, { "time_ns", time_ns }
+        {     "kind",        "action_values" },
+        {    "group",                  group },
+        { "boundary",               boundary },
+        {   "values", parse_json(values.raw) },
+        {  "time_ns",                time_ns }
     } << '\n';
 }
 
-void ExecutionTrace::native_protocol(std::string_view group, const nlohmann::json & record, std::int64_t time_ns) {
+void ExecutionTrace::native_protocol(std::string_view group, const CanonicalJson & record, std::int64_t time_ns) {
     stream_ << nlohmann::json{
-        { "kind", "native_protocol" }, { "group", group }, { "record", record }, { "time_ns", time_ns }
+        {    "kind",      "native_protocol" },
+        {   "group",                  group },
+        {  "record", parse_json(record.raw) },
+        { "time_ns",                time_ns }
     } << '\n';
 }
 
-void ExecutionTrace::queried(std::string_view group, std::size_t boundary, const nlohmann::json & result,
-                                    const nlohmann::json & clocks, std::int64_t time_ns) {
+void ExecutionTrace::queried(std::string_view group, std::size_t boundary, const CanonicalJson & result, const CanonicalJson & clocks, std::int64_t time_ns) {
     stream_ << nlohmann::json{
-        { "kind", "state_query" }, { "group", group }, { "boundary", boundary }, { "result", result }, { "time_ns", time_ns },
-        { "completion_reads", completion_reads_[boundary] }, { "clocks", clocks }
+        {             "kind",               "state_query" },
+        {            "group",                       group },
+        {         "boundary",                    boundary },
+        {           "result",      parse_json(result.raw) },
+        {          "time_ns",                     time_ns },
+        { "completion_reads", completion_reads_[boundary] },
+        {           "clocks",      parse_json(clocks.raw) }
     } << '\n';
     completion_reads_.erase(boundary);
 }
@@ -188,23 +215,27 @@ void ExecutionTrace::completion_read(std::string_view group, std::size_t boundar
     ++completion_reads_[boundary];
 }
 
-void ExecutionTrace::notification_declared(const nlohmann::json & identity, std::size_t event) {
+void ExecutionTrace::notification_declared(const CanonicalJson & identity, std::size_t event) {
     stream_ << nlohmann::json{
-        { "kind", "notification_declared" }, { "identity", identity }, { "event", event }
+        {     "kind",  "notification_declared" },
+        { "identity", parse_json(identity.raw) },
+        {    "event",                    event }
     } << '\n';
 }
 
-void ExecutionTrace::notification_ready(const nlohmann::json & identity, std::size_t event,
-                                       std::span<const std::size_t> prerequisites, std::int64_t time_ns) {
+void ExecutionTrace::notification_ready(const CanonicalJson & identity, std::size_t event, std::span<const std::size_t> prerequisites, std::int64_t time_ns) {
     stream_ << nlohmann::json{
-        { "kind", "notification_ready" }, { "identity", identity }, { "event", event }, { "time_ns", time_ns },
+        { "kind", "notification_ready" },
+        { "identity", parse_json(identity.raw) },
+        { "event", event },
+        { "time_ns", time_ns },
         { "prerequisites", std::vector<std::size_t>(prerequisites.begin(), prerequisites.end()) }
     } << '\n';
 }
 
-void ExecutionTrace::input_read(const nlohmann::json & identity, std::span<const std::size_t> requests, bool in_flow,
-                                std::int64_t time_ns, std::optional<std::int64_t> poll_deadline_ns) {
-    auto observed = identity;
+void ExecutionTrace::input_read(const CanonicalJson & identity, std::span<const std::size_t> requests, bool in_flow, std::int64_t time_ns,
+                                std::optional<std::int64_t> poll_deadline_ns) {
+    auto observed = parse_json(identity.raw);
     ContextValues::encode(observed, [this](const auto & value) { return context_value(value); });
     stream_ << nlohmann::json{
         { "kind", "input_read" }, { "identity", std::move(observed) }, { "time_ns", time_ns }, { "in_flow", in_flow },

@@ -4,28 +4,34 @@
 #include <map>
 #include <string>
 
-#include <nlohmann/json.hpp>
-
-#include "adapters/registry.hpp"
+#include "core/templates/library.hpp"
 
 namespace prologue::sglang {
 
+struct WorkerPlacement {
+    struct Group {
+        std::string channel;
+        std::string role;
+        std::vector<std::int64_t> members;
+    };
+    std::int64_t rank;
+    std::map<std::string, std::string> sites;
+    std::map<std::string, std::map<std::int64_t, std::int64_t>> layers;
+    std::map<std::string, Group> source_groups;
+    std::map<std::string, Group> target_groups;
+};
+
 // Source-authorized relocation changes bindings, never the shared template definitions.
-class WorkerBindings final : public LocalWorkerBindings {
+class WorkerBindings {
 public:
-    WorkerBindings(const TemplateLibrary & library, const nlohmann::json & environment);
-    void bind(TemplateFrame & frame, const std::string & instance, nlohmann::json & work) const override;
-    std::map<std::string, StateBindings> state_inputs(const nlohmann::json & bindings, const nlohmann::json & work) const override;
+    WorkerBindings(const TemplateLibrary & library, WorkerPlacement placement);
+    void bind(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work) const;
+    std::map<std::string, StateBindings> state_inputs(const InvocationBindings & bindings, const ActionRuntimeInputs & work) const;
 
 private:
-    void bind_worker(TemplateFrame & frame, const std::string & instance, const nlohmann::json & work) const;
-    void bind_pool(const std::string & name, const nlohmann::json & source, const nlohmann::json & target);
-
+    void bind_worker(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work) const;
     const TemplateLibrary & library_;
-    const nlohmann::json & source_;
-    const nlohmann::json & target_;
-    std::map<std::string, std::string> sites_;
-    std::map<std::string, std::map<std::int64_t, std::int64_t>> layers_;
+    WorkerPlacement placement_;
     std::map<std::string, std::map<std::string, StateBindings>> states_;
 };
 

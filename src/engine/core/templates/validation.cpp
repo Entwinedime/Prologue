@@ -1,5 +1,4 @@
 #include "core/templates/library.hpp"
-#include "core/graph/graph_io.hpp"
 
 #include <algorithm>
 #include <map>
@@ -8,6 +7,7 @@
 #include <tuple>
 #include <utility>
 
+#include "core/graph/dependency_order.hpp"
 #include "core/templates/selection.hpp"
 
 namespace prologue {
@@ -31,14 +31,20 @@ void reference(const TemplateDefinition & owner, const TemplateReference & endpo
     else if (endpoint.event >= owner.events.size()) throw std::invalid_argument("undefined local template endpoint");
 }
 
-void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const nlohmann::json> members);
+void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const BatchMember> members);
 
-void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std::map<std::string, std::string> & buffers,
-           std::vector<std::size_t> & path, std::vector<const TemplateFrame *> & owners) {
+std::size_t row_port(const TemplateDefinition & body, std::string_view name, Direction direction) {
+    const auto found = std::ranges::find_if(body.ports, [&](const auto & port) { return port.direction == direction && port.name == name; });
+    if (found == body.ports.end() || !found->tensor) throw std::invalid_argument("template row call requires tensor port " + std::string(name));
+    return static_cast<std::size_t>(found - body.ports.begin());
+}
+
+TemplateInterface frame(const TemplateLibrary & library, const TemplateFrame & bindings, std::map<std::string, std::string> & buffers,
+                        std::vector<std::size_t> & path, std::vector<const TemplateFrame *> & owners) {
     owners.push_back(&bindings);
     const auto & definition = *library.definitions.at(bindings.definition);
     variables(bindings.guard, definition.parameters);
-    if (!bindings.bindings.is_object() || bindings.resources.size() != definition.resources.size() || bindings.tensors.size() != definition.ports.size()
+    if (bindings.resources.size() != definition.resources.size() || bindings.tensors.size() != definition.ports.size()
         || bindings.children.size() != definition.children.size() || bindings.constants.size() != definition.fixed.size()
         || bindings.state.kv.size() != definition.kv_accesses.size() || bindings.state.slots.size() != definition.slot_accesses.size())
         throw std::invalid_argument("template frame does not match its definition");
@@ -46,9 +52,8 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
     if (bindings.communication) {
         bindings.communication->validate();
         for (const auto & field : bindings.communication->agreements) {
-            const auto found = std::ranges::find_if(definition.ports, [&](const auto & port) {
-                return port.name == field.port && port.direction == field.direction;
-            });
+            const auto found =
+                std::ranges::find_if(definition.ports, [&](const auto & port) { return port.name == field.port && port.direction == field.direction; });
             if (found == definition.ports.end() || !found->tensor || (found->use != PortUse::Data && found->use != PortUse::Metadata))
                 throw std::invalid_argument("template communication payload agreement requires a tensor port");
         }
@@ -81,11 +86,9 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
             if (!tensor.buffer.empty()) {
                 if (!tensor.external) throw std::invalid_argument("persistent buffer cannot be an invocation-local allocation");
                 const auto [found, inserted] = buffers.emplace(tensor.buffer, tensor.storage);
-                if (!inserted && found->second != tensor.storage)
-                    throw std::invalid_argument("persistent buffer name refers to different template storages");
+                if (!inserted && found->second != tensor.storage) throw std::invalid_argument("persistent buffer name refers to different template storages");
                 for (const auto & [name, storage] : buffers) {
-                    if (storage == tensor.storage && name != tensor.buffer)
-                        throw std::invalid_argument("template storage has conflicting persistent owners");
+                    if (storage == tensor.storage && name != tensor.buffer) throw std::invalid_argument("template storage has conflicting persistent owners");
                 }
             }
             if (tensor.writer) {
@@ -97,25 +100,42 @@ void frame(const TemplateLibrary & library, const TemplateFrame & bindings, std:
             }
         }
     }
+    std::map<std::string, std::pair<std::string, std::set<std::size_t>>> row_writers;
     for (std::size_t child = 0; child < definition.children.size(); ++child) {
         path.push_back(child);
-        frame(library, bindings.children[child], buffers, path, owners);
+        const auto child_interface = frame(library, bindings.children[child], buffers, path, owners);
+        if (const auto & row = definition.children[child].row) {
+            const auto & callee = bindings.children[child];
+            const auto & body = *library.definitions[callee.definition];
+            const auto packed = row_port(definition, row->parent_port, Direction::Output);
+            const auto source = row_port(body, row->source_port, Direction::Input);
+            const auto destination = row_port(body, row->destination_port, Direction::Output);
+            const auto & target = *callee.tensors[destination];
+            const auto & parent_port = definition.ports[packed];
+            const auto & output = body.ports[destination];
+            const auto & storage = callee.tensors[source]->storage;
+            auto & [source_storage, members] = row_writers.try_emplace(row->parent_port, storage, std::set<std::size_t>{}).first->second;
+            if (!parent_port.tensor->packing || parent_port.use != PortUse::Data || output.use != PortUse::Data
+                || output.tensor->dtype != parent_port.tensor->dtype || target.storage != bindings.tensors[packed]->storage || target.writer != path
+                || source_storage != storage || !members.insert(row->member).second)
+                throw std::invalid_argument("invalid template row writer at " + callee.site);
+        }
         path.pop_back();
-        if (library.call_interface(bindings.children[child]) != definition.children[child].contract)
-            throw std::invalid_argument("child implementation differs from the caller interface");
+        if (child_interface != definition.children[child].contract) throw std::invalid_argument("child implementation differs from the caller interface");
     }
+    const auto interface = library.call_interface(bindings);
     owners.pop_back();
     for (const auto & alternative : bindings.alternatives) {
         if (path.empty()) throw std::invalid_argument("root observations belong to action entries");
-        if (library.call_interface(alternative.frame) != library.call_interface(bindings))
+        if (frame(library, alternative.frame, buffers, path, owners) != interface)
             throw std::invalid_argument("measured child changes the caller interface at " + bindings.site);
-        frame(library, alternative.frame, buffers, path, owners);
-        const auto work = alternative.input.work();
-        observed_frame(library, alternative.frame, alternative.input.parameters, admitted_members(work));
+        const auto members = alternative.input.members();
+        observed_frame(library, alternative.frame, alternative.input.parameters, members);
     }
+    return interface;
 }
 
-void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const nlohmann::json> members) {
+void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindings, Parameters parameters, std::span<const BatchMember> members) {
     const auto & definition = *library.definitions[bindings.definition];
     parameters = bindings.bind(definition, std::move(parameters));
     if (bindings.guard.evaluate(parameters) == 0) throw std::invalid_argument("local template guard contradicts its source at " + bindings.site);
@@ -123,6 +143,76 @@ void observed_frame(const TemplateLibrary & library, const TemplateFrame & bindi
         auto bound = definition.children[child].bind(parameters, members);
         observed_frame(library, bindings.children[child], std::move(bound.parameters), bound.members);
     }
+}
+
+// Imports alias caller events, so only a complete root tree has a physical schedule.
+void validate_schedule(const TemplateLibrary & library, std::span<const TemplateFrame * const> lineage, std::span<const std::size_t> path,
+                       std::optional<std::size_t> replacement = {}) {
+    struct Scope {
+        const TemplateFrame * frame;
+        const TemplateDefinition * body;
+        std::size_t parent;
+        std::size_t call;
+        std::size_t first_event = 0;
+        std::size_t first_child = 0;
+    };
+    const auto body = [&](const TemplateFrame & frame) {
+        return library.definitions[&frame == lineage.back() && replacement ? *replacement : frame.definition].get();
+    };
+    std::vector<Scope> scopes{
+        { lineage.front(), body(*lineage.front()), 0, 0 }
+    };
+    std::vector<GraphEvent> events;
+    std::size_t next = 0;
+    for (std::size_t index = 0; index < scopes.size(); ++index) {
+        const auto * current = scopes[index].frame;
+        const auto & definition = *scopes[index].body;
+        scopes[index].first_event = events.size();
+        scopes[index].first_child = scopes.size();
+        for (const auto slot : definition.events) events.push_back({ index, current->resources[slot] });
+        for (std::size_t child = 0; child < definition.children.size(); ++child) {
+            const auto * selected = &current->children[child];
+            if (next < path.size() && current == lineage[next] && child == path[next]) selected = lineage[++next];
+            scopes.push_back({ selected, body(*selected), index, child });
+        }
+    }
+
+    const auto event = [&](std::size_t scope, TemplateReference ref) {
+        for (;;) {
+            const auto & node = scopes[scope];
+            if (ref.imported) {
+                scope = node.parent;
+                ref = scopes[scope].body->children[node.call].imports[ref.event];
+            }
+            else if (ref.child) {
+                scope = node.first_child + *ref.child;
+                ref = scopes[scope].body->exports[ref.event];
+            }
+            else return node.first_event + ref.event;
+        }
+    };
+    std::vector<GraphWork> work;
+    std::vector<GraphEdge> edges;
+    for (std::size_t index = 0; index < scopes.size(); ++index) {
+        const auto & scope = scopes[index];
+        for (const auto & piece : scope.body->work)
+            work.push_back({ index, scope.frame->resources[piece.resource], piece.kind, event(index, piece.start), event(index, piece.finish) });
+        for (const auto & edge : scope.body->edges) edges.push_back({ event(index, edge.source), event(index, edge.target), edge.kind });
+    }
+    prologue::validate_schedule(library.resources, events, work, edges);
+}
+
+void visit_schedules(const TemplateFrame & current, std::vector<const TemplateFrame *> & lineage, std::vector<std::size_t> & path, bool branch,
+                     const auto & visit) {
+    lineage.push_back(&current);
+    visit(branch);
+    for (std::size_t child = 0; child < current.children.size(); ++child) {
+        path.push_back(child);
+        visit_schedules(current.children[child], lineage, path, false, visit);
+        path.pop_back();
+    }
+    lineage.pop_back();
+    for (const auto & alternative : current.alternatives) visit_schedules(alternative.frame, lineage, path, true, visit);
 }
 
 } // namespace
@@ -161,7 +251,7 @@ void TemplateDefinition::validate() const {
         for (const auto & [name, expression] : child.arguments) {
             if (!callee.parameters.contains(name) || callee.fixed.contains(name))
                 throw std::invalid_argument("template call overrides a fixed or unknown parameter");
-            if (child.row) variables(expression, {"context_tokens", "new_tokens"});
+            if (child.row) variables(expression, { "context_tokens", "new_tokens" });
             else variables(expression, definition.parameters);
         }
     }
@@ -186,8 +276,7 @@ void TemplateDefinition::validate() const {
         reference(definition, edge.target);
     }
     for (const auto & access : definition.slot_accesses) {
-        if (access.field.empty() || access.members.empty())
-            throw std::invalid_argument("template slot access has an incomplete binding");
+        if (access.field.empty() || access.members.empty()) throw std::invalid_argument("template slot access has an incomplete binding");
         if (!access.publication.empty() && access.access != StateAccess::Write)
             throw std::invalid_argument("only template slot writes can declare a replicated publication");
         reference(definition, access.start);
@@ -234,30 +323,46 @@ void TemplateDefinition::validate() const {
 }
 
 void TemplateLibrary::validate_observations() const {
-    if (!domain.is_object() || domain.empty() || entries.empty())
+    if (domain.empty() || domain.raw == "{}" || entries.empty())
         throw std::invalid_argument("template library requires an implementation domain and action entries");
 
-    if (!implementations.empty() && (!local_domain.is_object() || local_domain.empty()))
+    if (!implementations.empty() && (local_domain.empty() || local_domain.raw == "{}"))
         throw std::invalid_argument("local implementations require an adapter-declared environment domain");
     for (const auto & local : implementations) {
         const auto & definition = *definitions.at(local.definition);
-        if (!local.contract.is_object() || !definition.children.empty() || !definition.kv_accesses.empty() || !definition.slot_accesses.empty())
+        if (!definition.children.empty() || !definition.kv_accesses.empty() || !definition.slot_accesses.empty())
             throw std::invalid_argument("local implementation must be a closed leaf without request state");
         variables(local.guard, definition.parameters);
     }
 
     for (const auto & entry : entries) {
-        if (entry.action.empty() || !entry.condition.is_object() || entry.frame.definition >= definitions.size()
+        if (entry.action.empty() || entry.condition.empty() || entry.frame.definition >= definitions.size()
             || !definitions[entry.frame.definition]->imports.empty())
             throw std::invalid_argument("template action requires a name, condition and closed definition");
         std::map<std::string, std::string> buffers;
         std::vector<std::size_t> path;
         std::vector<const TemplateFrame *> owners;
         frame(*this, entry.frame, buffers, path, owners);
+        visit_schedules(entry.frame, owners, path, true, [&](bool branch) {
+            if (branch) validate_schedule(*this, owners, path);
+        });
         for (const auto & point : entry.observations) {
-            const auto work = point.work();
-            observed_frame(*this, entry.frame, point.parameters, admitted_members(work));
+            const auto members = point.members();
+            observed_frame(*this, entry.frame, point.parameters, members);
         }
+    }
+}
+
+void TemplateLibrary::validate_replacement_schedules(const std::map<const TemplateFrame *, std::set<std::size_t>> & replacements) const {
+    if (replacements.empty()) return;
+    std::vector<const TemplateFrame *> lineage;
+    std::vector<std::size_t> path;
+    for (const auto & entry : entries) {
+        visit_schedules(entry.frame, lineage, path, false, [&](bool) {
+            const auto found = replacements.find(lineage.back());
+            if (found == replacements.end()) return;
+            for (const auto definition : found->second) validate_schedule(*this, lineage, path, definition);
+        });
     }
 }
 
@@ -269,15 +374,14 @@ void TemplateLibrary::validate() const {
 void TemplateLibrary::validate_selection() const {
     // A published library must select one implementation for its own observations, before any serving run needs it.
     const TemplateSelection selection(*this);
-    std::set<std::tuple<std::string, nlohmann::json, ObservedArguments, nlohmann::json>> checked;
+    std::set<std::tuple<std::string, CanonicalJson, ObservedArguments, std::map<std::string, StateBindings>>> checked;
     for (const auto & entry : entries) {
         selection.validate_branches(entry.frame);
         const auto inputs = entry.frame.state_inputs();
-        auto state = nlohmann::json::object();
-        for (const auto & [name, value] : inputs) state[name] = value.document();
         for (const auto & point : entry.observations) {
-            if (checked.emplace(entry.action, entry.condition, point, state).second)
-                selection.select(entry.action, entry.condition, point.parameters, inputs, point.work());
+            if (checked.emplace(entry.action, entry.condition, point, inputs).second
+                && !selection.select(entry.action, entry.condition, point.parameters, inputs, point.members()))
+                throw std::invalid_argument("template cannot select its source observation at " + entry.frame.site);
         }
     }
 }

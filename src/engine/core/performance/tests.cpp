@@ -1,3 +1,4 @@
+#include "core/graph/graph_io.hpp"
 #include "core/performance/performance_io.hpp"
 
 #include <iostream>
@@ -115,14 +116,49 @@ void serial_composition() {
     require(ledger.work_queries == 2 && ledger.in_support == 4, "serial ledger counts");
 }
 
+void collect_descriptor_gaps() {
+    const CostLibrary library({}, {}, {}, {});
+    const WorkCosts costs(library, "{}", {});
+    GapCollector collector({ 42 });
+    const std::optional<WorkDescriptor> body(WorkDescriptor{
+        { { PrimitiveId::Swiglu, {}, { { "elements", 1 } } }, { PrimitiveId::Swiglu, {}, { { "elements", 2 } } } }
+    });
+    WorkFeatures features;
+    std::size_t captures = 0;
+    const auto record = [&](const StepGap & failure) {
+        collector.record_interval(
+            "{}",
+            R"({"work":[{"kind":"device"}]})",
+            0,
+            WorkKind::Device,
+            features,
+            body,
+            failure,
+            [&] { return CostGapInfo{ failure, "site", "action", "scope", "impl", "stream", WorkKind::Device, 0, {}, 0, features, body }; },
+            [&] {
+                ++captures;
+                return GapInvocationSummary{ "action", { "{}" }, {}, "{}" };
+            });
+    };
+    for (int i = 0; i < 3; ++i) {
+        const auto estimate = costs.evaluate_descriptor(*body, {}, collector.ledger, false, false, record);
+        require(!estimate && estimate.error().step == 0, "collecting all steps preserves first-gap semantics");
+        require(collector.fallback() == 42, "one fallback advances the full interval");
+    }
+    require(collector.unique_count() == 2 && collector.total_hits() == 6 && captures == 2, "repeat hits retain one invocation per key");
+    require(collector.fallback_intervals() == 3 && collector.ledger.in_support == 0, "fallback timing is not a model evaluation");
+    const auto report = gap_report_document(library, collector, {}, false);
+    require(report.at("definitions").size() == 1 && report.at("gaps").size() == 2, "gap report interns shared definitions");
+}
+
 void external_work_kind() {
     CostLibrary::Domain domain;
-    domain.external.emplace(CostLibrary::Domain::ExternalSite{ "local_copy", WorkKind::Transfer }, 0);
-    domain.models.emplace(CostLibrary::Domain::Site{ 0, 0, "", "" }, ModelRef{ 0 });
+    domain.external.emplace(CostLibrary::Domain::ExternalSite{ CanonicalJson{ "local_copy" }, WorkKind::Transfer }, 0);
+    domain.models.emplace(CostLibrary::Domain::Site{ 0, 0, "", {} }, ModelRef{ 0 });
     const CostLibrary library({}, { { { PrimitiveId::ConfigResidual, {} }, ConstantModel{ 12, {} } } }, {}, { { "test", domain } });
     const WorkCosts costs(library, "test", { "interval" });
     WorkFeatures features;
-    features.transport = "local_copy";
+    features.transport = CanonicalJson{ "local_copy" };
     ExtrapolationLedger ledger;
     const ExtrapolationPolicy strict{ ExtrapolationMode::Strict };
     for (const auto kind : { WorkKind::Transfer, WorkKind::Collective, WorkKind::Host }) {
@@ -144,10 +180,10 @@ void physical_geometry() {
         "stream"
     });
     auto & scope = graph.scopes.emplace_back();
-    scope.info.bindings = std::make_shared<const Json>(Json{
+    scope.info.bindings = read_scope_bindings(Json{
         { "local_implementation", { { "backend", "sglang.srt.distributed.device_communicators.npu_communicator.NpuCommunicator" } } }
     });
-    scope.info.work = std::make_shared<const Json>(Json::object());
+    scope.info.work = read_scope_work(Json::object());
     scope.ports.push_back({
         "input.layout",
         Direction::Input,
@@ -170,9 +206,9 @@ void physical_geometry() {
     descriptor = describe_work(graph, 0, context);
     require(descriptor->steps[0].features.at("output_shard_bytes") == 8 * mib, "TP8 64 MiB input makes 8 MiB scatter shard");
     group.operation = "all_to_all";
-    auto bindings = *scope.info.bindings;
+    auto bindings = graph_json(*scope.info.bindings);
     bindings["local_implementation"]["backend"] = "hccl_a2a";
-    scope.info.bindings = std::make_shared<const Json>(std::move(bindings));
+    scope.info.bindings = read_scope_bindings(bindings);
     group.peer_rows = PeerRows{
         { 990, 8, 3, 0, 0, 0, 0, 0 },
         { 990, 9, 6, 0, 0, 0, 0, 0 }
@@ -187,7 +223,7 @@ void physical_geometry() {
     auto copy = std::make_shared<TensorCopy>();
     copy->direction = "device_to_device";
     copy->element_bytes = 2;
-    copy->tensor = { "torch.bfloat16", { Expression::read(32 * mib) } };
+    copy->tensor = { "torch.bfloat16", { Expression(32 * mib) } };
     graph.work.push_back({ 0, 0, WorkKind::Transfer, 1, 2, copy });
     context.attributes.emplace("cache_regime", std::string("cold"));
     descriptor = describe_work(graph, 1, context);
@@ -196,14 +232,52 @@ void physical_geometry() {
     require(recorded["axes"]["transfer.bytes"].is_number_integer(), "copy acquisition retains integral payload bytes");
 }
 
+void external_and_numeric_input() {
+    const auto models = decode_cost_library(Json::parse(R"({
+        "schema_version":2,"domains":[],
+        "shared_models":{"hardware_global":[{
+             "primitive":"swiglu","partition":{"hardware":"test","dtype":"bf16","layout":2},
+             "form":"constant","axis_free":true,"startup_ns":9
+        }],"topology_link":[]}
+    })"));
+    Json points = Json::array();
+    for (const Json & coordinate : { Json(2.0), Json(0x1p63), Json(true) }) {
+        points.push_back({
+            { "steps",
+             { { { "primitive", "swiglu" },
+                  { "features", Json::object() },
+                  { "partition", { { "hardware", "test" }, { "dtype", "bf16" }, { "layout", coordinate } } } } } }
+        });
+    }
+    const auto estimates = evaluate_points(Json::array({ { { "points", points } } }), models, {}, false).at("groups").at(0);
+    require(estimates[0]["status"] == "covered" && estimates[0]["service_ns"] == 9, "integral partition float equals integer");
+    require(estimates[1]["status"] == "unseen_work", "2^63 stays outside the signed integer partition");
+    require(estimates[2]["status"] == "unseen_work", "boolean partition is distinct from numeric partitions");
+
+    const auto contradictory = Json::parse(R"([{
+        "definitions":[{"external":{"operation":"notify"},"work":[{"kind":"transfer"}]}],
+        "points":[[0,0,{"phase":"","axes":{},"transport":{"operation":"different"}}]]
+    }])");
+    try {
+        evaluate_points(contradictory, models, {}, false);
+    }
+    catch (const std::invalid_argument & error) {
+        require(std::string_view(error.what()) == "external cost point transport disagrees with its definition", "external identity diagnostic");
+        return;
+    }
+    throw std::runtime_error("external point accepted contradictory transport");
+}
+
 } // namespace
 
 int main() {
     try {
         forms_and_policy();
         serial_composition();
+        collect_descriptor_gaps();
         external_work_kind();
         physical_geometry();
+        external_and_numeric_input();
     }
     catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
