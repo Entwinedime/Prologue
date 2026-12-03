@@ -1,20 +1,18 @@
 """Score independently modeled predictions against native serving latency."""
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from statistics import mean
-from typing import TYPE_CHECKING, TypeAlias
 
 from prologue.common.capture import CapturedWorkers
 from prologue.common.io import content_id, read_json
-from prologue.host.libraries.release import LibraryRelease, TemplateCatalog
+from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.workspace import file_digest
 from prologue.host.workflow.latency import RequestLatency, percentile95
 from prologue.host.workflow.options import PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import PredictionAdapter, PredictionProcess
 
 from .common import (
     JsonObject,
@@ -24,12 +22,6 @@ from .common import (
     run_prediction,
     write_result,
 )
-
-if TYPE_CHECKING:
-    from prologue.integrations.frameworks.sglang.acquisition.target import SGLangTask
-
-
-PredictionAdapter: TypeAlias = Callable[[JsonObject, TemplateCatalog], "SGLangTask"]
 
 
 @dataclass(frozen=True, slots=True)

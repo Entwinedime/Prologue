@@ -156,7 +156,6 @@ class LibraryRelease:
 
     @classmethod
     def _publish(cls, directory: Path, templates: Callable[[Path], None], costs: Path | None) -> Self:
-
         directory = directory.resolve()
         if directory.exists():
             raise FileExistsError(directory)
@@ -224,7 +223,7 @@ class LibraryRelease:
         }
 
     @cached_property
-    def routed_costs(self) -> tuple[dict, dict[str, dict]]:
+    def routed_costs(self) -> tuple[dict, dict[str, list[dict]]]:
         costs = read_json(self.costs) if self.costs is not None else cost_asset()
         private = {
             group["domain"]["config_id"]: group["models"]

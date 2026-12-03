@@ -16,7 +16,6 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, default=repository / "build/coarse-graph/prologue")
     parser.add_argument("--modeling-image", default="prologue-modeling:ubuntu24.04")
     parser.add_argument("--control-image", default="prologue-control:ubuntu22.04")
-    parser.add_argument("--deployment", type=Path)
     args, remaining = parser.parse_known_args()
 
     source, binary, libraries = (path.resolve() for path in (args.input, args.binary, args.libraries))
@@ -33,11 +32,6 @@ def main() -> int:
               binary: True, output: False, Path("/var/run/docker.sock"): False}
     if libraries.exists():
         mounts[libraries] = True
-    forwarded = list(remaining)
-    if args.deployment is not None:
-        deployment = args.deployment.resolve()
-        mounts[deployment] = True
-        forwarded.extend(("--deployment", str(deployment)))
 
     command = ["docker", "run", "--rm", "--init", "-i", "--runtime", "runc", "--network", "none",
                "--mount", f"type=bind,src={Path(docker).resolve()},dst=/usr/bin/docker,readonly"]
@@ -47,7 +41,7 @@ def main() -> int:
                     "--entrypoint", "python3", args.control_image, "-m", "prologue", "predict", "explore",
                     "--input", str(source), "--libraries", str(libraries), "--output", str(output),
                     "--binary", str(binary), "--modeling-image", args.modeling_image,
-                    "--control-image", args.control_image, *forwarded))
+                    "--control-image", args.control_image, *remaining))
     return subprocess.run(command, check=False).returncode
 
 

@@ -3,9 +3,8 @@
 #include "core/graph/dependency_order.hpp"
 #include "core/templates/selection.hpp"
 
-#include <array>
-
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iterator>
 #include <ranges>

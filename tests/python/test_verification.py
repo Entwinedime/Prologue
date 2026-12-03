@@ -1,5 +1,6 @@
 """Fast tests of the verification algorithms and isolation contracts."""
 
+import json
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -8,24 +9,52 @@ from unittest import TestCase
 from prologue.common.io import write_json
 from prologue.common.timing import DeviceCalibration
 from prologue.host.libraries.release import LibraryRelease
+from prologue.verification.autonomous import PredictionSeal, compare_request_metrics
+from prologue.verification.case import NativeCase, NativeRank
+from prologue.verification.causal import CausalIndex, Relation, TimingUnavailable, realize_clocks
+from prologue.verification.common import FindingLedger, JsonObject, ReferenceRecording, VerificationStatus
+from prologue.verification.contents import (
+    ActionBoundaries,
+    ActionIdentity,
+    GraphContents,
+    RankedBoundaries,
+    compare_boundary_order,
+)
+from prologue.verification.structure import compare_structure
 
-from .autonomous import PredictionSeal, compare_request_metrics
-from .causal import CausalIndex, ContextValues, Relation, TimingUnavailable, realize_clocks
-from .common import FindingLedger, JsonObject, ReferenceRecording, VerificationStatus
-from .contents import ActionBoundaries, GraphContents, RankedBoundaries, compare_boundary_order
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def graph(storage: int, version: int) -> JsonObject:
-    tensor = {"storage": storage, "version": version, "dtype": "int32", "shape": [2],
-              "writer": 0, "allocation": 0, "buffer": {}}
+    tensor = {
+        "storage": storage,
+        "version": version,
+        "dtype": "int32",
+        "shape": [2],
+        "writer": 0,
+        "allocation": 0,
+        "buffer": {},
+    }
     ports = [
         {"name": "call.enter", "direction": "input", "event": 0, "use": "control", "relation": "control"},
         {"name": "data", "direction": "output", "event": 2, "use": "data", "relation": "data", "tensor": tensor},
         {"name": "call.return", "direction": "output", "event": 3, "use": "control", "relation": "control"},
     ]
+
     return {
-        "scopes": [{"parent": None, "role": "segment", "site": "scheduler", "implementation": "scheduler",
-                    "parameters": {}, "ports": ports, "bindings": {}, "kv_accesses": [], "slot_accesses": []}],
+        "scopes": [
+            {
+                "parent": None,
+                "role": "segment",
+                "site": "scheduler",
+                "implementation": "scheduler",
+                "parameters": {},
+                "ports": ports,
+                "bindings": {},
+                "kv_accesses": [],
+                "slot_accesses": [],
+            }
+        ],
         "resources": [{"kind": "thread", "role": "control", "rank": 0, "serial": True}],
         "events": [{"scope": 0, "resource": 0} for _ in range(4)],
         "work": [{"scope": 0, "kind": "host", "resource": 0, "start": 1, "finish": 2}],
@@ -35,13 +64,17 @@ def graph(storage: int, version: int) -> JsonObject:
 
 class CausalityTests(TestCase):
     def test_unmeasured_boundary_propagates_causality(self) -> None:
-        sample = DeviceCalibration([
-            {"device": 0, "counter": 0, "begin_raw_ns": 10, "end_raw_ns": 20},
-            {"device": 0, "counter": 10, "begin_raw_ns": 110, "end_raw_ns": 120},
-        ])
-        native = {"events": [{"resource": 0}, {"resource": 1}, {"resource": 1}, {"resource": 0}],
-                  "resources": [{"kind": "thread"}, {"kind": "stream"}],
-                  "evidence": {"events": [{"time_ns": t} for t in (66, None, 65, 69)]}}
+        sample = DeviceCalibration(
+            [
+                {"device": 0, "counter": 0, "begin_raw_ns": 10, "end_raw_ns": 20},
+                {"device": 0, "counter": 10, "begin_raw_ns": 110, "end_raw_ns": 120},
+            ]
+        )
+        native = {
+            "events": [{"resource": 0}, {"resource": 1}, {"resource": 1}, {"resource": 0}],
+            "resources": [{"kind": "thread"}, {"kind": "stream"}],
+            "evidence": {"events": [{"time_ns": t} for t in (66, None, 65, 69)]},
+        }
         joint = CausalIndex()
         points = [(0, i) for i in range(4)]
         joint.add_events(points)
@@ -73,7 +106,7 @@ class CausalityTests(TestCase):
         self.assertTrue(view.reaches(0, 2))
         boundaries = RankedBoundaries({"enter": 0, "data": 2, "leave": 3}, [], {})
         ledger = FindingLedger()
-        compare_boundary_order(actual, predicted, [({}, boundaries, boundaries)], ContextValues(), ledger)
+        compare_boundary_order(actual, predicted, [({}, boundaries, boundaries)], ledger)
         self.assertEqual(ledger.counts, {"missing_order": 1})
         self.assertEqual(ledger.examples()[0]["witness"]["first_edges"][0]["relations"], ["data"])
 
@@ -92,18 +125,74 @@ class CausalityTests(TestCase):
         expected = GraphContents(native).snapshot(0, "serving/0")
         self.assertEqual(expected, GraphContents(predicted).snapshot(0, "serving/0"))
         predicted["scopes"][0]["ports"][1]["tensor"]["shape"] = [3]
-        difference, = GraphContents.differences(expected, GraphContents(predicted).snapshot(0, "serving/0"))
+        (difference,) = GraphContents.differences(expected, GraphContents(predicted).snapshot(0, "serving/0"))
         self.assertEqual(difference[0], "ports")
+
+    def test_truncated_trace_distinguishes_pending_and_wrong_action_values(self) -> None:
+        native = graph(101, 4)
+        native["scopes"][0]["work"] = {}
+        observed = CausalIndex.observed(native)
+        contents = GraphContents(native)
+        identity = ActionIdentity.record(native["scopes"][0], "serving/0")
+
+        case = NativeCase.__new__(NativeCase)
+        case.groups = {0: "serving/0"}
+        case.sources = {0: NativeRank(contents, {0: identity}, observed)}
+        case.joint_graph = CausalIndex.joined({0: observed}, ())
+        case.native_outputs = {("serving/0", 0): {"progress": [], "publication": [{"id": "r0", "generated_tokens": 1}]}}
+        case.native_queries = {}
+        case.ingress_rounds = {}
+
+        base_rows = [
+            {"kind": "resources", "requests": [{"id": "r0"}]},
+            {"kind": "condition_used", "operation": "action", "group": "serving/0", "source": {"scope": 0}},
+            {"kind": "graph", "graph": native, "event_ids": [0, 1, 2, 3]},
+            {"kind": "edge", "source": 0, "target": 1, "relation": "control"},
+            {"kind": "edge", "source": 1, "target": 2, "relation": "order"},
+            {"kind": "edge", "source": 2, "target": 3, "relation": "order"},
+            *({"kind": "completion", "event": event} for event in range(4)),
+        ]
+        wrong_value = {
+            "kind": "action_values",
+            "group": "serving/0",
+            "boundary": 3,
+            "values": {"outputs": [{"request": 0, "generated_tokens": 2, "emits_output": True, "finished": False}]},
+        }
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index, (rows, status, has_mismatch) in enumerate(
+                (
+                    (base_rows, VerificationStatus.INCOMPLETE, False),
+                    ([*base_rows, {"kind": "end"}], VerificationStatus.DIFFERENCES, True),
+                    ([*base_rows, wrong_value], VerificationStatus.DIFFERENCES, True),
+                )
+            ):
+                trace_path = root / f"execution-{index}.jsonl"
+                trace_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                report = compare_structure(case, trace_path, root / f"out-{index}")
+                self.assertEqual(report["status"], status)
+                self.assertEqual("action_results" in report["counts"], has_mismatch)
 
 
 class AutonomousTests(TestCase):
     def test_request_accuracy_excludes_zero_denominators_and_single_tokens(self) -> None:
-        reference = {"p95_ttft_ns": 40, "tokens_per_second": 5, "requests": [
-            {"id": "single", "ttft_ns": 0, "tpot_ns": None}, {"id": "long", "ttft_ns": 40, "tpot_ns": 10},
-        ]}
-        predicted = {"p95_ttft_ns": 50, "tokens_per_second": 8, "requests": [
-            {"id": "single", "ttft_ns": 2, "tpot_ns": None}, {"id": "long", "ttft_ns": 50, "tpot_ns": 12},
-        ]}
+        reference = {
+            "p95_ttft_ns": 40,
+            "tokens_per_second": 5,
+            "requests": [
+                {"id": "single", "ttft_ns": 0, "tpot_ns": None},
+                {"id": "long", "ttft_ns": 40, "tpot_ns": 10},
+            ],
+        }
+        predicted = {
+            "p95_ttft_ns": 50,
+            "tokens_per_second": 8,
+            "requests": [
+                {"id": "single", "ttft_ns": 2, "tpot_ns": None},
+                {"id": "long", "ttft_ns": 50, "tpot_ns": 12},
+            ],
+        }
         report = compare_request_metrics(reference, predicted)
         self.assertEqual(report["accuracy"]["ttft_ns"]["mape_percent"], 25)
         self.assertEqual(report["accuracy"]["ttft_ns"]["zero_denominators"], 1)
@@ -135,8 +224,14 @@ class AutonomousTests(TestCase):
         recording = ReferenceRecording.__new__(ReferenceRecording)
         recording.attempt_id = "held-out"
         model = {"primitive_training": [{"provenance": {"native_recording": "training"}}]}
-        asset = {"schema_version": 2, "primitive_sources": ["sample"], "sources": [], "sample_recordings": [],
-                 "shared_models": {"hardware_global": [model], "topology_link": []}, "domains": [{"models": [model]}]}
+        asset = {
+            "schema_version": 2,
+            "primitive_sources": ["sample"],
+            "sources": [],
+            "sample_recordings": [],
+            "shared_models": {"hardware_global": [model], "topology_link": []},
+            "domains": [{"models": [model]}],
+        }
 
         with TemporaryDirectory() as temporary:
             costs = Path(temporary) / "costs.json"
@@ -154,7 +249,7 @@ class AutonomousTests(TestCase):
 
 class ExampleTests(TestCase):
     def test_azure_converter_preserves_nanoseconds(self) -> None:
-        convert = run_path("example/coarse_graph/azure_workload.py")["convert"]
+        convert = run_path(str(ROOT / "example/coarse_graph/azure_workload.py"))["convert"]
         with TemporaryDirectory() as temporary:
             trace = Path(temporary) / "trace.csv"
             trace.write_text(

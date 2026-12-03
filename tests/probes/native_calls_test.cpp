@@ -4,8 +4,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -18,6 +20,16 @@ namespace {
 void require(bool value, const char * message) {
     if (!value) throw std::runtime_error(message);
 }
+
+struct TempDir {
+    std::filesystem::path path;
+
+    explicit TempDir(std::filesystem::path target) : path(std::move(target)) { std::filesystem::create_directories(path); }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
 
 void allocate() {
     halSqCqInputInfo input{};
@@ -37,11 +49,10 @@ void send() {
     require(halSqTaskSend(1, &input) == DRV_ERROR_NONE, "fake SQ submission failed");
 }
 
-} // namespace
-
-int main() {
-    constexpr char variable[] = "PROLOGUE_NATIVE_RUNTIME_DIR";
-    const auto directory = std::filesystem::temp_directory_path() / ("native-calls-" + std::to_string(getpid()));
+void run() {
+    constexpr auto variable = "PROLOGUE_NATIVE_RUNTIME_DIR";
+    const TempDir temp(std::filesystem::temp_directory_path() / ("native-calls-" + std::to_string(getpid())));
+    const auto & directory = temp.path;
     const auto lightweight = directory / "lightweight";
     std::filesystem::create_directories(lightweight);
     require(unsetenv(variable) == 0, "cannot clear directory");
@@ -87,5 +98,17 @@ int main() {
     allocate();
     send();
     require(std::filesystem::is_empty(lightweight), "explicit Off must suppress later lifecycle discovery");
-    std::filesystem::remove_all(directory);
+}
+
+} // namespace
+
+int main() {
+    try {
+        run();
+        return 0;
+    }
+    catch (const std::exception & error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

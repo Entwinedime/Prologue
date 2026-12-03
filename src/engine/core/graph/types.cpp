@@ -1,11 +1,10 @@
 #include "core/graph/types.hpp"
 
-#include <tuple>
-
 #include <algorithm>
 #include <array>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace prologue {
@@ -115,12 +114,6 @@ ScopeInfo::ScopeInfo(std::optional<std::size_t> parent_id, std::string scope_rol
       bindings(std::move(native_bindings)),
       guards(std::move(scope_guards)),
       row_call(std::move(row)) {}
-
-bool ScopeInfo::admits_row_of(const ScopeInfo & source, std::size_t member, std::string_view request) const {
-    const auto members = work->admitted_members();
-    const auto source_members = source.work->admitted_members();
-    return members.size() == 1 && member < source_members.size() && members.front() == source_members[member] && members.front().id == request;
-}
 
 void TensorObservation::bind_rows(const std::shared_ptr<const RowPacking> & rule, std::span<const BatchMember> members, const Parameters & parameters) {
     packing = std::make_shared<const PackedRows>(rule, rule->bind(members, parameters, shape));

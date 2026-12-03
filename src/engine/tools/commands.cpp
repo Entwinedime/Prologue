@@ -190,7 +190,7 @@ Result join_observation(const Arguments & args) {
     auto worker = read_template_library(JsonFile(args.files[0]).root());
     const auto joined = worker.join_observation(read_template_library(JsonFile(args.files[1]).root()));
     if (!joined)
-        throw TemplateGap({
+        return std::unexpected(Json{
             {   "status", "unbound_evidence_resource" },
             { "resource",  graph_json(joined.error()) }
         });

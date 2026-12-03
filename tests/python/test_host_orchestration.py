@@ -28,6 +28,7 @@ from prologue.host.performance.solver import fit_service, measurements
 from prologue.host.workflow.exploration import ExplorationTask
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
+from prologue.integrations.frameworks.sglang.acquisition.contracts import LocalCut, LocalRule, SGLangPlacement
 from prologue.integrations.frameworks.sglang.acquisition.primitive_recipes import LocalPrimitive
 from prologue.integrations.frameworks.sglang.observation import primitives
 from prologue.verification.common import ReferenceRecording, VerificationStatus
@@ -134,6 +135,7 @@ class PrimitiveInversionTests(unittest.TestCase):
             primitives.rope(dtype, "fused_qk_norm", 2, 1, 4, 3),
             primitives.kv_cache_write(dtype, 16, 16, 3),
         )
+
         members = (primitives.AttentionMember(4, 1), primitives.AttentionMember(9, 1))
         attention = primitives.PagedAttentionProbePoint(members, "decode", "fa3", 16, (2, 1, 4))
         invocation = {"members": [{"context_tokens": m.context_tokens, "new_tokens": m.query_tokens} for m in members]}
@@ -145,6 +147,7 @@ class PrimitiveInversionTests(unittest.TestCase):
             )
             for step in model_steps
         ]
+
         rows.extend(
             [
                 *[query(*point) for point in primitive_points(128)],
@@ -163,6 +166,11 @@ class PrimitiveInversionTests(unittest.TestCase):
                     },
                     {"payload_bytes": 128},
                 ),
+            ]
+        )
+
+        rows.extend(
+            [
                 query(
                     "paged_attention",
                     HARDWARE | attention.partition | {"config_id": "test", "timing_basis": "fa3_api_envelope"},
@@ -197,6 +205,50 @@ class PrimitiveInversionTests(unittest.TestCase):
         self.assertEqual(len(rows), 15)
         with self.assertRaisesRegex(EvidenceGap, "unbound_primitive_geometry"):
             LocalPrimitive.point(query("ep_alltoall", {}, {"remote_total_rows": 128}))
+
+    def test_qk_norm_inverts_implicit_head_dim(self) -> None:
+        step = primitives.rmsnorm("float16", 4, 1e-6, 3, residual=False)
+        model = {k: v for k, v in DOMAIN["implementation"]["model"].items() if k != "head_dim"}
+        domain = {**DOMAIN, "implementation": {**DOMAIN["implementation"], "model": model}}
+        row = query(
+            "rmsnorm",
+            HARDWARE | step["partition"],
+            {key: primitives.evaluate(value, {}) for key, value in step["features"].items()},
+            domain=domain,
+        )
+        self.assertEqual(LocalPrimitive.point(row).geometry, {"m": 3, "hidden": 4})
+
+    def test_cross_config_physical_primitive_placement_and_fallback_guard(self) -> None:
+        deployment = {"acquisition_mode": "full", "physical_devices": [0, 1]}
+        domain = DOMAIN | {
+            "parallel": {**DOMAIN["parallel"], "rank": 0},
+            "worker_roles": {str(r): {} for r in range(4)},
+        }
+        SGLangPlacement.check_local_placement(
+            query("dense_gemm", {**HARDWARE, "dtype": "float16", "layout": "dense_nd"}, {"m": 4}, domain=domain),
+            deployment,
+        )
+        two_peer = query("hccl_allreduce", PEER, {"rank_input_bytes": 128}, kind="collective", domain=domain)
+        two_peer["features"]["transport"] = {"required": [0, 1], "members": [0, 1]}
+        SGLangPlacement.check_local_placement(two_peer, deployment)
+
+        with self.assertRaises(EvidenceGap) as residual_gap:
+            SGLangPlacement.check_local_placement(query("config_residual", {}, {}, domain=domain), deployment)
+        self.assertEqual(residual_gap.exception.report["status"], "missing_physical_workers")
+
+        four_peer = query("hccl_allreduce", PEER, {"rank_input_bytes": 128}, kind="collective", domain=domain)
+        four_peer["features"]["transport"] = {"required": [0, 1, 2, 3], "members": [0, 1, 2, 3]}
+        with self.assertRaises(EvidenceGap) as peer_gap:
+            SGLangPlacement.check_local_placement(four_peer, deployment)
+        self.assertEqual(peer_gap.exception.report["status"], "missing_physical_peers")
+
+        for fallback in (
+            lambda: LocalCut.workers({"model": {"path": "m"}, "batch": {}}, deployment, 4),
+            lambda: LocalRule.physical_card(domain, deployment),
+        ):
+            with self.assertRaises(EvidenceGap) as caught:
+                fallback()
+            self.assertEqual(caught.exception.report["status"], "missing_physical_workers")
 
     def test_qualification_preserves_native_recording(self) -> None:
         with TemporaryDirectory() as temp:
@@ -299,6 +351,7 @@ class LibraryStoreAndIncrementTests(unittest.TestCase):
                     return False
 
                 def apply(self, candidate: Path, receipts: dict) -> None:
+                    write_json(candidate / "performance/primitive-samples/0.json", {"schema_version": 2, "records": []})
                     costs = cost_asset()
                     costs["shared_models"]["hardware_global"] = [
                         {
@@ -307,6 +360,9 @@ class LibraryStoreAndIncrementTests(unittest.TestCase):
                             "form": "constant",
                             "startup_ns": 21,
                             "axis_free": True,
+                            "primitive_training": [
+                                {"source": "primitive-samples/0.json", "provenance": {"native_recording": "imported-0"}}
+                            ],
                         }
                     ]
                     write_json(candidate / "performance/costs.json", costs)
@@ -331,7 +387,8 @@ class LibraryStoreAndIncrementTests(unittest.TestCase):
             after = read_json(third.costs)
             self.assertEqual(len(after["shared_models"]["hardware_global"]), 2)
             self.assertEqual(len(after["domains"]), 2)
-            self.assertEqual(len(after["primitive_sources"]), 2)
+            self.assertEqual(len(after["primitive_sources"]), 3)
+            self.assertIn("primitive-samples/0.json", after["primitive_sources"])
             model = after["domains"][0]["models"][0]
             self.assertEqual(len(model["primitive_training"]), 2)
             self.assertTrue(all(row["source"].startswith("primitive-samples/") for row in model["primitive_training"]))
@@ -500,6 +557,18 @@ class HostCliAndWorkflowTests(unittest.TestCase):
                     main([*path, "--help"])
                 self.assertEqual(raised.exception.code, 0)
 
+            explore = [
+                "predict",
+                "explore",
+                "--input",
+                "/nonexistent.json",
+                "--libraries",
+                "/tmp/l",
+                "--binary",
+                "/tmp/b",
+                "--timeout",
+                "1",
+            ]
             for arguments in (
                 ["--framework", "sglang"],
                 ["--platform", "ascend"],
@@ -509,6 +578,8 @@ class HostCliAndWorkflowTests(unittest.TestCase):
                 ["cost", "fit", "--output", "costs", "--transport-samples", "s"],
                 ["library", "publish", "--libraries", "lib", "--from-collection", "p"],
                 ["verify", "fixed-graph"],
+                [*explore, "--card-budget-seconds", "1"],
+                [*explore, "--deployment", "/tmp/d"],
             ):
                 with self.assertRaises(SystemExit) as raised:
                     main(arguments)
@@ -531,6 +602,7 @@ class HostCliAndWorkflowTests(unittest.TestCase):
                 topology_context=root,
             )
             process = PredictionProcess(args, release, {}, StubTask)
+
             for batch in (False, True):
                 _, operands, _ = process.core_arguments(root, root, batch)
                 index = operands.index("--collect-gaps")
@@ -547,6 +619,7 @@ class HostCliAndWorkflowTests(unittest.TestCase):
                         "/inputs/topology.json",
                     ],
                 )
+
             for changes in (
                 {"execution_trace": True},
                 {"execution_inputs": root},

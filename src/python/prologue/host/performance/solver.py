@@ -281,6 +281,7 @@ def _select_split(points: list[Point], axes: tuple[str, ...], regime: str, basel
     best_loss = 0.9 * _loss(baseline, points)
     for index in range(2, len(coordinates) - 1):
         cut = coordinates[index - 1]
+
         # Preserve each proposed regime's boundary anchors while testing its interior.
         interior = coordinates[1 : index - 1] + coordinates[index + 1 : -1]
         folds = [_hold(points, regime, interior[start::2]) for start in range(min(2, len(interior)))]

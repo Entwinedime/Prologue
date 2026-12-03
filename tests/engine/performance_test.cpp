@@ -1,21 +1,17 @@
+#include "core/graph/graph.hpp"
 #include "core/graph/graph_io.hpp"
 #include "core/performance/performance_io.hpp"
+#include "test_support.hpp"
 
-#include <iostream>
 #include <limits>
-#include <stdexcept>
 #include <string>
-
-#include "core/graph/graph.hpp"
 
 namespace {
 
 using namespace prologue;
 using Json = nlohmann::json;
-
-void require(bool condition, std::string_view message) {
-    if (!condition) throw std::runtime_error(std::string(message));
-}
+using test::expect_throw;
+using test::require;
 
 void forms_and_policy() {
     FeatureVector axes;
@@ -141,6 +137,7 @@ void collect_descriptor_gaps() {
                 return GapInvocationSummary{ "action", { "{}" }, {}, "{}" };
             });
     };
+
     for (int i = 0; i < 3; ++i) {
         const auto estimate = costs.evaluate_descriptor(*body, {}, collector.ledger, false, false, record);
         require(!estimate && estimate.error().step == 0, "collecting all steps preserves first-gap semantics");
@@ -198,6 +195,7 @@ void physical_geometry() {
         0,
         TensorObservation{ "x", "x", 0, "torch.bfloat16", { 32 * mib }, std::vector<Expression>{} }
     });
+
     auto & group = scope.communication.emplace();
     group.members = { 0, 1, 2, 3, 4, 5, 6, 7 };
     group.rank = 0;
@@ -331,13 +329,7 @@ void native_p2p() {
     require(step.features.at("payload_bytes") == 64 && std::get<std::string>(step.partition[1]) == "fallback", "receive reads its output and fallback link");
 
     port.tensor->shape = { std::numeric_limits<std::int64_t>::max(), 4 };
-    try {
-        static_cast<void>(describe_work(graph, 0, context));
-    }
-    catch (const std::overflow_error &) {
-        return;
-    }
-    throw std::runtime_error("oversized P2P payload accepted");
+    expect_throw<std::overflow_error>([&] { return describe_work(graph, 0, context); });
 }
 
 void native_all_to_all() {
@@ -361,6 +353,7 @@ void native_all_to_all() {
         0,
         TensorObservation{ "x", "x", 0, "torch.bfloat16", { 19, 128 }, {} }
     });
+
     graph.work.emplace_back(GraphWork{ 0, 0, WorkKind::Collective, 0, 1 });
     const DomainContext context{ { { "hardware", std::string("test") } }, { { { 0, 1 }, "same_numa" } } };
     const auto descriptor = describe_work(graph, 0, context).value();
@@ -396,19 +389,12 @@ void external_and_numeric_input() {
         "definitions":[{"external":{"operation":"notify"},"work":[{"kind":"transfer"}]}],
         "points":[[0,0,{"phase":"","axes":{},"transport":{"operation":"different"}}]]
     }])");
-    try {
-        evaluate_points(contradictory, models, {}, false);
-    }
-    catch (const std::invalid_argument & error) {
-        require(std::string_view(error.what()) == "external cost point transport disagrees with its definition", "external identity diagnostic");
-        return;
-    }
-    throw std::runtime_error("external point accepted contradictory transport");
+    expect_throw([&] { return evaluate_points(contradictory, models, {}, false); }, "external cost point transport disagrees with its definition");
 }
 } // namespace
 
 int main() {
-    try {
+    return test::run_tests([] {
         forms_and_policy();
         serial_composition();
         collect_descriptor_gaps();
@@ -418,9 +404,5 @@ int main() {
         native_p2p();
         native_all_to_all();
         external_and_numeric_input();
-    }
-    catch (const std::exception & error) {
-        std::cerr << error.what() << '\n';
-        return 1;
-    }
+    });
 }

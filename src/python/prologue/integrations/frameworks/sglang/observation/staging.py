@@ -11,7 +11,7 @@ from inspect import Signature
 from itertools import chain
 from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import torch
 import torch.distributed as distributed
@@ -160,10 +160,10 @@ class ShardTransport:
         self.device = Path(directory) / ".shard-device.lock"
         self.auxiliary = auxiliary
         self.record = record
-        self.lease = None
+        self.lease: TextIO | None = None
         self.local_only = False
 
-    def acquire(self, handle: int) -> None:
+    def acquire(self, handle: TextIO) -> None:
         with self.auxiliary():
             fcntl.flock(handle, fcntl.LOCK_EX)
         self.lease = handle
@@ -179,7 +179,7 @@ class ShardTransport:
     def compute(self, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if self.lease is not None:
             return original(*args, **kwargs)
-        with self.device.open("a") as handle:
+        with self.device.open("a", encoding="utf-8") as handle:
             self.acquire(handle)
             try:
                 return original(*args, **kwargs)
@@ -292,7 +292,6 @@ class ShardTransport:
             HookTable.replace("deep_ep.Buffer.__init__", self.expert_buffer)
 
     def install(self, description: JsonObject) -> None:
-
         self.install_collectives(description["ep_size"])
         weights = ShardWeights(Path(description["instance_directory"]), description["worker_count"], self.auxiliary)
         HookTable.around(SYMBOLS.model_runner_init_torch_distributed, weights.measure)

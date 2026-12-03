@@ -399,7 +399,7 @@ class NativeCommunications:
 
     @staticmethod
     def bind_reduction(
-        call: CapturedCall, parameters: dict[str, int], source: JsonObject, implementation: JsonObject,
+        call: CapturedCall, parameters: dict[str, int], source: JsonObject, implementation: JsonObject | None,
         parent_shape: list[ShapeRule],
     ) -> None:
         call.record["parameters"] = parameters
@@ -459,7 +459,6 @@ class NativeCommunications:
         role: str = "communication", parameters: dict[str, int] | None = None,
         arguments: dict[str, ShapeRule] | None = None,
     ) -> Iterator[CapturedCall]:
-
         owner = self.observation
         root = owner.capture.current.get()
         while owner.capture.scopes[root]["parent"] not in (None, 0):

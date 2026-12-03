@@ -240,7 +240,7 @@ class LocalSchedulerBatch(LocalRule):
     compiler_gap = "missing_template_compiler"
     conditions = ("worker", "batch_operands")
 
-    def calibration_cuts(self, job: JsonObject, sequence_capacity: int) -> dict[str, JsonObject]:
+    def calibration_cuts(self, job: JsonObject, sequence_capacity: int | None) -> dict[str, JsonObject]:
         batch = job["batch"]
         rows = batch["requests"]
         config = job["configuration"]

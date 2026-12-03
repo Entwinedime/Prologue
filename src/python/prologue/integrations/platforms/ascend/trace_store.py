@@ -28,13 +28,16 @@ class DeviceTaskIntervals:
         uri = f"{database.resolve().as_uri()}?mode=ro&immutable=1"
 
         # Keep only native timing coordinates. The merged SDK trace still owns task attribution.
-        with closing(sqlite3.connect(uri, uri=True)) as source, (output / cls.filename).open("w", newline="") as file:
+        with (
+            closing(sqlite3.connect(uri, uri=True)) as source,
+            (output / cls.filename).open("w", encoding="utf-8", newline="") as file,
+        ):
             tasks = source.execute("SELECT streamId, taskId, contextId, startNs, endNs FROM TASK")
             csv.writer(file).writerows(tasks)
 
     def __init__(self, directory: Path) -> None:
         self.ends: dict[tuple[int, int, int, int], int] = {}
-        with (directory / self.filename).open(newline="") as file:
+        with (directory / self.filename).open(encoding="utf-8", newline="") as file:
             for row in csv.reader(file):
                 stream, task, context, begin, end = map(int, row)
                 identity = stream, task, context, begin

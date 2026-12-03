@@ -394,19 +394,6 @@ class CostRequirements:
             ),
         }
 
-    @staticmethod
-    def reported_reasons(report: Wire) -> dict[WorkPoint, str]:
-        reasons = {}
-        for group in report["uncovered"]:
-            domain = cost_identity(group["domain"])
-            definitions = [cost_identity(definition) for definition in group["definitions"]]
-            for work in group["work"]:
-                identity = definitions[work["definition"]]
-                for row in work["points"]:
-                    point = WorkPoint.at(domain, identity, work["interval"], {**row, "phase": work["phase"]})
-                    reasons[point] = row["reason"]
-        return reasons
-
 
 class MeasuredWork:
     """Qualify an interval by direct observation, or by a fitted physical peer operand."""
@@ -419,13 +406,16 @@ class MeasuredWork:
             else set(CostRequirements().samples("probe", table, basis="native_measurement"))
         )
 
-    def uncovered(self, queries: Iterable[Wire], model: ModelRunner, directory: Path) -> dict[int, str]:
+    def uncovered(
+        self, queries: Iterable[Wire], model: ModelRunner | None = None, directory: Path | None = None
+    ) -> dict[int, str]:
         demand = CostRequirements()
         points = [demand.gap("query", query) for query in queries]
         if self.exact is not None:
             return {i: "requested_work_interval_was_not_measured" for i, p in enumerate(points) if p not in self.exact}
 
         # A staged collective and its physical sample can use different local graph definitions.
+        assert model is not None and directory is not None
         costs = FittedCosts({"physical": self.table}, []).document()
         _, missing, _ = demand.check(model, costs, directory)
         return {i: missing[p] for i, p in enumerate(points) if p in missing}

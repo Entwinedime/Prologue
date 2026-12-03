@@ -56,7 +56,6 @@ nlohmann::json graph_json(const Resource & record);
 TensorRule read_tensor_rule(const nlohmann::json & source);
 nlohmann::json graph_json(const TensorRule & record, const std::map<std::string, Expression> & arguments = {});
 std::shared_ptr<const TensorCopy> read_tensor_copy(const nlohmann::json & work);
-
 nlohmann::json graph_json(const TensorCopy & record);
 TensorObservation read_tensor_observation(const nlohmann::json & source, const ScopeInfo & scope);
 nlohmann::json graph_json(const TensorObservation & record);

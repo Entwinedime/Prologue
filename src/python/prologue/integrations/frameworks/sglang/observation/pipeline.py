@@ -251,7 +251,6 @@ class TensorTransfers:
         return TransferWork(self, result, producer, direction, work["context"])
 
     def install(self) -> None:
-
         for name in ("isend", "irecv"):
             HookTable.around(
                 f"torch.distributed.{name}", partial(self.invoke, inspect.signature(getattr(distributed, name))),

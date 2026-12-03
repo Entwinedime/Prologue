@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
 
 class BatchTensors:
-
     @staticmethod
     def boundaries(batch: Any) -> dict[str, tuple[Any, list[str]]]:
         # Capture and control publish the same batch ABI; native scratch tensors stay inside the call.

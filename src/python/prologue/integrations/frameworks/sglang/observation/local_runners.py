@@ -60,7 +60,11 @@ StagingCallbacks = tuple[
 ReceiverBatch = tuple[list[JsonObject], Any, list[list[int]]]
 
 
-def install_batch_observer(probe: LocalProbe, model: NativeModelObservation, scheduler: ServingCuts) -> None:
+def install_batch_observer(
+    probe: "SchedulerBatchObservation | SchedulerBatchHostTiming",
+    model: NativeModelObservation | NativeHostSamples,
+    scheduler: ServingCuts,
+) -> None:
     if probe.model:
         ModelScopes.install_batch_hooks(model)
         if probe.description["worker_count"] > 1:

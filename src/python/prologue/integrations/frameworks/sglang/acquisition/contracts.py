@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Self
 
 from prologue.common.capture import JsonObject
+from prologue.common.catalog import load_catalog_document
 from prologue.common.io import read_json
 from prologue.host.acquisition.capture import NativeAttempt
 from prologue.host.acquisition.options import LocalAcquisitionOptions, QualificationOptions
@@ -32,9 +33,18 @@ from prologue.integrations.platforms.ascend.spec import ASCEND
 
 __all__ = [
     "AttentionMember", "LocalCut", "LocalRule", "ObservationMode", "PagedAttentionProbePoint",
-    "PrimitiveProbePlan", "SGLangPlacement", "WorkerDomain", "batch_cost_axes", "runtime_identity",
-    "scheduler_batch_rule",
+    "PrimitiveProbePlan", "SGLangPlacement", "WorkerDomain", "batch_cost_axes", "is_physical_primitive",
+    "runtime_identity", "scheduler_batch_rule",
 ]
+
+
+def is_physical_primitive(query: JsonObject) -> bool:
+    primitive = query.get("primitive", query.get("failure", {}).get("primitive"))
+    return (
+        primitive is not None
+        and primitive not in {"host_interval", "config_residual"}
+        and primitive in load_catalog_document()["primitives"]
+    )
 
 
 def batch_cost_axes(members: Sequence[JsonObject]) -> dict[str, int]:
@@ -58,10 +68,6 @@ class WorkerDomain(WorkerRoles):
         domain = {k: v for k, v in environment.items() if k != "device_index" and k not in state}
         domain["parallel"] = {k: v for k, v in environment["parallel"].items() if k != "rank"}
         return domain
-
-    @classmethod
-    def local_environment(cls, environment: JsonObject) -> tuple[JsonObject, int, int]:
-        return cls.execution_domain(environment, ()), environment["parallel"]["rank"], environment["device_index"]
 
     @classmethod
     def role_plan(cls, domain: JsonObject) -> JsonObject:
@@ -142,6 +148,8 @@ class SGLangPlacement:
         ):
             raise EvidenceGap("missing_physical_peers", required_ranks=operand["required"],
                               physical_devices=deployment["physical_devices"])
+        if is_physical_primitive(query):
+            return
 
         ranks = sorted(map(int, query.get("domain", {}).get("worker_roles", {})))
         if query.get("action") == "initialize_workers":
@@ -165,6 +173,9 @@ class LocalCut:
 
     @classmethod
     def workers(cls, job: JsonObject, deployment: JsonObject, tp: int, *, domain: JsonObject | None = None) -> Self:
+        if not AscendDeployment.is_single_device(deployment) and tp > len(deployment["physical_devices"]):
+            raise EvidenceGap("missing_physical_workers", required_ranks=list(range(tp)),
+                              physical_devices=deployment["physical_devices"])
         placement = AscendDeployment(deployment, tp, False)
         if tp > 1:
             job["single_device"] = placement.single_device
@@ -236,7 +247,11 @@ class LocalRule:
 
     @staticmethod
     def physical_card(domain: JsonObject, deployment: JsonObject) -> int:
-        workers = max(map(int, domain["worker_roles"])) + 1
+        ranks = sorted(map(int, domain["worker_roles"]))
+        workers = ranks[-1] + 1
+        if not AscendDeployment.is_single_device(deployment) and workers > len(deployment["physical_devices"]):
+            raise EvidenceGap("missing_physical_workers", required_ranks=ranks,
+                              physical_devices=deployment["physical_devices"])
         placement = AscendDeployment(deployment, workers, False)
         return placement.card(WorkerDomain.rank(domain))
 

@@ -23,7 +23,6 @@ RUN apt-get update \
         git \
         jq \
         less \
-        libssl-dev \
         locales \
         lld \
         make \

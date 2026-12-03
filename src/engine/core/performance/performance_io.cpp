@@ -7,7 +7,6 @@
 #include <cmath>
 #include <ranges>
 #include <set>
-#include <type_traits>
 #include <utility>
 
 #include "core/contracts/json_io.hpp"
@@ -439,7 +438,17 @@ Json gap_fields(const CostLibrary & library, const CostGapInfo & gap, const Step
     };
 }
 
-Json invocation_document(const GapInvocationSummary & invocation);
+Json invocation_document(const GapInvocationSummary & invocation) {
+    auto call = Json::object();
+    const auto work = invocation.work_context_json.empty() ? Json::object() : parse_json(invocation.work_context_json);
+    for (const auto key : { "members", "context", "callers", "continuation", "preparation", "observation_context" }) {
+        if (work.contains(key)) call[key] = work.at(key);
+    }
+    call["action"] = invocation.action;
+    call["condition"] = parse_json(invocation.condition.raw);
+    call["parameters"] = invocation.parameters;
+    return call;
+}
 
 } // namespace
 
@@ -511,21 +520,6 @@ Json gap_report_document(const CostLibrary & library, const GapCollector & colle
     if (truncated) result["truncated_by"] = "template_gap";
     return result;
 }
-
-namespace {
-
-Json invocation_document(const GapInvocationSummary & invocation) {
-    auto call = Json::object();
-    const auto work = invocation.work_context_json.empty() ? Json::object() : parse_json(invocation.work_context_json);
-    for (const auto key : { "members", "context", "callers", "continuation", "preparation", "observation_context" }) {
-        if (work.contains(key)) call[key] = work.at(key);
-    }
-    call["action"] = invocation.action;
-    call["condition"] = parse_json(invocation.condition.raw);
-    call["parameters"] = invocation.parameters;
-    return call;
-}
-} // namespace
 
 CanonicalJson external_service_key(const ExternalService & identity) { return canonical_json(external_service_document(identity)); }
 

@@ -73,13 +73,3 @@ target_link_libraries(prologue PRIVATE prologue_sglang)
 foreach(target prologue_core prologue_sglang prologue)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endforeach()
-
-foreach(suite performance graph templates serving)
-    set(target prologue_${suite}_tests)
-    add_executable(${target} core/${suite}/tests.cpp)
-    target_link_libraries(${target} PRIVATE prologue_core)
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-    add_test(NAME ${target} COMMAND ${target})
-endforeach()
-
-target_link_libraries(prologue_serving_tests PRIVATE prologue_sglang)

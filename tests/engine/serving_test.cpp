@@ -8,6 +8,7 @@
 #include "core/serving/execution/timing.hpp"
 #include "core/serving/serving_io.hpp"
 #include "core/serving/session.hpp"
+#include "test_support.hpp"
 
 #include <deque>
 #include <stdexcept>
@@ -15,10 +16,8 @@
 namespace {
 
 using namespace prologue;
-
-void require(bool condition, const char * message) {
-    if (!condition) throw std::runtime_error(message);
-}
+using test::expect_throw;
+using test::require;
 
 void logical_boundary_keeps_its_witness() {
     CoarseGraph graph;
@@ -66,17 +65,6 @@ void resource_slots() {
     require(service.slot("state", 0) == slot, "native resource reply identifies the allocated slot");
     service.apply(ReleaseSlot{ "state", slot });
     require(service.take_changes().capacity_increased, "slot release publishes its capacity change");
-}
-
-template <class Run> void rejects(Run run, std::string_view reason) {
-    try {
-        run();
-    }
-    catch (const std::invalid_argument & error) {
-        require(std::string_view(error.what()).find(reason) != std::string_view::npos, error.what());
-        return;
-    }
-    throw std::runtime_error("invalid serving input accepted");
 }
 
 const Resource host{
@@ -129,9 +117,9 @@ void measured_timing_and_transport() {
     require(invocation.timing(graph).work_ns[0] == 40, "measured layout binds service to matching endpoints");
     source["layouts"][0] = Json::object();
     ExecutionInputs different(read_execution_inputs(source), nullptr);
-    rejects([&] { different.invocation("actor", key).timing(graph); }, "first measured action layout divergence");
+    expect_throw([&] { return different.invocation("actor", key).timing(graph); }, "first measured action layout divergence");
     source["actors"]["actor"]["steps"][0]["layout"] = 1U;
-    rejects([&] { read_execution_inputs(source); }, "valid layout index");
+    expect_throw([&] { return read_execution_inputs(source); }, "valid layout index");
 
     TemplateLibrary library;
     TemplateDefinition body;
@@ -145,11 +133,12 @@ void measured_timing_and_transport() {
         { "transport_order", Json::array() }
     });
     require(worker.state_inputs(absent, work).empty(), "missing transport order needs no relocation");
-    rejects([&] { worker.state_inputs(empty, work); }, "does not cover each destination");
+    expect_throw([&] { return worker.state_inputs(empty, work); }, "does not cover each destination");
     require(invocation_bindings_document(empty) == Json{{"transport_order", Json::array()}}, "full trace preserves empty transport order");
     auto diagnostic = *read_scope_work(Json::object());
     diagnostic.trace_bindings = empty;
     require(graph_json(diagnostic)["bindings"] == invocation_bindings_document(empty), "full graph writes resolved bindings");
+
     TemplateFrame transport;
     transport.communication = CommunicationGroup{
         "observed", "transfer", { 0, 1 },
@@ -160,7 +149,7 @@ void measured_timing_and_transport() {
         "live",
         { 1, 2 }
     };
-    rejects([&] { worker.bind(transport, "worker", work); }, "communication");
+    expect_throw([&] { return worker.bind(transport, "worker", work); }, "communication");
 }
 
 class MemoryPeer final : public ControlPeer {
@@ -188,10 +177,7 @@ public:
         if (reject)
             return std::unexpected(
                 TemplateGapInfo{ TemplateGapInfo::Status::NoDeclaredCandidates, action.name, action.condition, action.parameters, { "{}" }, {}, {}, {}, {} });
-        if (origins)
-            *origins = {
-                { 0, 0 }
-            };
+        if (origins) origins->assign(1, TemplateInterval{ 0, 0 });
         return invocation_graph();
     }
     std::expected<std::map<std::string, TensorLayout>, TemplateGapInfo> outputs(std::string_view, const CanonicalJson &, const Parameters &) const override {
@@ -340,11 +326,13 @@ void external_cost_gaps() {
 } // namespace
 
 int main() {
-    logical_boundary_keeps_its_witness();
-    resource_slots();
-    measured_timing_and_transport();
-    peer_session(false);
-    peer_session(true);
-    raw_cost_gap_condition();
-    external_cost_gaps();
+    return test::run_tests([] {
+        logical_boundary_keeps_its_witness();
+        resource_slots();
+        measured_timing_and_transport();
+        peer_session(false);
+        peer_session(true);
+        raw_cost_gap_condition();
+        external_cost_gaps();
+    });
 }

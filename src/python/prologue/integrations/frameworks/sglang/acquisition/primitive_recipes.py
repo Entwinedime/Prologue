@@ -4,7 +4,6 @@ from math import isqrt
 from typing import Any
 
 from prologue.common.capture import JsonObject
-from prologue.common.catalog import load_catalog_document
 from prologue.common.io import read_json
 from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
 from prologue.host.acquisition.rules import EvidenceGap
@@ -17,7 +16,7 @@ from prologue.integrations.frameworks.sglang.observation.primitive_probes import
 )
 from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 
-from .contracts import LocalCut, LocalRule, SGLangPlacement
+from .contracts import LocalCut, LocalRule, SGLangPlacement, is_physical_primitive
 
 
 class LocalPrimitive(LocalRule):
@@ -29,12 +28,7 @@ class LocalPrimitive(LocalRule):
 
     @staticmethod
     def matches(query: JsonObject) -> bool:
-        primitive = query.get("primitive", query.get("failure", {}).get("primitive"))
-        return (
-            primitive is not None
-            and primitive not in {"host_interval", "config_residual"}
-            and primitive in load_catalog_document()["primitives"]
-        )
+        return is_physical_primitive(query)
 
     @staticmethod
     def point(query: JsonObject) -> PrimitiveProbePlan:
@@ -128,7 +122,8 @@ def _dense(features: JsonObject, width: int, hidden: int | None) -> JsonObject:
 
 def _norm(query: JsonObject, model: JsonObject, width: int, residual: bool, logical: int) -> JsonObject:
     choices = []
-    for hidden in dict.fromkeys([model["hidden_size"], model.get("head_dim")]):
+    implicit_head = model["hidden_size"] // model["num_attention_heads"] if model.get("num_attention_heads") else None
+    for hidden in dict.fromkeys([model["hidden_size"], model.get("head_dim") or implicit_head]):
         if not hidden:
             continue
         row_bytes = (4 if residual else 2) * width * hidden + 4
@@ -216,6 +211,7 @@ def _tensor_geometry(
             residual = name == "add_rmsnorm"
             g = _norm(query, model, width, residual, features["logical_bytes"])
             step = primitives.rmsnorm(dtype, g["hidden"], float(part["eps_bucket"]), g["m"], residual=residual)
+
         case "swiglu":
             sizes = (
                 model.get("intermediate_size", 0) // domain["parallel"]["logical_tp"],
@@ -227,6 +223,7 @@ def _tensor_geometry(
                 raise ValueError("no intermediate width fits the SwiGLU coordinates")
             g = {"intermediate": inter, "m": _positive(logical, 3 * width * inter)}
             step = primitives.swiglu(dtype, inter, g["m"])
+
         case "rope" | "kv_cache_write":
             return _heads(name, part, features, domain, model, dtype, width)
         case "embedding":

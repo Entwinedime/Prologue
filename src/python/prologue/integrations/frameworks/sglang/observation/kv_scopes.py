@@ -432,8 +432,8 @@ class NativeKvFacts:
 
     @staticmethod
     def logical_regions(
-        buffers: KvBufferAddresses, address: int, length: int, pages: Sequence[int], member: JsonObject,
-    ) -> list[tuple[int, str, int, int]]:
+        buffers: KvBufferAddresses, address: int, length: int, pages: Mapping[int, int], member: JsonObject,
+    ) -> list[tuple[int, JsonObject, int, int]]:
         page_size = buffers.page_size
         begin = member["context_tokens"]
         end = begin + member["new_tokens"]

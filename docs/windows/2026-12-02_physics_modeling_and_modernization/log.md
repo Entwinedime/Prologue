@@ -177,3 +177,18 @@
 - 隔离容器（`--runtime runc --network none`）Gate 1–5 全绿：`ruff py311` / `ruff format` / `git diff --check` / Py3.11 & Py3.12 `compileall` / Release C++23 60/60 + CTest 5/5 / 带真二进制 `tests/python` 25 tests OK / `prologue.verification.tests` 8/8 / 离线 wheel + 12 CLI 命令 / 真引擎 + Control 容器 5 场景离线 E2E / 8 篇静态文档全审全部通过。
 
 **结论与交接：** Phase 8 显式提交并推送 `physics-modeling-and-modernization`，Phase 5–8 逐闭包重建全部收官；立即启动 **Phase 9（至少 3 轮串行独立全仓库代码质量优化与统一 `tests/` 改造，Impl=`gemini-4-carbon-high`）**。
+
+## 2026-12-04 — Phase 9 Iteration 1 收官（PASS，首轮收敛）：统一根 `tests/` 治理、死符号/死依赖清零与跨闭包全局提纯
+
+**范围：** 执行 **Phase 9 Iter 1（`iter-1`）** 全仓四层代码质量优化（基线 `131efd5`，Impl 改由原生 `gemini-4-carbon-high` 执行；详见 [phase9/iter-1/plan.md](phase9/iter-1/plan.md) 与 [phase9/iter-1/reviews/review-r1.md](phase9/iter-1/reviews/review-r1.md)）。
+
+**核心改动与四层提纯总账：**
+- **WP-1（统一根 `tests/` 迁移与纯生产 CMake 分层）**：将散落在 `src/` 下的全部 **8 份遗留测试**（`src/engine/core/*/tests.cpp`、`src/probes/ascend/tests/*`、`src/python/prologue/verification/tests.py`）迁入统一根 `tests/{engine,probes,python}/`，并清理空目录 `src/probes/ascend/tests/` 与 `src/python/prologue/integrations/platforms/ascend/abi/`，使 `src/` 100% 回归纯净生产源码；解耦 `CMakeLists.txt`、`src/engine/CMakeLists.txt` 与纯生产 `src/probes/ascend/CMakeLists.txt`，新增 `tests/engine/{CMakeLists.txt,test_support.hpp}` 与双模式 `tests/probes/CMakeLists.txt`（支持无 `nlohmann_json` 的 GCC 11.4 独立构建），探针单测补齐 RAII `TempDir` 与 `main()` `try/catch` 零泄漏，`test_sglang_primitives.py` 补齐无 `data/` 干净检出 `@skipUnless` 跳过，同步 [docs/design/development.md](../../../docs/design/development.md)。
+- **WP-2（全仓死符号、过渡接缝与死依赖清零）**：删除 `ScopeInfo::admits_row_of`、3 条未用 C++ 标准头、`CostRequirements.reported_reasons`、`WorkerDomain.local_environment`、`HostCostSamples.external_work`、`NativeConfiguration.batch_capacity`、`ActionIdentity.group` 及未用 `contexts` 形参；统一 `verification/` 复用 `PredictionAdapter` 与 `JsonObject`；清理 `example/coarse_graph/run.py` 冲突 `--deployment` 转发（并明示于 `README.md`）及 `docker/images/modeling/Dockerfile` 死依赖 `libssl-dev`。
+- **WP-3/4/5（6 项跨闭包真实缺陷闭环 + Python 3.11 静态精度 + 全仓呼吸感）**：修复少卡 `full` 部署单卡物理原语被误拦问题（提取 `is_physical_primitive` + `LocalCut`/`LocalRule` 卡数不足诚实抛 `EvidenceGap("missing_physical_workers")`）、`_norm()` 隐式 `head_dim` 回退、`increment.py` `primitive_sources` 并集、`host/cli.py` 前置缺参校验、`verification/structure.py` 截断 trace 分类、`commands.cpp::join_observation` 转 `std::unexpected`（引擎 `throw 166→165`）；全仓补齐 12 处类型精度、4 处 `AbstractContextManager[...]` 参数化、4 处重复导入合并与 `no_utf8 = 0`；清零全部 18 处块头后接代码空行，全仓 MaxNB 收口（生产 Python `43→27`、`src/shared 30→12`、`tests/python 59→28`、`tests/engine 26`、`tests/probes 25`）。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p9-i1-plan-a` || `p9-i1-plan-b` → `p9-i1-plan-merge`）→ 原生 `gemini-4-carbon-high`（`p9-i1-impl-r1`）首轮实施 → 双独立 Gemini 审查与仲裁（[review-r1.md](phase9/iter-1/reviews/review-r1.md)）**首轮一致裁决 PASS**（0 Must Fix，全部临时 `.a.md`/`.b.md` 草稿均已清除）；
+- 全仓 5 道隔离容器门禁 100% 全绿：`src/` 0 测试文件 / 0 空目录、98/98 C++ `clang-format`、`ruff py311` + `ruff format`、GCC 13.3 Release/ASan+UBSan/TSan `-Werror` 5/5 CTest、33/33 核心头零 JSON、`ldd` 0 `ssl`/`crypto`、GCC 11.4 探针纯生产 + 独立 `tests/probes` 3 构型 2/2 CTest 0 `/tmp` 泄漏、Py3.12 + Py3.11 全量 36/36 单测与无 `data/` 干净检出、wheel 0 测试文件、三镜像隔离与离线主线/文档链接全部通过。
+
+**结论与交接：** Phase 9 Iter 1 显式提交并推送 `physics-modeling-and-modernization`，立即基于最新 `HEAD` 独立起盘 **Phase 9 Iter 2（`iter-2`）**。

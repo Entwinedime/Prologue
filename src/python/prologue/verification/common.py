@@ -5,15 +5,14 @@ from collections.abc import Iterable
 from enum import StrEnum
 from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
-from typing import Any, Self, TypeAlias
+from typing import Self
 
+from prologue.common.capture import JsonObject as JsonObject
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.libraries.release import BoundTemplates
 from prologue.host.workflow.prediction import PredictionProcess
 from prologue.integrations.frameworks.sglang.shared.configuration import CaptureInput, ServingInput
-
-JsonObject: TypeAlias = dict[str, Any]
 
 
 class VerificationStatus(StrEnum):

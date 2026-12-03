@@ -52,11 +52,6 @@ class ActionIdentity:
             cls.request_progress(work["context"].get(name)) for name in ("request", "members", "left", "right")
         ))
 
-    @staticmethod
-    def group(graph: JsonObject, instance: str) -> str:
-        entered = next(port["event"] for port in graph["scopes"][0]["ports"] if port["name"] == "call.enter")
-        return f"{instance}/{graph['resources'][graph['events'][entered]['resource']]['rank']}"
-
 
 class GraphContents:
     def __init__(self, graph: JsonObject) -> None:
@@ -170,6 +165,7 @@ class GraphContents:
                     lane = wait["resource"]
                     alias = resources.setdefault(lane, len(resources))
                     boundary["wait_resource"] = self.resource(lane) | {"alias": alias}
+
                 if tensor := port.get("tensor"):
                     geometry = boundary["tensor"] = {"dtype": tensor["dtype"], "shape": tensor["shape"]}
                     if packing := tensor.get("packing"):
@@ -273,7 +269,7 @@ class ActionBoundaries:
 
 def compare_boundary_order(actual: CausalIndex, predicted: CausalIndex,
                            actions: list[tuple[JsonObject, RankedBoundaries, RankedBoundaries]],
-                           contexts: ContextValues, ledger: FindingLedger) -> dict[str, int]:
+                           ledger: FindingLedger) -> dict[str, int]:
     labels: dict[tuple[EventId, EventId], tuple[JsonObject, str]] = {}
     counts: Counter[str] = Counter()
     for identity, native, estimate in actions:

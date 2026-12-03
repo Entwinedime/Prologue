@@ -184,6 +184,7 @@ class NativeCase:
         ranks = {row["session"]: rank for rank, row in entries.items()}
         addresses = {tuple(row["control_endpoint"]): rank for rank, row in entries.items()}
         services, required, reservations = defaultdict(set), defaultdict(set), defaultdict(set)
+
         for rank, raw in raw_by_rank.items():
             contents, group = self.sources[rank].contents, self.groups[rank]
             contents.observed_pools(raw, ranks, self.groups)
@@ -236,10 +237,12 @@ class NativeCase:
         threads: dict[int, dict[int, list[Address]]] = defaultdict(lambda: defaultdict(list))
         edges: list[Dependency] = []
         ordinals = count(-1, -1)
+
         def point(time_ns: int) -> Address:
             address = rank, next(ordinals)
             self.cpu_times[address] = time_ns
             return address
+
         def call(key: CpuKey, phase: str, interval: JsonObject, transport: JsonObject | None = None) -> NativeCpuCall:
             thread = threads[interval["thread"]]
             entered, returned = (point(interval[f"{side}_raw_ns"]) for side in ("begin", "end"))

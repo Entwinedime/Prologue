@@ -115,21 +115,24 @@ def predict_run(args: Namespace) -> int:
 
 
 def predict_explore(args: Namespace) -> int:
-    task = ExplorationTask(options(ExplorationOptions, args), HostAdapter.prediction, "sglang", read_json(args.input))
-    acquisition = None
     if args.deployment is not None:
         require(args, "card_budget_seconds", "postprocessing_budget_seconds", "attempt_limit", "storage_bytes")
-        acquisition = Replenishment(
-            task,
-            options(acquisition_options.ReplenishmentOptions, args),
-            HostAdapter.native.local_acquisition,
-            HostAdapter.samples,
-        )
     elif any(
         value is not None
         for value in (args.card_budget_seconds, args.postprocessing_budget_seconds, args.attempt_limit)
     ):
         args.parser.error("acquisition allowances require --deployment")
+    task = ExplorationTask(options(ExplorationOptions, args), HostAdapter.prediction, "sglang", read_json(args.input))
+    acquisition = (
+        None
+        if args.deployment is None
+        else Replenishment(
+            task,
+            options(acquisition_options.ReplenishmentOptions, args),
+            HostAdapter.native.local_acquisition,
+            HostAdapter.samples,
+        )
+    )
     return int(not task.run(acquisition))
 
 

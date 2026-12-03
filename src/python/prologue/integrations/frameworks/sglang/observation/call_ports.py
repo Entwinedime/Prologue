@@ -248,7 +248,6 @@ class NativeModelObservation(NativeCallObservation):
 
 class AttentionCachePorts:
     def __init__(self, tensors: Any, module: Any, arguments: dict[str, Any]) -> None:
-
         self.tensors = tensors
         self.layer = module.layer_id
         pool = resolve(SYMBOLS.get_attn_backend)().token_to_kv_pool

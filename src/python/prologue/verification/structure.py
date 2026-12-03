@@ -10,9 +10,8 @@ from prologue.common.io import write_json
 from prologue.host.libraries.release import LibraryRelease
 from prologue.host.runtime.docker import ModelingProcess
 from prologue.host.workflow.options import PredictionOptions
-from prologue.host.workflow.prediction import PredictionProcess
+from prologue.host.workflow.prediction import PredictionAdapter, PredictionProcess
 
-from .autonomous import PredictionAdapter
 from .case import CpuKey, NativeCase, port_event
 from .causal import CausalIndex, ContextValues, Relation, TimingUnavailable, TraceReader
 from .common import FindingLedger, JsonObject, ReferenceRecording, VerificationStatus, run_prediction, write_result
@@ -66,7 +65,7 @@ class StructureComparison:
         entry, exit_ = (port_event(root, name) for name in ("call.enter", "call.return"))
         entered, returned = events[entry], events[exit_]
         rank = graph["resources"][graph["events"][entry]["resource"]]["rank"]
-        group = ActionIdentity.group(graph, self.case.groups[rank].rsplit("/", 1)[0])
+        group = self.case.groups[rank]
         self.graph.add_events(events)
         if group in self.last_cpu:
             self.graph.connect(self.last_cpu[group], entered, Relation.CONTROL)
@@ -121,6 +120,7 @@ class StructureComparison:
                     target.pools = native.pools
                     changes = native.differences(native.snapshot(scope, group), target.snapshot(0, group))
                     self.ledger.add("measured_layout_difference", identity, {"changes": list(islice(changes, 10))})
+
                 case "graph":
                     self.add_graph(row)
                 case "notification_declared":
@@ -134,6 +134,7 @@ class StructureComparison:
                     self.completed.add(event)
                     if (group := self.cpu_returns.pop(event, None)) is not None:
                         self.last_cpu[group] = event
+
                 case "action_values" if "outputs" in row["values"]:
                     event = row["boundary"]
                     result = self.outputs[event] = {"progress": [], "publication": []}
@@ -195,7 +196,9 @@ class StructureComparison:
             for name, native_values, trace_values in (("action_results", self.case.native_outputs, self.outputs),
                                                        ("query_outcome", self.case.native_queries, self.queries)):
                 predicted_value = trace_values.get(returned)
-                if key in native_values and native_values[key] != predicted_value:
+                if key in native_values and (trace.complete or returned in trace_values) and (
+                    native_values[key] != predicted_value
+                ):
                     self.ledger.add(name, identity, {"native": native_values[key], "predicted": predicted_value})
 
         for instance in self.case.ingress_rounds.keys() | self.ingress.keys():
@@ -203,7 +206,7 @@ class StructureComparison:
             if expected != observed:
                 self.ledger.add("request_ingress", {"instance": instance}, {"native": expected, "predicted": observed})
 
-        order = compare_boundary_order(actual, self.graph, actions, self.contexts, self.ledger)
+        order = compare_boundary_order(actual, self.graph, actions, self.ledger)
         gaps = {"incomplete_execution", "unfinished_events", "unmatched_native"}
         status = (VerificationStatus.DIFFERENCES if self.ledger.counts.keys() - gaps or
                   (trace.complete and self.ledger.counts) else VerificationStatus.ACTIONS_MATCHED if trace.complete

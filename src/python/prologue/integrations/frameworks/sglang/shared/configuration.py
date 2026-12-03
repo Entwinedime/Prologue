@@ -64,14 +64,6 @@ class NativeConfiguration:
             raise ValueError(f"{field} must be a signed 64-bit integer of at least {minimum}")
         return value
 
-    @staticmethod
-    def batch_capacity(configuration: dict) -> int:
-        slots = configuration["max_running_requests"]
-
-        # Scheduler initializes the default per PP stage; admission also checks the shared request pool.
-        microbatch = configuration.get("microbatch_requests", max(slots // configuration.get("pp", 1), 1))
-        return min(slots, microbatch)
-
     def routes(self, workload: dict) -> dict | None:
         if "ep" not in self.values:
             return None

@@ -74,7 +74,7 @@ prologue-cli predict run --input target.json --libraries fixed-release \
 
 ## 测试治理
 
-[AGENTS.md](../../AGENTS.md) 定义统一根 [tests/](../../tests/) 治理。测试按职责存放于 `tests/engine/`、`tests/probes/` 和 `tests/python/`。源树与一次性开发脚本独立，临时验证完成即清理。对 C++ 变更使用既有 `.clang-format`，对 Python 使用 `ruff` 的 Py3.11 目标。
+[AGENTS.md](../../AGENTS.md) 定义统一根 [tests/](../../tests/) 治理。测试按职责存放于 `tests/engine/`、`tests/probes/` 和 `tests/python/`。源树与一次性开发脚本独立，临时验证完成即清理。对 C++ 变更（覆盖 `src/` 与 `tests/{engine,probes}/`）使用既有 `.clang-format`，对 Python 使用 `ruff` 的 Py3.11 目标。
 
 | CTest 目标 | 验证职责 |
 | --- | --- |
@@ -83,6 +83,7 @@ prologue-cli predict run --input target.json --libraries fixed-release \
 | `prologue_templates_tests` | 模板编译、连接及实例化 |
 | `prologue_serving_tests` | serving 的资源与时间线 |
 | `runtime_timing_test` | 原生计时合同 |
+| `native_calls_test` | Ascend 底层队列与生命周期钩子（提供 `PROLOGUE_ASCEND_INCLUDE_DIR` 时启用，支持在探针镜像内独立配置 `tests/probes`） |
 
 ```bash
 ruff check --target-version py311 --no-cache src example tests

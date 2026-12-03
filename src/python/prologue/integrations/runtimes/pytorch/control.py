@@ -20,7 +20,6 @@ CollectiveKey: TypeAlias = tuple[tuple[int, ...], str, int]
 TransferKey: TypeAlias = tuple[str, int, int, int, int]
 Scalar: TypeAlias = int | float | bool
 
-
 MetadataExchange: TypeAlias = Callable[[str, Any], Any]
 
 

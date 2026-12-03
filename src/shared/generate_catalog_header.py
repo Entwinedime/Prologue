@@ -31,10 +31,12 @@ def generate(source: Path, destination: Path) -> None:
             ("AxisId", catalog["axes"]),
         )
     )
+
     keys = []
     for name, primitive in primitives.items():
         values = ", ".join(map(json.dumps, primitive["partition_keys"]))
         keys.append(f"inline constexpr std::string_view k{identifier(name)}Keys[]{{{values}}};")
+
     rows = []
     for name, primitive in primitives.items():
         rule = primitive.get("bytes", {})
@@ -44,6 +46,7 @@ def generate(source: Path, destination: Path) -> None:
             f"{json.dumps(rule.get('source', ''))}, "
             f"{str(rule.get('divisor') == 'group_size').lower()}}},"
         )
+
     widths = ", ".join(f'{{"{name}", {width}}}' for name, width in catalog["dtype_bytes"].items())
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(

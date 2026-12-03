@@ -1,9 +1,9 @@
 #include "core/graph/graph_io.hpp"
 #include "core/graph/projection.hpp"
-
 #include "core/performance/work_features.hpp"
 #include "core/serving/execution/timeline.hpp"
 #include "core/templates/entries.hpp"
+#include "test_support.hpp"
 
 #include <sstream>
 #include <stdexcept>
@@ -12,10 +12,7 @@ namespace {
 
 using namespace prologue;
 using Json = nlohmann::json;
-
-void require(bool condition, const char * message) {
-    if (!condition) throw std::runtime_error(message);
-}
+using test::require;
 
 ScopeInfo window() {
     ScopeInfo root;
@@ -140,6 +137,7 @@ void cross_thread_wait() {
         StreamWait<std::size_t>{ 1, 8 }
     });
     graph.validate();
+
     const GraphTiming timing{
         { 0, 1, 1, 0, 5, 5 },
         { { 8, TimeWindow{ 1, 1 } } }
@@ -341,6 +339,7 @@ void submission_thread_wait() {
         StreamWait<std::size_t>{ 2, 21 }
     });
     graph.validate();
+
     const GraphTiming timing{ std::vector<std::optional<std::int64_t>>(graph.work.size(), 1), { { 21, TimeWindow{ 2, 2 } } } };
     const Execution before(graph, timing);
     require(coarsen_host_bursts(graph).work_removed == 0, "a submission-thread wait must protect the upstream roots on its observed stream");
@@ -432,6 +431,7 @@ void projection_evidence() {
         { 0, 0, 2, 2, WorkKind::Boundary, false },
         { 0, 2, 0, 0, WorkKind::Boundary, false }
     };
+
     source.dependencies = {
         { { 0, 1 }, { 1, 0 }, Relation::Submission },
         { { 0, 3 }, { 2, 1 }, Relation::Submission },
@@ -459,17 +459,18 @@ void projection_evidence() {
 } // namespace
 
 int main() {
-    release_envelope();
-    cross_thread_wait();
-    elided_wait();
-    wait_observes_the_previous_invocation();
-    wait_can_follow_a_partially_ordered_submission_lane();
-    cross_dequeue_bursts();
-    wait_follows_the_previous_dequeues();
-    submission_thread_wait();
-    action_tail_boundary();
-    cyclic_release_boundary();
-    packed_geometry_and_host_features();
-    projection_evidence();
-    return 0;
+    return test::run_tests([] {
+        release_envelope();
+        cross_thread_wait();
+        elided_wait();
+        wait_observes_the_previous_invocation();
+        wait_can_follow_a_partially_ordered_submission_lane();
+        cross_dequeue_bursts();
+        wait_follows_the_previous_dequeues();
+        submission_thread_wait();
+        action_tail_boundary();
+        cyclic_release_boundary();
+        packed_geometry_and_host_features();
+        projection_evidence();
+    });
 }

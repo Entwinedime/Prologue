@@ -1,6 +1,6 @@
 """Describe the native model, storage and logical rank representatives."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import partial, update_wrapper
 from inspect import signature
 from typing import TYPE_CHECKING, Any, Self
@@ -225,7 +225,7 @@ class NativeWorkerLayout:
         self.kv_layout = MhaKvLayout.from_pool(allocator.get_kvcache())
 
     def roles(
-        self, sites: dict[str, str], expert_layers: list[JsonObject], conditions: Sequence[str],
+        self, sites: Collection[str], expert_layers: list[JsonObject], conditions: Sequence[str],
     ) -> "WorkerRolePlan":
         facts = {
             "parallel": self.parallel, "groups": self.groups.document(self.rank_offset),
@@ -234,7 +234,7 @@ class NativeWorkerLayout:
         }
         return WorkerRolePlan(self.model, facts, conditions)
 
-    def environment(self, scheduler: Any, roles: list[JsonObject], runtime: JsonObject) -> JsonObject:
+    def environment(self, scheduler: Any, roles: dict[str, JsonObject], runtime: JsonObject) -> JsonObject:
         self.implementation["scheduling"] = {
             "chunked_prefill": scheduler.chunked_prefill_size is not None, "mixed_batches": scheduler.is_mixed_chunk,
         }

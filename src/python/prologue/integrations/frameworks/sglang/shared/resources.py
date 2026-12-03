@@ -8,9 +8,8 @@ from typing import Any
 
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
-from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
 
-from .calls import CallSegments
+from .calls import ActionCall, CallSegments
 
 
 class CacheInputs:

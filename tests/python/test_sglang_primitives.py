@@ -107,6 +107,7 @@ def raw_features(campaign: str, row: JsonObject) -> primitives.PrimitiveStep | N
             else "p2p_transfer"
         )
         return {"primitive": name, "partition": {}, "features": {"payload_bytes": row["payload_bytes"]}}
+
     if campaign.startswith("hccl-"):
         name, axis = {
             "all_reduce": ("hccl_allreduce", "rank_input_bytes"),
@@ -116,6 +117,7 @@ def raw_features(campaign: str, row: JsonObject) -> primitives.PrimitiveStep | N
         bundle = row["cards"].split(",")
         width = row["input_bytes"] // (len(bundle) if row["group"] == "reduce_scatter" else 1)
         return {"primitive": name, "partition": {}, "features": {axis: width}}
+
     if campaign.startswith("ep-"):
         matrix = row["matrix"]
         sent = [sum(row) - row[index] for index, row in enumerate(matrix)]
@@ -135,6 +137,10 @@ def raw_features(campaign: str, row: JsonObject) -> primitives.PrimitiveStep | N
 
 
 class PrimitiveObservationTests(TestCase):
+    @skipUnless(
+        (PHYSICS / "phase2/primitive-samples.json").is_file() and (PHYSICS / "phase1/raw").is_dir(),
+        "requires physics-probing Phase 1 and Phase 2 artifacts",
+    )
     def test_physical_bytes_match_phase1_conversion(self) -> None:
         samples = read_json(PHYSICS / "phase2/primitive-samples.json")["records"]
         sources = {}
@@ -332,6 +338,7 @@ class PrimitiveObservationTests(TestCase):
             "content": {"requests": [{"id": "request", "prompt_tokens": 4, "output_tokens": 2}], "prefixes": []},
             "serving_input": {"configuration": {"ep": {"id": "test", "size": 1}}, "ep_routes": {"test": {}}},
         }
+
         for mode in (primitives.ObservationMode.LATENCY_ONLY, primitives.ObservationMode.PERFORMANCE_TIMING):
             with (
                 self.subTest(mode=mode),
@@ -346,6 +353,7 @@ class PrimitiveObservationTests(TestCase):
                 structural.assert_not_called()
                 leaves.assert_not_called()
                 self.assertIn(SYMBOLS.model_runner_load_model, [call.args[0] for call in around.call_args_list])
+
                 if mode == primitives.ObservationMode.LATENCY_ONLY:
                     hook_group.assert_not_called()
                 else:
@@ -485,6 +493,7 @@ def roundtrip_facts(samples: dict[str, JsonObject]) -> JsonObject:
         "kv_accesses": [],
         "slot_accesses": [],
     }
+
     scopes = [root]
     spans = []
     for index, (name, row) in enumerate(samples.items()):
@@ -532,6 +541,7 @@ def bind_communication(facts: JsonObject, name: str, operation: str, feature: st
     peers = part.get("group_size", 2)
     size = step["features"][feature] * (peers if name == "hccl_reducescatter" else 1)
     span["kind"] = "communication" if name == "p2p_transfer" else "collective"
+
     scope["communication"] = {
         "channel": "test",
         "operation": operation,
@@ -541,6 +551,7 @@ def bind_communication(facts: JsonObject, name: str, operation: str, feature: st
         "order": 0,
     }
     scope["bindings"] = {"local_implementation": {"backend": "p2p" if name == "p2p_transfer" else "hccl"}}
+
     count = size // 2
     scope["ports"] = [
         {
@@ -603,6 +614,7 @@ class EngineRoundtripTests(TestCase):
                 ("MIX_AIC", "_ZN9SplitFuse7FAInfer", 16, 22),
             )
         ]
+
         trace = SimpleNamespace(
             scopes={},
             stream_waits=set(),
@@ -619,6 +631,7 @@ class EngineRoundtripTests(TestCase):
             synchronizations=[(sync, None)],
             native_api=lambda _: Interval(48, 49, 7, SdkApi(2, "aclrtSynchronizeStream")),
         )
+
         streams = SimpleNamespace(
             task=lambda task: task,
             commands=[],
@@ -682,6 +695,7 @@ class EngineRoundtripTests(TestCase):
         moe = primitives.moe_grouped_gemm("FRACTAL_NZ", "[2048, 1536]/[768, 2048]")
         facts["scopes"][1].update(parameters={"model_tokens": 2})
         facts["spans"][0]["primitives"] = [norm]
+
         for i, contexts in enumerate(((64, 64), (64, 256)), start=2):
             facts["scopes"][i].update(
                 role="paged_attention",
@@ -695,6 +709,7 @@ class EngineRoundtripTests(TestCase):
                 },
             )
             facts["spans"][i - 1]["primitives"] = [attention]
+
         for i, maximum in enumerate((4, 6), start=4):
             facts["scopes"][i].update(
                 role="experts",
@@ -707,6 +722,7 @@ class EngineRoundtripTests(TestCase):
                 },
             )
             facts["spans"][i - 1]["primitives"] = [moe]
+
         facts["spans"][-1]["primitives"] = [
             {
                 "primitive": "ep_alltoall",
@@ -750,6 +766,11 @@ class EngineRoundtripTests(TestCase):
                 },
             )
 
+    @skipUnless(
+        (PHYSICS / "phase2/primitive-samples.json").is_file()
+        and (PHYSICS / "phase2/ascend910b3-shared-costs.json").is_file(),
+        "requires physics-probing Phase 2 sample and cost artifacts",
+    )
     def test_physical_steps_survive_projection_templates_and_costing(self) -> None:
         samples = {}
         for row in read_json(PHYSICS / "phase2/primitive-samples.json")["records"]:
@@ -757,6 +778,7 @@ class EngineRoundtripTests(TestCase):
                 samples.setdefault(row["primitive"], row)
         catalog = load_catalog_document()
         self.assertEqual(samples.keys(), catalog["primitives"].keys() - {"host_interval", "config_residual"})
+
         facts = roundtrip_facts(samples | {"unclassified_device": {}, "unclassified_host": {}})
         bind_communication(facts, "hccl_allgather", "all_gather_into_tensor", "input_shard_bytes")
         bind_communication(facts, "hccl_reducescatter", "reduce_scatter_tensor", "output_shard_bytes")
@@ -772,6 +794,7 @@ class EngineRoundtripTests(TestCase):
                 "payload": [],
             }
         )
+
         host = facts["spans"][-1]
         host.update(kind="host", resource=1)
         facts["measurements"]["coordinates"].extend(

@@ -10,9 +10,8 @@ from torch.overrides import TorchFunctionMode
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import BatchTensors
-from prologue.integrations.frameworks.sglang.shared.calls import ActionCall
 
-from .calls import CallSegments
+from .calls import ActionCall, CallSegments
 
 
 class NativeKvTopology:

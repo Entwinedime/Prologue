@@ -47,7 +47,6 @@ class AcquisitionBudget:
         return sum(size for name, size in self.state["published"].items() if self.published(name))
 
     def before_commit(self, candidate: Path, release_id: str) -> None:
-
         # An unchanged file has another link in a previous release. Charge only the additions owned by this writer.
         size = sum(stat.st_size for p in candidate.rglob("*") if p.is_file() and (stat := p.stat()).st_nlink == 1)
         self.state["published"][release_id] = size

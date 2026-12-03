@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
-from prologue.common.capture import CapturedWorkers, JsonObject
+from prologue.common.capture import JsonObject
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_identity
 from prologue.common.io import read_json, read_jsonl, write_json
 from prologue.common.timing import ThreadService
@@ -102,28 +102,6 @@ class HostCostSamples:
                 durations[scope["id"]] = scope["raw_interval"][1] - arrival
 
         return durations
-
-    @classmethod
-    def external_work(cls, capture: Path) -> dict[int, list[tuple[JsonObject, str, JsonObject]]]:
-        instances = read_json(capture / "capture.json")["instances"]
-        workers = CapturedWorkers(instances)
-        demands = {}
-
-        for instance in instances:
-            participants = instance["native_participants"]
-            for window in workers.windows[instance["id"]]:
-                directory = window.protocol_directory(capture)
-                records = {rank: read_json(directory / f"rank-{rank}.json") for rank in participants}
-                for rank in window.observed:
-                    demands[rank] = [(identity, "host", features)
-                                     for identity, features, _, _ in CpuProtocolWork.local(records[rank])]
-
-                # Both endpoints of a message must come from the very same native request execution.
-                for rank, identity, features, _ in CpuProtocolWork(records).transfers():
-                    if rank in window.observed:
-                        demands[rank].append((identity, "transfer", features))
-
-        return demands
 
     @staticmethod
     def cpu_services(samples: ServiceSamples, protocol: JsonObject, service: ThreadService) -> None:
@@ -307,7 +285,6 @@ class HostCostSamples:
                 thread = int(resource["identity"].split("/")[1])
 
                 if thread_copy:
-
                     self._attach_thread_copy(samples, definition, interval, features,
                                              exact.synchronous_copy(source, thread, begin, end), copies)
                     continue

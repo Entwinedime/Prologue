@@ -192,5 +192,5 @@ class LocalLibraryIncrement:
             primitive_records=records,
             catalog=catalog,
         )
-        fitted["primitive_sources"] = sorted(primitive_sources)
+        fitted["primitive_sources"] = sorted(set(fitted["primitive_sources"]) | primitive_sources)
         write_json(directory / "costs.json", fitted)

@@ -4,8 +4,10 @@
 #include <barrier>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -40,7 +42,10 @@ public:
         std::filesystem::create_directory(directory_);
     }
 
-    ~Capture() { std::filesystem::remove_all(directory_); }
+    ~Capture() {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory_, ignored);
+    }
 
     static void start() { require(prologue_runtime_timing_start() == 0); }
 
@@ -172,15 +177,22 @@ void stress(const Capture & capture) {
 } // namespace
 
 int main() {
-    const Capture capture;
-    timing_hook = hook;
-    admission(capture);
-    admitted(capture);
-    old_sample(capture);
-    retirement(capture);
-    stress(capture);
-    capture.start();
-    require(prologue_runtime_timing_stop(nullptr, nullptr) == -1);
-    capture.start();
-    require(capture.stop().marks.empty());
+    try {
+        const Capture capture;
+        timing_hook = hook;
+        admission(capture);
+        admitted(capture);
+        old_sample(capture);
+        retirement(capture);
+        stress(capture);
+        capture.start();
+        require(prologue_runtime_timing_stop(nullptr, nullptr) == -1);
+        capture.start();
+        require(capture.stop().marks.empty());
+        return 0;
+    }
+    catch (const std::exception & error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

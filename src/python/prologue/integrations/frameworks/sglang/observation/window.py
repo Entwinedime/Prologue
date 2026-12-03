@@ -225,7 +225,6 @@ class NativeProfiles:
 
 
 class EngineSubmissions:
-
     def __init__(self, source: dict[str, Any], mode: str, groups: list[list[str]] | None = None) -> None:
         self.mode = mode
         self.ingress = RequestSubmissions(source)

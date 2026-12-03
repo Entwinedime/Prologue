@@ -152,7 +152,7 @@ class NativeHostSamples(ServingCuts):
 
     def observe_exchange(
         self, original: Callable[..., Any], role: str, group: "distributed.ProcessGroup", root_rank: int | None,
-        operand: CollectiveOperand, run: Callable[[], Any], *, entered: int | None = None,
+        operand: CollectiveOperand | None, run: Callable[[], Any], *, entered: int | None = None,
     ) -> Any:
         work, parameters, bindings = None, None, None
         if operand is not None and operand.output is None:
@@ -267,8 +267,8 @@ class NativeHostSamples(ServingCuts):
             self.attach(module.run_moe_core.__qualname__, "expert_compute", module, "run_moe_core")
 
     def module(
-        self, role: str, site: str, implementation: str, body_signature: Signature, original: Callable[..., Any],
-        *args: Any, **kwargs: Any,
+        self, role: str, site: str, implementation: str, body_signature: Signature | None,
+        original: Callable[..., Any], *args: Any, **kwargs: Any,
     ) -> Any:
         if not self.enabled:
             return original(*args, **kwargs)

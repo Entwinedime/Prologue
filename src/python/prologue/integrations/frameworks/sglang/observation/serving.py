@@ -33,7 +33,6 @@ class ReceiverTableCopies(TorchFunctionMode):
         self.writes: list[JsonObject] = []
 
     def geometry(self, target: torch.Tensor, index: slice, source: torch.Tensor) -> tuple[JsonObject, int, int]:
-
         slot, begin = divmod(source.storage_offset() - self.table.storage_offset(), self.table.stride(0))
         start, end, _ = index.indices(target.numel())
         count = source.numel()

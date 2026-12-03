@@ -373,7 +373,7 @@ class ProtocolWork:
 class CpuProtocol:
     def __init__(
         self, world: Sequence[int], context: ContextVar[dict | None], scope: ContextVar[int],
-        service_scope: Callable[[dict], AbstractContextManager], *, transport_timing: bool=False,
+        service_scope: Callable[[dict], AbstractContextManager[None]], *, transport_timing: bool=False,
     ) -> None:
         self.context = context
         self.scope = scope

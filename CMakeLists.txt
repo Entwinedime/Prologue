@@ -25,9 +25,9 @@ endif()
 
 enable_testing()
 add_subdirectory(src/engine)
+add_subdirectory(tests/engine)
 
 if(PROLOGUE_BUILD_PROBES)
     add_subdirectory(src/probes/pytorch)
-    set(PROLOGUE_PROBE_TESTS_ONLY ON)
-    add_subdirectory(src/probes/ascend)
+    add_subdirectory(tests/probes)
 endif()

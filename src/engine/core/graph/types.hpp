@@ -175,8 +175,6 @@ struct ScopeInfo {
     std::shared_ptr<const ScopeBindings> bindings;
     std::vector<Expression> guards{};
     std::shared_ptr<const RowCall> row_call{};
-
-    bool admits_row_of(const ScopeInfo & source, std::size_t member, std::string_view request) const;
 };
 
 struct PackedRows {

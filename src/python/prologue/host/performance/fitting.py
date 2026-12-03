@@ -328,6 +328,7 @@ def fit_domain_costs(sources: Mapping[str, Wire], reused: Iterable[Wire], catalo
 
             qualified, ambiguous = _qualified(rows)
             points = measurements([(row.axes, row.observations_ns) for row in qualified])
+
             # Peer payload and protocol geometry precede general batch coordinates.
             shapes = set().union(*(point.axes for point in points))
             peer = sorted(axis for axis in shapes if axis.startswith("collective."))

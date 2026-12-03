@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
 class SGLangObservation(NativeModelObservation):
     def __init__(self, description: dict[str, Any], markers: AscendMarkers) -> None:
-
         self.description = description
         self.framework_revision = image_revision()
         self.directory = Path(description["output"])
@@ -50,7 +49,6 @@ class SGLangObservation(NativeModelObservation):
         self.aliases = self.content.aliases
 
         if resource_trace:
-
             self.resource_history = NativeResourceHistory(self)
         self.modules = ModelScopes(self)
         self.parallel = {}
@@ -71,7 +69,6 @@ class SGLangObservation(NativeModelObservation):
         return self.window.phase == "source" and not self.window.drained
 
     def load_model(self, original: Any, runner: Any) -> Any:
-
         result = original(runner)
         self.content.content.check_vocabulary(runner.model_config.vocab_size)
         self.worker = NativeWorkerLayout(runner, self.framework_revision, self.description["rank_offset"])
@@ -81,7 +78,6 @@ class SGLangObservation(NativeModelObservation):
         self.modules.attach_model(runner.model)
 
         if self.routing is not None:
-
             self.routing.configure(
                 self.modules.experts, self.modules.expert_layers, runner.model_config.hf_config.num_hidden_layers
             )
@@ -240,8 +236,7 @@ class SGLangObservation(NativeModelObservation):
                 self.window.complete(self.parallel["rank"], scheduler.idle_sleeper is not None)
         return original(scheduler)
 
-    def install(self, device_api: Any, shard_transport: "ShardTransport | None") -> None:
-
+    def install(self, device_api: Any, shard_transport: "type[ShardTransport] | None") -> None:
         receiver = SYMBOLS.scheduler_request_receiver
         HookTable.group({
             SYMBOLS.model_runner_load_model: self.load_model,
@@ -276,7 +271,6 @@ class SGLangObservation(NativeModelObservation):
         self.calls.install()
 
         if self.description["pp_size"] > 1:
-
             self.pipeline = PipelineScopes(self)
             self.pipeline.install(device_api)
 
@@ -408,7 +402,7 @@ class NativeResourceHistory:
         return ranges
 
     @contextmanager
-    def event(self, operation: str, *, query: bool = False) -> Iterator[JsonObject]:
+    def event(self, operation: JsonObject, *, query: bool = False) -> Iterator[JsonObject]:
         capture = self.observation.capture
         scope = capture.current.get()
 
@@ -426,7 +420,9 @@ class NativeResourceHistory:
         if not query:
             record["available"] = self.available()
 
-    def read_capacity(self, operation: str, unit: int, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def read_capacity(
+        self, operation: JsonObject, unit: int, original: Callable[..., Any], *args: Any, **kwargs: Any,
+    ) -> Any:
         with self.event(operation, query=True) as record:
             record["control"] = not self.observation.calls.resources.in_resource.get()
             result = original(*args, **kwargs)

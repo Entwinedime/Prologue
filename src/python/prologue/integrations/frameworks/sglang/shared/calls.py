@@ -105,13 +105,13 @@ class CallSegments:
     def protocol_enabled(self) -> bool:
         return self.enabled
 
-    def enclosing(self, frame: CallFrame) -> AbstractContextManager:
+    def enclosing(self, frame: CallFrame) -> AbstractContextManager[Any]:
         return nullcontext()
 
-    def auxiliary(self) -> AbstractContextManager:
+    def auxiliary(self) -> AbstractContextManager[None]:
         return nullcontext()
 
-    def fragment(self, frame: CallFrame) -> AbstractContextManager:
+    def fragment(self, frame: CallFrame) -> AbstractContextManager[None]:
         raise NotImplementedError
 
     def request_id(self, native_id: str) -> str:

@@ -157,7 +157,6 @@ class KvStorage:
 
 
 class PageAllocator:
-
     def __init__(self, peer: "WorkerPeer", size: int, page_size: int, layout: dict | None, implementation: str) -> None:
         self.peer = peer
         base = resolve(SYMBOLS.base_token_to_kv_pool_allocator)

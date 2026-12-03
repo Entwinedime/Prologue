@@ -4,18 +4,16 @@
 #include "core/templates/entries.hpp"
 #include "core/templates/production.hpp"
 #include "core/templates/template_io.hpp"
+#include "test_support.hpp"
 
 #include <limits>
-#include <stdexcept>
 
 namespace {
 
 using namespace prologue;
 using Json = nlohmann::json;
-
-void require(bool condition, const char * message) {
-    if (!condition) throw std::runtime_error(message);
-}
+using test::expect_throw;
+using test::require;
 
 void expression_contract() {
     const auto expression = read_expression(Json::parse(R"(["eq","x",["mul",1,["add",2,"y"]]])"));
@@ -36,24 +34,7 @@ void expression_contract() {
         0,
         { "mul", 0, { "add", std::numeric_limits<std::int64_t>::max(), 1 } }
     });
-    try {
-        static_cast<void>(invalid.evaluate({}));
-    }
-    catch (const std::overflow_error &) {
-        return;
-    }
-    throw std::runtime_error("logical operators and multiplication by zero check all operands");
-}
-
-template <class Run> void rejects(Run run, std::string_view message) {
-    try {
-        run();
-    }
-    catch (const std::invalid_argument & error) {
-        require(std::string_view(error.what()).find(message) != std::string_view::npos, error.what());
-        return;
-    }
-    throw std::runtime_error("invalid template accepted");
+    expect_throw<std::overflow_error>([&] { return invalid.evaluate({}); });
 }
 
 TemplateDefinition body(std::string role, std::set<std::string> parameters = {}) {
@@ -117,6 +98,7 @@ void selection_and_roundtrip() {
                         { { "width", 1 } })
                 .has_value(),
             "equivalent numeric keys select");
+
     const auto work = read_scope_work(Json::parse(R"({
         "members":[{"id":"r","context_tokens":5,"new_tokens":1,"generated_tokens":2,"committed_tokens":3}],
         "context":{"x":2},"callers":[{"name":"native"}],"continuation":{"mode":"test"},"preparation":{"replay":true},
@@ -142,9 +124,8 @@ void selection_and_roundtrip() {
         { 0, {}, false },
         Relation::Order
     });
-
     restored.definitions[0] = TemplateDefinition::freeze(std::move(cyclic));
-    rejects([&] { restored.validate_schedules(); }, "cyclic dependencies");
+    expect_throw([&] { restored.validate_schedules(); }, "cyclic dependencies");
 }
 
 void primitive_roundtrip() {
@@ -222,6 +203,7 @@ void row_writer_causality() {
             TensorBinding{ "input",  "table", 0, false,                            {}, "" },
             TensorBinding{   "row", "packed", 0, false, std::vector<std::size_t>{ 0 }, "" }
         };
+
         auto root = body("root");
         root.resources = row.resources;
         root.work.clear();
@@ -263,7 +245,7 @@ void serial_schedule() {
     split.work.push_back({ 0, WorkKind::Host, third, fourth });
     source.definitions.push_back(TemplateDefinition::freeze(split));
     source.entries.push_back({ "step", { "{}" }, frame(0, "root"), {} });
-    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
+    expect_throw([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
 
     split.edges = {
         { first,   last, Relation::Order },
@@ -274,7 +256,7 @@ void serial_schedule() {
         { 0, WorkKind::Host, first, fourth }
     };
     source.definitions[0] = TemplateDefinition::freeze(split);
-    rejects([&] { source.validate_schedules(); }, "crosses an unsplit serial resource boundary");
+    expect_throw([&] { source.validate_schedules(); }, "crosses an unsplit serial resource boundary");
 
     auto leaf = body("leaf");
     leaf.exports = { first, last };
@@ -293,7 +275,7 @@ void serial_schedule() {
     auto & root = source.entries.front().frame;
     root.definition = 1;
     root.children = { child, child };
-    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
+    expect_throw([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
 
     caller.edges.push_back({
         { 1, 0, false },
@@ -306,7 +288,7 @@ void serial_schedule() {
     leaf.events.push_back(0);
     source.definitions.push_back(TemplateDefinition::freeze(leaf));
     source.implementations.push_back({ source.local_contract(child, { 0 }).value(), 2, child.guard });
-    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
+    expect_throw([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
     source.implementations.clear();
 
     // A caller can provide the missing serial link inside a callee's schedule.
@@ -396,6 +378,7 @@ void compare_modes(const TemplateLibrary & source, const TemplateEntry & selecte
             }
         }
     }
+
     const CostLibrary costs(
         {
     },
@@ -434,6 +417,7 @@ void donor_and_packing() {
         0,
         "row-control"
     });
+
     auto child = frame(0, "child");
     child.resources = { 1 };
     child.bindings = read_scope_bindings(Json{
@@ -457,6 +441,7 @@ void donor_and_packing() {
                       std::make_shared<const RowPacking>(
                           RowPacking{ "table", Expression(1), Expression(8), { Expression(0), Expression(std::string("new_tokens")) } }) } }
     };
+
     const auto child_interface = source.call_interface(child);
     root.children.push_back({ child_interface,
                               { { "width", Expression(std::string("new_tokens")) } },
@@ -501,7 +486,7 @@ void donor_and_packing() {
         { "size", 0 }
     };
     const GraphInvocation invalid{ narrow, source.resources, work, "test", env, {} };
-    rejects([&] { source.instantiate(*selected, invalid, nullptr, InstantiationMode::Runtime); }, "packed rows exceed");
+    expect_throw([&] { source.instantiate(*selected, invalid, nullptr, InstantiationMode::Runtime); }, "packed rows exceed");
 }
 
 void state_and_transport_modes() {
@@ -518,6 +503,7 @@ void state_and_transport_modes() {
         "torch.bfloat16",
         { Expression(std::string("members")), Expression(4) }
     };
+
     definition.work.push_back({
         0,
         WorkKind::Transfer,
@@ -551,6 +537,7 @@ void state_and_transport_modes() {
     };
     source.entries.push_back({ "step", { "{}" }, std::move(bindings), {} });
     source.validate_schedules();
+
     const TemplateSelection selection(source);
     const auto env = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     for (const auto wire : { R"({"slots":[]})",
@@ -569,15 +556,17 @@ void state_and_transport_modes() {
 } // namespace
 
 int main() {
-    expression_contract();
-    selection_and_roundtrip();
-    primitive_roundtrip();
-    row_writer_causality();
-    serial_schedule();
-    donor_and_packing();
-    state_and_transport_modes();
-    require(canonical_json(Json::parse(R"({"é":[1,-0.0]})")) == canonical_json(Json::parse(R"({"é":[1.0,0]})")),
-            "canonical comparison normalizes integral floating point values");
-    require(canonical_json(0x1p63) != canonical_json(std::numeric_limits<std::int64_t>::max()),
-            "canonical comparison preserves out of range floating point values");
+    return test::run_tests([] {
+        expression_contract();
+        selection_and_roundtrip();
+        primitive_roundtrip();
+        row_writer_causality();
+        serial_schedule();
+        donor_and_packing();
+        state_and_transport_modes();
+        require(canonical_json(Json::parse(R"({"é":[1,-0.0]})")) == canonical_json(Json::parse(R"({"é":[1.0,0]})")),
+                "canonical comparison normalizes integral floating point values");
+        require(canonical_json(0x1p63) != canonical_json(std::numeric_limits<std::int64_t>::max()),
+                "canonical comparison preserves out of range floating point values");
+    });
 }

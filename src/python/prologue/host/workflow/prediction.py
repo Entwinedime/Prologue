@@ -218,7 +218,6 @@ class PredictionProcess:
         *,
         batch: bool,
     ) -> tuple[list[CommandOperand], list[CommandOperand]]:
-
         docker = ["docker", "run", "--rm", "--init", "--runtime", "runc", "--network", "none"]
         entry = ["--entrypoint", "/usr/bin/timeout"]
         allowance = ["--signal=KILL", f"{timeout}s"]

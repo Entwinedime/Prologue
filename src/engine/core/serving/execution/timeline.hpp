@@ -38,8 +38,6 @@ class Timeline {
 public:
     explicit Timeline(std::vector<Resource> resources, ExecutionObserver * observer = nullptr);
 
-    // All queue, rendezvous and control decisions are already edges in a fixed execution.
-
     // Accept a validated graph and bound input readiness; check resources, durations and boundary conditions here.
     std::vector<std::size_t> insert(const CoarseGraph & graph, const GraphTiming & timing, std::span<const ExecutionInput> inputs);
     std::optional<EventCompletion> advance(std::optional<std::int64_t> until_ns = {});
