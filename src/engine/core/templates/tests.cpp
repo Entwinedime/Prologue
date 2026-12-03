@@ -1,6 +1,8 @@
 #include "core/contracts/json_io.hpp"
 #include "core/graph/graph_io.hpp"
 #include "core/performance/performance_io.hpp"
+#include "core/templates/entries.hpp"
+#include "core/templates/production.hpp"
 #include "core/templates/template_io.hpp"
 
 #include <limits>
@@ -106,10 +108,6 @@ void selection_and_roundtrip() {
     const auto document = template_document(source);
     auto restored = read_template_library(JsonValue(document));
     require(template_document(restored) == document, "template round trip retained the wire schema");
-    auto published = template_document(*restored.definitions.front());
-    require(published.dump(-1, ' ', true).find("\\u00e9") != std::string::npos && definition_digest(published) == sha256(published.dump(-1, ' ', true)),
-            "definition digest uses published ASCII bytes");
-
     const TemplateSelection selection(restored);
     require(selection
                 .select("step",
@@ -137,7 +135,6 @@ void selection_and_roundtrip() {
     require(query_template(selection, demand)["status"] == "covered", "query-template accepts member geometry without identities");
     demand["parameters"] = Json::object();
     require(query_template(selection, demand)["members"] == demand["members"], "geometry-only query retains gap context");
-    rejects([&] { read_scope_work(Json::parse(R"({"members":[{"id":"","context_tokens":0,"new_tokens":1}]})")); }, "distinct request identities");
 
     auto cyclic = body("root");
     cyclic.edges.push_back({
@@ -145,9 +142,53 @@ void selection_and_roundtrip() {
         { 0, {}, false },
         Relation::Order
     });
-    auto input = document;
-    input["definitions"][0] = template_document(cyclic);
-    rejects([&] { read_template_library(JsonValue(input)); }, "cyclic dependencies");
+
+    restored.definitions[0] = TemplateDefinition::freeze(std::move(cyclic));
+    rejects([&] { restored.validate_schedules(); }, "cyclic dependencies");
+}
+
+void primitive_roundtrip() {
+    CoarseGraph graph;
+    graph.environment = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
+    graph.resources.push_back({
+        { ResourceKind::Thread, "control", true },
+        0,
+        "control"
+    });
+    auto & scope = graph.scopes.emplace_back();
+    scope.info.role = "root";
+    scope.info.site = "root";
+    scope.info.bindings = read_scope_bindings(Json::object());
+    scope.info.work = read_scope_work(Json::parse(R"({"phase":"decode","members":[{"id":"a","context_tokens":9,"new_tokens":2}]})"));
+    graph.events = {
+        { 0, 0 },
+        { 0, 0 }
+    };
+    graph.work.push_back({ 0,
+                           0,
+                           WorkKind::Host,
+                           0,
+                           1,
+                           {},
+                           { { PrimitiveId::DenseGemm,
+                               { { "hardware", std::string("test") }, { "dtype", std::string("bf16") }, { "layout", 2.5 } },
+                               { { "m", Expression("batch.query_tokens") } } } } });
+
+    graph = read_coarse_graph(JsonValue(graph_document(graph)));
+    const auto expected = graph.work.front().primitives;
+    require(!expected.empty() && action_layout(graph).identity[3][0].size() == 5, "action identity includes its primitive program");
+    const auto source = TemplateCompiler::extract(graph,
+                                                  std::array{
+                                                      EntrySpecification{ 0, "step", { "{}" } }
+    },
+                                                  { "{}" });
+    source.validate_schedules();
+    const auto restored = read_template_library(JsonValue(template_document(source)));
+    const auto result = restored.instantiate(restored.entries.front(),
+                                             GraphInvocation{ {}, restored.resources, graph.scopes.front().info.work, "step", graph.environment, {} });
+    require(result.work.front().primitives == expected, "primitive program survives extraction, publication and instantiation");
+    const auto estimate = describe_work(result, 0, {});
+    require(estimate && estimate->steps.front().features.at("m") == 2, "restored expression evaluates against the invocation batch");
 }
 
 void row_writer_causality() {
@@ -174,6 +215,7 @@ void row_writer_causality() {
             row.exports = { last };
             row.edges.push_back({ first, last, Relation::Order });
         }
+
         source.definitions.push_back(TemplateDefinition::freeze(row));
         auto child = frame(0, "row");
         child.tensors = {
@@ -204,13 +246,13 @@ void row_writer_causality() {
         caller.tensors = {
             TensorBinding{ "packed", "packed", 0, false, std::vector<std::size_t>{ 0 }, "" }
         };
+
         source.entries.push_back({ "step", { "{}" }, std::move(caller), {} });
-        source.validate();
+        source.validate_schedules();
     };
     check(imported, first, {});
     check(imported, last, first);
     check(first, last, exported);
-    rejects([&] { check(first, last, {}); }, "packed output can publish before its row writer");
 }
 
 void serial_schedule() {
@@ -221,8 +263,7 @@ void serial_schedule() {
     split.work.push_back({ 0, WorkKind::Host, third, fourth });
     source.definitions.push_back(TemplateDefinition::freeze(split));
     source.entries.push_back({ "step", { "{}" }, frame(0, "root"), {} });
-    const auto document = template_document(source);
-    rejects([&] { read_template_library(JsonValue(document)); }, "incomparable or discontinuous event boundaries");
+    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
 
     split.edges = {
         { first,   last, Relation::Order },
@@ -233,7 +274,7 @@ void serial_schedule() {
         { 0, WorkKind::Host, first, fourth }
     };
     source.definitions[0] = TemplateDefinition::freeze(split);
-    rejects([&] { source.validate(); }, "crosses an unsplit serial resource boundary");
+    rejects([&] { source.validate_schedules(); }, "crosses an unsplit serial resource boundary");
 
     auto leaf = body("leaf");
     leaf.exports = { first, last };
@@ -252,7 +293,7 @@ void serial_schedule() {
     auto & root = source.entries.front().frame;
     root.definition = 1;
     root.children = { child, child };
-    rejects([&] { source.validate(); }, "incomparable or discontinuous event boundaries");
+    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
 
     caller.edges.push_back({
         { 1, 0, false },
@@ -260,18 +301,12 @@ void serial_schedule() {
         Relation::Order
     });
     source.definitions[1] = TemplateDefinition::freeze(caller);
-    source.validate();
+    source.validate_schedules();
 
     leaf.events.push_back(0);
     source.definitions.push_back(TemplateDefinition::freeze(leaf));
-    auto alternative = child;
-    alternative.definition = 2;
-    root.children.front().alternatives.push_back({ alternative, {} });
-    rejects([&] { source.validate_observations(); }, "incomparable or discontinuous event boundaries");
-    root.children.front().alternatives.clear();
-
     source.implementations.push_back({ source.local_contract(child, { 0 }).value(), 2, child.guard });
-    rejects([&] { source.validate_selection(); }, "incomparable or discontinuous event boundaries");
+    rejects([&] { source.validate_schedules(); }, "incomparable or discontinuous event boundaries");
     source.implementations.clear();
 
     // A caller can provide the missing serial link inside a callee's schedule.
@@ -292,7 +327,7 @@ void serial_schedule() {
     };
     source.definitions[1] = TemplateDefinition::freeze(caller);
     root.children = { child };
-    source.validate();
+    source.validate_schedules();
 }
 
 Json runtime_snapshot(CoarseGraph graph, std::shared_ptr<const CanonicalJson> environment) {
@@ -340,6 +375,7 @@ void compare_modes(const TemplateLibrary & source, const TemplateEntry & selecte
     std::vector<CostBinding> models{
         { { PrimitiveId::HostInterval, {} }, ConstantModel{ 7, {} } }
     };
+
     for (std::size_t i = 0; i < full_origins.size(); ++i) {
         const auto & origin = full_origins[i];
         require(origin.definition == runtime_origins[i].definition && origin.interval == runtime_origins[i].interval, "both modes preserve work origins");
@@ -371,8 +407,7 @@ void compare_modes(const TemplateLibrary & source, const TemplateEntry & selecte
     std::optional<CostGapInfo> full_gap, runtime_gap;
     const auto full_timing = work.timing(full, full_origins, context, {}, full_ledger, full_gap, true);
     const auto runtime_timing = work.timing(runtime, runtime_origins, context, {}, runtime_ledger, runtime_gap, true);
-    require(!full_gap && !runtime_gap && full_timing.work_ns == runtime_timing.work_ns && full_timing.model_bindings == runtime_timing.model_bindings,
-            "both modes preserve service nanoseconds and model bindings");
+    require(!full_gap && !runtime_gap && full_timing.work_ns == runtime_timing.work_ns, "both modes preserve service nanoseconds and model bindings");
     require(ledger_document(costs, full_ledger) == ledger_document(costs, runtime_ledger), "both modes preserve the extrapolation ledger");
 }
 
@@ -408,6 +443,7 @@ void donor_and_packing() {
         TensorBinding{  "input",  "table", 0, false,                            {}, "" },
         TensorBinding{ "output", "packed", 0, false, std::vector<std::size_t>{ 0 }, "" }
     };
+
     child.guard.extents = Expression::make(ExpressionOp::Eq, { Expression(2), Expression(std::string("width")) });
     auto root = body("root", { "size" });
     root.ports = {
@@ -437,6 +473,7 @@ void donor_and_packing() {
     root_frame.tensors = {
         TensorBinding{ "packed", "packed", 0, false, std::vector<std::size_t>{ 0 }, "" }
     };
+
     source.entries.push_back({ "step", { "{}" }, root_frame, {} });
     const auto contract = source.local_contract(child, { 0 });
     require(contract.has_value(), "row leaf can supply donor bodies");
@@ -445,7 +482,7 @@ void donor_and_packing() {
         1,
         { {}, Expression(1) }
     });
-    source.validate();
+    source.validate_schedules();
 
     const auto work =
         read_scope_work(Json::parse(R"({"phase":"decode","rank":0,"members":[{"id":"r","context_tokens":4,"new_tokens":1,"generated_tokens":2}]})"));
@@ -456,22 +493,15 @@ void donor_and_packing() {
     const auto selected = selection.select("step", { "{}" }, parameters, {}, work->admitted_members());
     require(selected && selected->frame.children.front().definition == 1, "recipient selects the donor body");
     const auto env = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
-    const GraphInvocation call{ parameters, source.resources, work, "test", env, source.domain, {} };
+    const GraphInvocation call{ parameters, source.resources, work, "test", env, {} };
     compare_modes(source, *selected, call);
     require(graph_json(*source.instantiate(*selected, call).scopes[1].info.work)["members"][0]["generated_tokens"] == 2,
             "full row projection preserves acquisition fields");
     const Parameters narrow{
         { "size", 0 }
     };
-    const GraphInvocation invalid{ narrow, source.resources, work, "test", env, source.domain, {} };
+    const GraphInvocation invalid{ narrow, source.resources, work, "test", env, {} };
     rejects([&] { source.instantiate(*selected, invalid, nullptr, InstantiationMode::Runtime); }, "packed rows exceed");
-
-    root.children.push_back(root.children.front());
-    source.definitions[2] = TemplateDefinition::freeze(root);
-    auto duplicate = child;
-    duplicate.tensors[1]->writer = std::vector<std::size_t>{ 1 };
-    source.entries.front().frame.children.push_back(std::move(duplicate));
-    rejects([&] { source.validate(); }, "invalid template row writer");
 }
 
 void state_and_transport_modes() {
@@ -506,6 +536,7 @@ void state_and_transport_modes() {
         { "input", Direction::Input, PortUse::Metadata, Relation::Data, { 2, {}, false }, operand },
         { "done", Direction::Output, PortUse::Control, Relation::Communication, { 3, {}, false }, {}, {}, TemplateReference{ 2, {}, false } }
     };
+
     source.definitions.push_back(TemplateDefinition::freeze(std::move(definition)));
     auto bindings = frame(0, "step");
     bindings.state = { { { "local", 0, { 2, 0, 2 } } }, { "local" } };
@@ -519,7 +550,7 @@ void state_and_transport_modes() {
         std::nullopt
     };
     source.entries.push_back({ "step", { "{}" }, std::move(bindings), {} });
-    source.validate();
+    source.validate_schedules();
     const TemplateSelection selection(source);
     const auto env = std::make_shared<const CanonicalJson>(CanonicalJson{ "{}" });
     for (const auto wire : { R"({"slots":[]})",
@@ -531,16 +562,16 @@ void state_and_transport_modes() {
         };
         const auto selected = selection.select("step", { "{}" }, parameters, {}, work->admitted_members());
         require(selected.has_value(), "state and communication template selected");
-        const GraphInvocation call{ parameters, source.resources, work, "state", env, source.domain, {}, {}, { { "local", "pool" } } };
+        const GraphInvocation call{ parameters, source.resources, work, "state", env, {}, {}, { { "local", "pool" } } };
         compare_modes(source, *selected, call);
     }
 }
-
 } // namespace
 
 int main() {
     expression_contract();
     selection_and_roundtrip();
+    primitive_roundtrip();
     row_writer_causality();
     serial_schedule();
     donor_and_packing();

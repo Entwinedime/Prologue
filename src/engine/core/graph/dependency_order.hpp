@@ -50,8 +50,7 @@ ValidatedSchedule validate_schedule(std::span<const Resource> resources, std::sp
                                     std::span<const GraphEdge> edges);
 
 // Both graph qualification and time propagation need the same dependency order.
-template <class Adjacency>
-[[nodiscard]] std::vector<std::size_t> dependency_order(const Adjacency & successors) {
+template <class Adjacency> [[nodiscard]] std::vector<std::size_t> dependency_order(const Adjacency & successors) {
     std::vector<std::size_t> incoming(successors.size());
     for (std::size_t source = 0; source < successors.size(); ++source) {
         for (const auto target : successors[source]) ++incoming[target];

@@ -14,18 +14,8 @@ namespace prologue {
 class TemplateDefinition;
 struct ExternalGapInfo;
 
-class CostGap final : public std::runtime_error {
-public:
-    explicit CostGap(nlohmann::json details);
-    const nlohmann::json & details() const { return details_; }
-
-private:
-    nlohmann::json details_;
-};
-
 CostLibrary read_cost_library(const std::filesystem::path & path);
 CostLibrary decode_cost_library(const nlohmann::json & asset);
-WorkCosts bind_costs(const CostLibrary & library, const CanonicalJson & domain, std::span<const std::shared_ptr<const TemplateDefinition>> definitions);
 DomainContext read_domain_context(const std::filesystem::path & path);
 ExtrapolationPolicy extrapolation_policy(std::string_view mode, std::string_view ratio, ExtrapolationMode default_mode);
 

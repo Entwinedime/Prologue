@@ -2,12 +2,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <stdexcept>
 #include <dlfcn.h>
 #include <mutex>
+#include <stdexcept>
 #include <time.h>
-#include <unordered_map>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace {
 
@@ -40,7 +40,7 @@ std::unordered_map<std::uint64_t, Endpoint> endpoints;
 thread_local Posting posting;
 
 std::uint64_t timestamp() {
-    timespec now {};
+    timespec now{};
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) {
         failed.store(true, std::memory_order_relaxed);
         return 0;
@@ -48,8 +48,7 @@ std::uint64_t timestamp() {
     return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(now.tv_nsec);
 }
 
-template <typename Function>
-Function native(const char * symbol) {
+template <typename Function> Function native(const char * symbol) {
 
     // Python can load Torch locally. Resolve the definition from the loaded provider itself.
     static void * const library = dlopen("libtorch_cpu.so", RTLD_NOW | RTLD_NOLOAD);
@@ -61,7 +60,7 @@ Function native(const char * symbol) {
     return target;
 }
 
-void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) {
+void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) noexcept try {
     if (!posting.ticket) return;
 
     const std::scoped_lock lock(mutex);
@@ -69,8 +68,7 @@ void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) {
     if (posting.buffer) {
 
         // One Python point-to-point call may claim only one native buffer.
-        if (const auto old = pending.find(posting.buffer); old != pending.end() && old->second == posting.ticket)
-            pending.erase(old);
+        if (const auto old = pending.find(posting.buffer); old != pending.end() && old->second == posting.ticket) pending.erase(old);
         endpoints.erase(posting.ticket);
         posting = {};
         return;
@@ -81,7 +79,14 @@ void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) {
     }
 
     posting.buffer = buffer;
-    endpoints.emplace(posting.ticket, Endpoint{ receiving, { timestamp(), 0, 0, slot, peer, 0 } });
+    endpoints.emplace(posting.ticket,
+                      Endpoint{
+                          receiving,
+                          { timestamp(), 0, 0, slot, peer, 0 }
+    });
+}
+catch (...) {
+    failed.store(true, std::memory_order_relaxed);
 }
 
 using NativePost = void (*)(void *, int, std::uint64_t, std::size_t, std::size_t);
@@ -100,7 +105,8 @@ void complete(NativeCompletion original, void * buffer, bool receiving, int peer
                 }
             }
         }
-    } catch (...) {
+    }
+    catch (...) {
         failed.store(true, std::memory_order_relaxed);
     }
 
@@ -121,7 +127,8 @@ void complete(NativeCompletion original, void * buffer, bool receiving, int peer
             row->second.sample.completion_end_ns = end;
             row->second.sample.completion_thread = thread;
         }
-    } catch (...) {
+    }
+    catch (...) {
         failed.store(true, std::memory_order_relaxed);
     }
 }
@@ -136,7 +143,8 @@ extern "C" int prologue_gloo_begin_window() noexcept {
         failed.store(false, std::memory_order_relaxed);
         observing.store(true, std::memory_order_relaxed);
         return 0;
-    } catch (...) {
+    }
+    catch (...) {
         return -1;
     }
 }
@@ -146,7 +154,8 @@ extern "C" std::uint64_t prologue_gloo_begin_post(int receiving) noexcept {
         const std::scoped_lock lock(mutex);
         posting = observing.load(std::memory_order_relaxed) ? Posting{ next_ticket++, receiving != 0, nullptr } : Posting{};
         return posting.ticket;
-    } catch (...) {
+    }
+    catch (...) {
         failed.store(true, std::memory_order_relaxed);
         return 0;
     }
@@ -168,36 +177,27 @@ extern "C" int prologue_gloo_capture(const std::uint64_t * tickets, std::size_t 
         pending.clear();
         endpoints.clear();
         return valid && !failed.load(std::memory_order_relaxed) ? 0 : -1;
-    } catch (...) {
+    }
+    catch (...) {
         return -1;
     }
 }
 
 // Interpose the pinned TCP transport ABI without importing Torch types into the adapter.
-extern "C" void gloo_send(void *, int, std::uint64_t, std::size_t, std::size_t)
-    asm("_ZN4gloo9transport3tcp13UnboundBuffer4sendEimmm");
-extern "C" void gloo_receive(void *, int, std::uint64_t, std::size_t, std::size_t)
-    asm("_ZN4gloo9transport3tcp13UnboundBuffer4recvEimmm");
+extern "C" void gloo_send(void *, int, std::uint64_t, std::size_t, std::size_t) asm("_ZN4gloo9transport3tcp13UnboundBuffer4sendEimmm");
+extern "C" void gloo_receive(void *, int, std::uint64_t, std::size_t, std::size_t) asm("_ZN4gloo9transport3tcp13UnboundBuffer4recvEimmm");
 extern "C" void gloo_send_ready(void *, int) asm("_ZN4gloo9transport3tcp13UnboundBuffer20handleSendCompletionEi");
 extern "C" void gloo_receive_ready(void *, int) asm("_ZN4gloo9transport3tcp13UnboundBuffer20handleRecvCompletionEi");
 
 void gloo_send(void * buffer, int peer, std::uint64_t slot, std::size_t offset, std::size_t bytes) {
     static const auto original = native<NativePost>("_ZN4gloo9transport3tcp13UnboundBuffer4sendEimmm");
-    try {
-        track(buffer, false, peer, slot);
-    } catch (...) {
-        failed.store(true, std::memory_order_relaxed);
-    }
+    track(buffer, false, peer, slot);
     original(buffer, peer, slot, offset, bytes);
 }
 
 void gloo_receive(void * buffer, int peer, std::uint64_t slot, std::size_t offset, std::size_t bytes) {
     static const auto original = native<NativePost>("_ZN4gloo9transport3tcp13UnboundBuffer4recvEimmm");
-    try {
-        track(buffer, true, peer, slot);
-    } catch (...) {
-        failed.store(true, std::memory_order_relaxed);
-    }
+    track(buffer, true, peer, slot);
     original(buffer, peer, slot, offset, bytes);
 }
 

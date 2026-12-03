@@ -1,16 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "core/graph/state.hpp"
-#include "core/graph/types.hpp"
+#include "core/graph/graph.hpp"
 
 namespace prologue {
 
@@ -38,6 +39,7 @@ struct NativeSpan {
     WorkKind kind;
     bool supplied_operand;
     std::shared_ptr<const TensorCopy> copy{};
+    std::vector<PrimitiveStepSpec> primitives{};
 };
 
 struct NativeAnchor {
@@ -47,29 +49,9 @@ struct NativeAnchor {
     auto operator<=>(const NativeAnchor &) const = default;
 };
 
-struct NativePort {
-    std::string name;
-    Direction direction;
-    PortUse use;
-    Relation relation;
-    NativeAnchor at;
-    std::optional<TensorObservation> tensor;
-    std::optional<StreamWait<NativeAnchor>> wait{};
-    std::optional<NativeAnchor> rendezvous{};
-    std::string signal{};
-};
-
-struct NativeKvAccess {
-    KvAccess value;
-    NativeAnchor start;
-    NativeAnchor finish;
-};
-
-struct NativeSlotAccess {
-    SlotAccess value;
-    NativeAnchor start;
-    NativeAnchor finish;
-};
+using NativePort = BoundaryPort<NativeAnchor>;
+using NativeKvAccess = BoundedAccess<KvAccess, NativeAnchor>;
+using NativeSlotAccess = BoundedAccess<SlotAccess, NativeAnchor>;
 
 struct NativeScope {
     ScopeInfo info;
@@ -107,7 +89,18 @@ struct NativeObservation {
     std::vector<NativeSpan> spans;
     std::vector<NativeDependency> dependencies;
     std::optional<NativeMeasurements> measurements;
-
 };
+
+inline std::optional<std::int64_t> NativeMeasurements::time(std::size_t resource, NativeOrder order) const {
+    const auto & points = coordinates.at(resource);
+    const auto point = std::ranges::lower_bound(points, order, {}, &Coordinate::order);
+    if (point == points.end() || point->order != order) throw std::out_of_range("native coordinate is missing a time observation");
+    return point->time;
+}
+
+inline bool NativeResource::has_payload(NativeOrder begin, NativeOrder end) const {
+    const auto found = std::ranges::upper_bound(payload, begin, {}, &NativeRange::end);
+    return found != payload.end() && found->begin < end;
+}
 
 } // namespace prologue

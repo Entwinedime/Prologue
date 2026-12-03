@@ -51,5 +51,4 @@ GraphTiming GraphTiming::conditioned(const CoarseGraph & graph, std::vector<Serv
     }
     return result;
 }
-
 } // namespace prologue

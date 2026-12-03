@@ -113,3 +113,18 @@
 - 隔离容器（`--runtime runc --network none`）独立复核全部 5 项门禁全绿：`ruff check`（`py311`）0 告警、Python 3.11 / 3.12 兼容导入与 `verification/tests.py` 全通、离线与实时 Release C++ 引擎 TP2/PD/PP3 `verify structure` 全 `structure_matched`、Phase 1/2 封印与在线 `verify autonomous` 复核一致。
 
 **结论与交接：** Phase 5 显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 6（C++ 引擎、探针与共享层全量瘦身与现代提纯）**。
+
+## 2026-12-03 — Phase 6 收官（PASS，两轮收敛）：C++ 引擎、探针与共享层四层瘦身提纯与 18 原语接缝落地
+
+**范围：** 完成 **Phase 6（`src/engine/` + `src/probes/` + `src/shared/` + 根 `CMakeLists.txt`）** 及 3 处已登记的极薄 Python 同步点（`communications.py`、`profiling.py`、`deployment.py`，详见 [phase6/plan.md](phase6/plan.md) 与 [phase6/reviews/review-r2.md](phase6/reviews/review-r2.md)）。
+
+**核心改动与四层瘦身总账：**
+- **高门槛整块删减与依赖卸负**：删除 15 份冗余/碎小文件（`123 → 108`），删除独立二进制 `prologue_local_graphs`、6 条零调用/旧轨 CLI 子命令（`16 → 10`）、**`OpenSSL::Crypto` 外部依赖**与启动三遍自检自哈希、`ObservedBranch`/`alternatives`、`ResourceObserver` 与 4 个死 Trace 回调、`host_tails`/`ResourceTail`、单实现 `ServingControl`、`core/templates/validation.cpp`，以及探针中仅服务旧 `fixed` 轨道的 `eventfd_*`/`aclrtCreateEvent*`/`thread_activity` 内核 tracepoint 管线；完整保留支撑 `--local-shards` 单卡模拟的 `libprologue_ascend_weights.so` 与 `libprologue_gloo.so`。
+- **18 原语结构化接缝与去框架泄漏**：消除核心层对 `NpuCommunicator` 的硬编码依赖（生产者统一发 `"hccl"` + `CollectiveBackend` 枚举）；打通 `NativeSpan::primitives` → `CoarseProjection` → `coarsen` → `templates` → `work_features.cpp` 三级 `describe_work()` 与原生 `p2p_transfer`（含 `parse_primitive_id`、`PrimitiveStepSpec` 与 `Overloaded`）。
+- **去防御瘦身与 C++23 视觉可读性**：生产 `throw` 从 **563 → 170**（**-69.8%**，引擎 `551 → 166`），生产代码净减 **2,943 行**（`src/probes/` `1,971 → 1,550L`），真拆解 `coarsen.cpp::find_bursts`/`dependencies.cpp::insert`/`timeline.cpp::insert` 三大单体函数，最大连续非空行从 **101 → 34**（0 双空行、0 畸形空行、`.clang-format` 零改动），探针 CMake 统一升级至 C++23 并补齐 `runtime_timing_test` `LD_PRELOAD=` 清理。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p6-plan-a` || `p6-plan-b` → `p6-plan-merge`）→ GPT R1 实施 → R1 双审仲裁（4 项 Must Fix 并拒绝指标绑架式 LOC 压榨）→ GPT R2 实施 → R2 双独立 Gemini 审查与仲裁（[review-r2.md](phase6/reviews/review-r2.md)）一致裁决 **PASS**（0 Must Fix，全部临时 `.a.md`/`.b.md` 已清除）；
+- 隔离容器（`--runtime runc --network none`）全量实测全绿：GCC 13.3 Release/ASan+UBSan/TSan 5/5 CTest、GCC 11.4 探针 Release/ASan+UBSan/TSan 2/2 CTest、33/33 核心头零 `nlohmann`、`clang-format` 与 `ruff` 零告警、Phase 2 8 组 5,695 点 0 ns 等价、`action-layouts` 214 scopes 与 Python `prologue.verification.tests` 8/8 全通。
+
+**结论与交接：** Phase 6 显式提交并推送 `physics-modeling-and-modernization`，立即转入 **Phase 7A（Python 公共底座、平台/运行时底层与 SGLang 控制面重建）**。

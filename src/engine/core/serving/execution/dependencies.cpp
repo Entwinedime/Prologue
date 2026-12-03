@@ -20,15 +20,14 @@ std::pair<std::size_t, std::size_t> interval(const CoarseGraph & graph, std::siz
     const auto device = graph.resources.at(resource).kind == ResourceKind::Stream;
     const auto start = owner.port(device ? "device.enter" : "call.enter", Direction::Input).event;
     const auto finish = owner.port(device ? "device.complete" : "call.return", Direction::Output).event;
-    if (graph.events[start].resource != resource || graph.events[finish].resource != resource)
-        throw std::invalid_argument("tensor lifetime has no boundary on its declared resource");
     return { start, finish };
 }
-
 } // namespace
 
-GraphDependencies::GraphDependencies(KvPool & pool, ResourceService & resources, std::span<const Request> requests, ResourceObserver * observer)
-    : pool_(pool), resources_(resources), observer_(observer), pages_(pool.capacity().pages) {
+GraphDependencies::GraphDependencies(KvPool & pool, ResourceService & resources, std::span<const Request> requests)
+    : pool_(pool),
+      resources_(resources),
+      pages_(pool.capacity().pages) {
     for (std::size_t index = 0; index < requests.size(); ++index) requests_.emplace(requests[index].id, index);
 }
 
@@ -91,18 +90,136 @@ GraphDependencies::Contents & GraphDependencies::page_contents(std::size_t page,
     return contents[layers_.at(layer)];
 }
 
-std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Timeline & timeline, const GraphTiming & timing,
-                                                   const std::map<std::string, GraphDependencies *> & pools, std::optional<ExecutionInput> external_order) {
+struct GraphDependencies::Invocation {
     std::set<std::string> exposed;
-    for (const auto & port : graph.scopes.front().ports) {
-        if (port.use == PortUse::Data && port.direction == Direction::Output) exposed.insert(port.tensor->storage);
-    }
 
-    // Aliased ports may expose one access repeatedly; distinct ranges, modes and event intervals stay distinct.
+    // Aliased ports may expose one access repeatedly; distinct ranges and modes stay distinct.
     std::unordered_map<Contents *, std::set<Access>> accesses;
     std::map<std::size_t, std::vector<std::pair<Contents *, Access>>> uninitialized;
     std::map<std::tuple<std::string, std::string, std::int64_t, std::int64_t>, std::vector<KvPageRange>> page_bindings;
-    std::map<std::tuple<std::string, std::string, std::string>, std::size_t> state_bindings;
+};
+
+void GraphDependencies::bind_data_ports(Invocation & binding, const CoarseGraph & graph, std::size_t scope) {
+    const auto & node = graph.scopes[scope];
+    for (const auto & port : node.ports) {
+        if (port.use != PortUse::Data) continue;
+        const auto & tensor = *port.tensor;
+
+        // Empty views carry a shape and storage identity, but read or overwrite no contents.
+        if (std::ranges::find(tensor.shape, 0) != tensor.shape.end()) continue;
+        if (tensor.allocation && !binding.exposed.contains(tensor.storage)) continue;
+        auto & contents = tensors_[tensor.storage];
+        const auto resource = graph.events[port.event].resource;
+        if (port.direction == Direction::Input) {
+
+            // The declared input boundary locates consumption, including a host read completed by return.
+            const auto finish = interval(graph, scope, resource).second;
+            binding.accesses[&contents].insert({ 0, 1, false, port.event, finish });
+            if (!tensor.writer) {
+                const auto producer = values_.find(tensor.storage);
+                if (producer == values_.end() || producer->second.first != tensor.version)
+                    throw std::invalid_argument("no producer for target input " + node.info.site + ":" + port.name);
+                dependencies_.emplace_back(producer->second.second, port.event, Relation::Data);
+            }
+        }
+        if (tensor.writer) {
+            const auto [start, finish] = interval(graph, *tensor.writer, resource);
+            binding.accesses[&contents].insert({ 0, 1, true, start, finish });
+        }
+    }
+}
+
+void GraphDependencies::bind_state_accesses(Invocation & binding, const GraphScope & node, const Pools & pools) {
+    for (const auto & access : node.slot_accesses) {
+        auto & owner = *pools.at(access.value.pool);
+        for (const auto & request : access.value.requests) {
+            const auto slot = owner.resources_.slot(access.value.field, owner.requests_.at(request));
+            auto & contents = owner.slots_[{ slot, access.value.field }];
+            const bool write = access.value.access == StateAccess::Write;
+            Access region{ 0, 1, write, access.start, access.finish };
+            if (!access.value.publication.empty()) region.publication = { owner.requests_.at(request), access.value.publication };
+            binding.accesses[&contents].insert(region);
+            if (!write && !contents.covers(0, 1)) binding.uninitialized[access.start].emplace_back(&contents, region);
+        }
+    }
+    for (const auto & access : node.kv_accesses) {
+
+        // One-sided transfers update the destination owner's contents without inventing a receive invocation.
+        auto & owner = *pools.at(access.value.pool);
+        for (const auto & region : access.value.regions) {
+
+            // Every layer in this invocation uses the same physical mapping for a request range.
+            const auto [mapping, added] = binding.page_bindings.try_emplace({ access.value.pool, region.request, region.begin, region.end });
+            if (added) mapping->second = owner.pool_.ranges(owner.requests_.at(region.request), region.begin, region.end);
+
+            for (const auto & range : mapping->second) {
+                auto & contents = owner.page_contents(range.page, access.value.layer);
+                const bool write = access.value.access == StateAccess::Write;
+                for (const auto & [begin, end] : access.value.slice.ranges(range.begin, range.end)) {
+                    const Access interval{ begin, end, write, access.start, access.finish };
+                    binding.accesses[&contents].insert(interval);
+                    if (!write && !contents.covers(begin, end)) binding.uninitialized[access.start].emplace_back(&contents, interval);
+                }
+            }
+        }
+    }
+}
+
+void GraphDependencies::check_uninitialized_reads(const Invocation & binding, const CoarseGraph & graph) {
+    if (binding.uninitialized.empty()) return;
+    std::vector<std::vector<std::size_t>> predecessors(graph.events.size());
+    for (const auto & edge : graph.edges) predecessors[edge.target].push_back(edge.source);
+    for (const auto & work : graph.work) predecessors[work.finish].push_back(work.start);
+
+    for (const auto & [start, reads] : binding.uninitialized) {
+
+        // Only causally completed local writes can initialize a read; source numbering implies no order.
+        std::vector<bool> preceding(graph.events.size());
+        std::vector<std::size_t> pending{ start };
+        preceding[start] = true;
+        while (!pending.empty()) {
+            const auto event = pending.back();
+            pending.pop_back();
+            for (const auto previous : predecessors[event]) {
+                if (preceding[previous]) continue;
+                preceding[previous] = true;
+                pending.push_back(previous);
+            }
+        }
+        for (const auto & [contents, read] : reads) {
+            ranges_.assign(contents->initialized.begin(), contents->initialized.end());
+
+            for (const auto & access : binding.accesses.at(contents)) {
+                if (access.write && preceding[access.finish]) ranges_.emplace_back(access.begin, access.end);
+            }
+            std::ranges::sort(ranges_);
+            auto covered = read.begin;
+            for (const auto & [begin, end] : ranges_) {
+                if (begin > covered) break;
+                covered = std::max(covered, end);
+            }
+            if (covered < read.end)
+                throw std::invalid_argument("state read at boundary " + std::to_string(start) + " has no causally preceding write for its full range");
+        }
+    }
+}
+
+void GraphDependencies::commit_outputs(const Invocation & binding, const CoarseGraph & graph, std::span<const std::size_t> events) {
+    for (auto & [contents, current] : binding.accesses) contents->commit(current, events);
+    for (const auto & port : graph.scopes.front().ports) {
+        if (port.use == PortUse::Signal && port.direction == Direction::Output) signals_.emplace(port.signal, events[port.event]);
+        if (port.use != PortUse::Data || port.direction != Direction::Output || !port.tensor->writer) continue;
+        values_.insert_or_assign(port.tensor->storage, std::pair{ port.tensor->version, events[port.event] });
+    }
+}
+
+std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Timeline & timeline, const GraphTiming & timing, const Pools & pools,
+                                                   std::optional<ExecutionInput> external_order) {
+    Invocation binding;
+    for (const auto & port : graph.scopes.front().ports) {
+        if (port.use == PortUse::Data && port.direction == Direction::Output) binding.exposed.insert(port.tensor->storage);
+    }
+
     dependencies_.clear();
     inputs_.clear();
 
@@ -129,112 +246,15 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
         }
         else if (producer) throw std::invalid_argument("completion signal generation was already published: " + port.signal);
     }
+
     for (std::size_t scope = 0; scope < graph.scopes.size(); ++scope) {
-        const auto & node = graph.scopes[scope];
-        for (const auto & port : node.ports) {
-            if (port.use != PortUse::Data) continue;
-            const auto & tensor = *port.tensor;
-
-            // Empty views carry a shape and storage identity, but read or overwrite no contents.
-            if (std::ranges::find(tensor.shape, 0) != tensor.shape.end()) continue;
-            if (tensor.allocation && !exposed.contains(tensor.storage)) continue;
-            auto & contents = tensors_[tensor.storage];
-            const auto resource = graph.events[port.event].resource;
-            if (port.direction == Direction::Input) {
-
-                // The declared input boundary locates consumption, including a host read completed by return.
-                const auto finish = interval(graph, scope, resource).second;
-                accesses[&contents].insert({ 0, 1, false, port.event, finish });
-                if (!tensor.writer) {
-                    const auto producer = values_.find(tensor.storage);
-                    if (producer == values_.end() || producer->second.first != tensor.version)
-                        throw std::invalid_argument("no producer for target input " + node.info.site + ":" + port.name);
-                    dependencies_.emplace_back(producer->second.second, port.event, Relation::Data);
-                }
-            }
-            if (tensor.writer) {
-                const auto [start, finish] = interval(graph, *tensor.writer, resource);
-                accesses[&contents].insert({ 0, 1, true, start, finish });
-            }
-        }
-        for (const auto & access : node.slot_accesses) {
-            auto & owner = *pools.at(access.value.pool);
-            for (const auto & request : access.value.requests) {
-                const auto slot = owner.resources_.slot(access.value.field, owner.requests_.at(request));
-                auto & contents = owner.slots_[{ slot, access.value.field }];
-                const bool write = access.value.access == StateAccess::Write;
-                Access region{ 0, 1, write, access.start, access.finish };
-                if (!access.value.publication.empty()) region.publication = { owner.requests_.at(request), access.value.publication };
-                accesses[&contents].insert(region);
-                if (!write && !contents.covers(0, 1)) uninitialized[access.start].emplace_back(&contents, region);
-
-                // Record the address actually used by execution once, without replaying field allocation for diagnostics.
-                if (observer_) state_bindings.try_emplace({ access.value.pool, access.value.field, request }, slot);
-            }
-        }
-        for (const auto & access : node.kv_accesses) {
-
-            // One-sided transfers update the destination owner's contents without inventing a receive invocation.
-            auto & owner = *pools.at(access.value.pool);
-            for (const auto & region : access.value.regions) {
-
-                // Every layer in this invocation uses the same physical mapping for a request range.
-                const auto [mapping, added] = page_bindings.try_emplace({ access.value.pool, region.request, region.begin, region.end });
-                if (added) mapping->second = owner.pool_.ranges(owner.requests_.at(region.request), region.begin, region.end);
-
-                for (const auto & range : mapping->second) {
-                    auto & contents = owner.page_contents(range.page, access.value.layer);
-                    const bool write = access.value.access == StateAccess::Write;
-                    for (const auto & [begin, end] : access.value.slice.ranges(range.begin, range.end)) {
-                        const Access interval{ begin, end, write, access.start, access.finish };
-                        accesses[&contents].insert(interval);
-                        if (!write && !contents.covers(begin, end)) uninitialized[access.start].emplace_back(&contents, interval);
-                    }
-                }
-            }
-        }
+        bind_data_ports(binding, graph, scope);
+        bind_state_accesses(binding, graph.scopes[scope], pools);
     }
-
-    if (!uninitialized.empty()) {
-        std::vector<std::vector<std::size_t>> predecessors(graph.events.size());
-        for (const auto & edge : graph.edges) predecessors[edge.target].push_back(edge.source);
-        for (const auto & work : graph.work) predecessors[work.finish].push_back(work.start);
-
-        for (const auto & [start, reads] : uninitialized) {
-
-            // Only causally completed local writes can initialize a read; source numbering implies no order.
-            std::vector<bool> preceding(graph.events.size());
-            std::vector<std::size_t> pending{ start };
-            preceding[start] = true;
-            while (!pending.empty()) {
-                const auto event = pending.back();
-                pending.pop_back();
-                for (const auto previous : predecessors[event]) {
-                    if (preceding[previous]) continue;
-                    preceding[previous] = true;
-                    pending.push_back(previous);
-                }
-            }
-            for (const auto & [contents, read] : reads) {
-                ranges_.assign(contents->initialized.begin(), contents->initialized.end());
-
-                for (const auto & access : accesses.at(contents)) {
-                    if (access.write && preceding[access.finish]) ranges_.emplace_back(access.begin, access.end);
-                }
-                std::ranges::sort(ranges_);
-                auto covered = read.begin;
-                for (const auto & [begin, end] : ranges_) {
-                    if (begin > covered) break;
-                    covered = std::max(covered, end);
-                }
-                if (covered < read.end)
-                    throw std::invalid_argument("state read at boundary " + std::to_string(start) + " has no causally preceding write for its full range");
-            }
-        }
-    }
+    check_uninitialized_reads(binding, graph);
 
     // Only earlier invocations contribute hazards here; each action owns its internal causal graph.
-    for (auto & [contents, current] : accesses) {
+    for (auto & [contents, current] : binding.accesses) {
         contents->prune(timeline);
         for (const auto & access : current) {
             for (const auto & previous : contents->active) {
@@ -252,26 +272,9 @@ std::vector<std::size_t> GraphDependencies::insert(const CoarseGraph & graph, Ti
     if (external_order) inputs_.push_back(*external_order);
     for (const auto & [source, target, relation] : dependencies_) inputs_.push_back({ source, target, relation });
     const auto events = timeline.insert(graph, timing, inputs_);
+
     observations_.clear();
-
-    if (observer_) {
-        for (const auto & [key, ranges] : page_bindings) {
-            const auto & [pool, request, begin, end] = key;
-            const auto & owner = *pools.at(pool);
-            observer_->bound(events.at(entered), pool, request, owner.pool_.residence(owner.requests_.at(request)).slot, begin, ranges);
-        }
-        for (const auto & [key, slot] : state_bindings) {
-            const auto & [pool, field, request] = key;
-            observer_->state_bound(events.at(entered), pool, field, request, slot);
-        }
-    }
-
-    for (auto & [contents, current] : accesses) contents->commit(current, events);
-    for (const auto & port : graph.scopes.front().ports) {
-        if (port.use == PortUse::Signal && port.direction == Direction::Output) signals_.emplace(port.signal, events[port.event]);
-        if (port.use != PortUse::Data || port.direction != Direction::Output || !port.tensor->writer) continue;
-        values_.insert_or_assign(port.tensor->storage, std::pair{ port.tensor->version, events[port.event] });
-    }
+    commit_outputs(binding, graph, events);
     return events;
 }
 
@@ -282,8 +285,7 @@ std::optional<std::size_t> GraphDependencies::signal(const std::string & name) c
 
 void GraphDependencies::observe_completion(std::size_t event) { observations_.insert(event); }
 
-void GraphDependencies::retain(std::span<const std::string_view> sorted_bindings, const Timeline & timeline,
-                               std::vector<std::size_t> & events) {
+void GraphDependencies::retain(std::span<const std::string_view> sorted_bindings, const Timeline & timeline, std::vector<std::size_t> & events) {
     const auto unbound = [bindings = sorted_bindings](const auto & entry) mutable {
         const std::string_view name = entry.first;
         while (!bindings.empty() && bindings.front() < name) bindings = bindings.subspan(1);
@@ -303,5 +305,4 @@ void GraphDependencies::retain(std::span<const std::string_view> sorted_bindings
     for (const auto & [_, value] : values_) events.push_back(value.second);
     for (const auto & [_, event] : signals_) events.push_back(event);
 }
-
 } // namespace prologue

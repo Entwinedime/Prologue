@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstddef>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -24,7 +24,7 @@ namespace prologue {
 // One pool's physical contents; logical allocation and prefix ownership stay in KvPool.
 class GraphDependencies {
 public:
-    GraphDependencies(KvPool & pool, ResourceService & resources, std::span<const Request> requests, ResourceObserver * observer = nullptr);
+    GraphDependencies(KvPool & pool, ResourceService & resources, std::span<const Request> requests);
     std::vector<std::size_t> insert(const CoarseGraph & graph, Timeline & timeline, const GraphTiming & timing,
                                     const std::map<std::string, GraphDependencies *> & pools, std::optional<ExecutionInput> external_order);
     void invalidate(const ResourceChanges & changes, const Timeline & timeline);
@@ -54,12 +54,18 @@ private:
         void commit(const std::set<Access> & accesses, std::span<const std::size_t> events);
     };
 
+    using Pools = std::map<std::string, GraphDependencies *>;
+    struct Invocation;
+
+    void bind_data_ports(Invocation & binding, const CoarseGraph & graph, std::size_t scope);
+    void bind_state_accesses(Invocation & binding, const GraphScope & node, const Pools & pools);
+    void check_uninitialized_reads(const Invocation & binding, const CoarseGraph & graph);
+    void commit_outputs(const Invocation & binding, const CoarseGraph & graph, std::span<const std::size_t> events);
     void invalidate_slot(std::size_t slot, const std::string & field, const Timeline & timeline);
     Contents & page_contents(std::size_t page, std::int64_t layer);
 
     KvPool & pool_;
     ResourceService & resources_;
-    ResourceObserver * observer_;
     std::map<std::string, std::size_t> requests_;
     std::map<std::string, Contents> tensors_;
     std::vector<std::vector<Contents>> pages_;

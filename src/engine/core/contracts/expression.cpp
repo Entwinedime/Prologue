@@ -70,7 +70,6 @@ constexpr std::array operations{
     ExpressionOperator{ [](Integer a, Integer b) -> Integer { return a != 0 && b != 0; } },
     ExpressionOperator{ [](Integer a, Integer b) -> Integer { return a != 0 || b != 0; } },
 };
-
 } // namespace
 
 Expression::Expression(std::int64_t value) : value_(value) {}
@@ -190,5 +189,4 @@ bool Expression::parameterized() const {
 
     return false;
 }
-
 } // namespace prologue

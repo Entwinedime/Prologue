@@ -78,7 +78,6 @@ struct KvSlice {
     std::int64_t begin;
     std::int64_t end;
 
-    void validate() const;
     std::vector<std::pair<std::int64_t, std::int64_t>> ranges(std::int64_t token_begin, std::int64_t token_end) const;
     auto operator<=>(const KvSlice &) const = default;
 };

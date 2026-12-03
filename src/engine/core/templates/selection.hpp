@@ -65,9 +65,10 @@ public:
                                                          std::span<const BatchMember> members = {}, const ScopeWork * context = nullptr) const;
     std::expected<std::optional<TemplateMatch>, TemplateGapInfo> query(std::string_view action, const CanonicalJson & condition, const Parameters & parameters,
                                                                        const std::map<std::string, StateBindings> & state_inputs, const ScopeWork & work) const;
-    void validate_branches(const TemplateFrame & frame) const;
 
 private:
+    friend class TemplateLibrary;
+
     struct Candidate {
         const TemplateFrame * bindings;
         std::size_t definition;

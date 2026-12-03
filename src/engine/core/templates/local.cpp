@@ -26,7 +26,6 @@ public:
             add(frame.children[child], position);
             position.pop_back();
         }
-        for (const auto & alternative : frame.alternatives) add(alternative.frame, position);
     }
 
 private:
@@ -37,7 +36,6 @@ private:
 bool closed_leaf(const TemplateDefinition & body) {
     return body.children.empty() && body.imports.empty() && body.kv_accesses.empty() && body.slot_accesses.empty();
 }
-
 } // namespace
 
 TemplateLeafImports::TemplateLeafImports(TemplateLibrary & target) : target_(target) {
@@ -51,7 +49,7 @@ TemplateLeafImports::TemplateLeafImports(TemplateLibrary & target) : target_(tar
 }
 
 std::optional<std::size_t> TemplateLeafImports::add(SharedTemplateDefinition body, const TemplateEntry & source,
-                                                   std::span<const std::size_t> resource_bindings) {
+                                                    std::span<const std::size_t> resource_bindings) {
     if (!closed_leaf(*body) || source.frame.communication || source.frame.bindings->raw_json != "{}") return std::nullopt;
     for (const auto & tensor : source.frame.tensors) {
         if (tensor && (!tensor->buffer.empty() || (tensor->external && tensor->writer))) return std::nullopt;
@@ -74,15 +72,13 @@ std::optional<std::size_t> TemplateLeafImports::add(SharedTemplateDefinition bod
     frame.resources.assign(resource_bindings.begin(), resource_bindings.end());
     for (std::size_t left = 0; left < original_resources.size(); ++left) {
         for (std::size_t right = 0; right < left; ++right) {
-            if ((original_resources[left] == original_resources[right]) != (frame.resources[left] == frame.resources[right]))
-                return std::nullopt;
+            if ((original_resources[left] == original_resources[right]) != (frame.resources[left] == frame.resources[right])) return std::nullopt;
         }
     }
 
     if (changes_roles) {
         auto rebound = *body;
-        for (std::size_t index = 0; index < resource_bindings.size(); ++index)
-            rebound.resources[index].role = target_.resources[resource_bindings[index]].role;
+        for (std::size_t index = 0; index < resource_bindings.size(); ++index) rebound.resources[index].role = target_.resources[resource_bindings[index]].role;
         body = TemplateDefinition::freeze(std::move(rebound));
     }
     const auto & definition = *body;
@@ -181,8 +177,7 @@ void TemplateLibrary::link_local_implementations(std::span<TemplateLibrary *> li
                     library.implementations.push_back({ contract, found->second, candidate.guard });
             }
         }
-        library.validate();
+        library.validate_schedules();
     }
 }
-
 } // namespace prologue

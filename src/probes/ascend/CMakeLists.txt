@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(prologue_ascend LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -24,7 +24,7 @@ if(PROLOGUE_PROBE_TESTS_ONLY)
     target_compile_definitions(runtime_timing_test PRIVATE PROLOGUE_TIMING_TEST)
     target_compile_options(runtime_timing_test PRIVATE ${probe_warnings})
     target_link_libraries(runtime_timing_test PRIVATE Threads::Threads)
-    add_test(NAME runtime_timing_test COMMAND runtime_timing_test)
+    add_test(NAME runtime_timing_test COMMAND "${CMAKE_COMMAND}" -E env "LD_PRELOAD=" "$<TARGET_FILE:runtime_timing_test>")
     if(TARGET prologue_ascend_observer)
         # Sanitizers need their own dlsym during initialization, before the tested hooks run.
         file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test-observer.map" CONTENT "{ local: dlsym; };\n")

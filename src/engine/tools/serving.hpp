@@ -1,5 +1,6 @@
 #pragma once
 
+#include <expected>
 #include <filesystem>
 #include <optional>
 
@@ -20,9 +21,9 @@ struct ServingOptions {
     std::optional<GapCollectionConfig> collection{};
 };
 
-std::optional<nlohmann::json> serve_one(const std::filesystem::path & templates, const std::filesystem::path & task, const std::filesystem::path & output,
-                                        const ServingOptions & options);
-void serve_batch(const std::filesystem::path & templates, const std::filesystem::path & setup,
-                 const std::filesystem::path & jobs, const ServingOptions & options);
+std::expected<std::optional<nlohmann::json>, nlohmann::json> serve_one(const std::filesystem::path & templates, const std::filesystem::path & task,
+                                                                       const std::filesystem::path & output, const ServingOptions & options);
+void serve_batch(const std::filesystem::path & templates, const std::filesystem::path & setup, const std::filesystem::path & jobs,
+                 const ServingOptions & options);
 
 } // namespace prologue

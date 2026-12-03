@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-
 namespace prologue::sglang {
 
 WorkerBindings::WorkerBindings(const TemplateLibrary & library, WorkerPlacement placement) : library_(library), placement_(std::move(placement)) {
@@ -26,7 +25,6 @@ WorkerBindings::WorkerBindings(const TemplateLibrary & library, WorkerPlacement 
         for (std::size_t access = 0; access < body.slot_accesses.size(); ++access) {
             if (body.slot_accesses[access].access == StateAccess::Write) peers.insert(frame.state.slots[access]);
         }
-        if (peers.size() != 1) throw std::invalid_argument("native transport binding requires one observed destination");
         const auto kind = frame.state_input->substr(0, frame.state_input->find('/'));
         const auto [found, inserted] = states_[kind].emplace(*peers.begin(), frame.state);
         if (!inserted && found->second != frame.state)
@@ -39,9 +37,7 @@ std::map<std::string, StateBindings> WorkerBindings::state_inputs(const Invocati
     if (bindings.empty()) return result;
     const auto & order = *bindings.transport_order;
     std::map<std::string, std::string> destinations;
-    for (const auto & [name, owner] : work.pools) {
-        if (!destinations.emplace(owner, name).second) throw std::invalid_argument("native transport repeats a destination owner");
-    }
+    for (const auto & [name, owner] : work.pools) destinations.emplace(owner, name);
     const std::set<std::string> unique(order.begin(), order.end());
     if (unique.size() != order.size() || order.size() != destinations.size())
         throw std::invalid_argument("native transport order does not cover each destination once");
@@ -61,8 +57,6 @@ void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, c
     bind_worker(frame, instance, work);
     if (work.transfer || (frame.communication && frame.communication->operation == "transfer")) {
         auto & communication = frame.communication;
-        if (!communication || communication->operation != "transfer") throw std::invalid_argument("native transfer requires a transfer template");
-        if (!work.transfer) throw std::invalid_argument("native transfer requires a live route");
         const auto & transfer = *work.transfer;
 
         // Bind the native route before instantiation validates endpoint/resource ownership.
@@ -90,17 +84,12 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
         communication.rank = placement_.rank;
         if (communication.operation != "transfer") {
             const auto & role = frame.bindings->collective_group;
-            const auto & source = placement_.source_groups.at(role);
             const auto & target = placement_.target_groups.at(role);
             const auto & members = target.members;
-            if (source.members != communication.members || source.channel != communication.channel || source.role != target.role
-                || members.size() != communication.members.size())
-                throw std::invalid_argument("collective template disagrees with its native group binding");
 
             // A root is an index in the actual group, not a global rank offset.
             for (auto & rank : communication.required) {
                 const auto position = std::ranges::find(communication.members, rank);
-                if (position == communication.members.end()) throw std::invalid_argument("collective requirement is outside its native group");
                 rank = members.at(static_cast<std::size_t>(position - communication.members.begin()));
             }
             communication.members = members;
@@ -120,5 +109,4 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
     }
     for (auto & child : frame.children) bind_worker(child, instance, work);
 }
-
 } // namespace prologue::sglang

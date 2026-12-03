@@ -1,7 +1,5 @@
 #include "core/graph/projection.hpp"
 
-#include "core/graph/coarsen.hpp"
-
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -60,7 +58,7 @@ public:
                 add(access.finish);
             }
             for (const auto & port : scope.ports) {
-                add(port.at);
+                add(port.event);
 
                 if (port.wait) add(port.wait->begin);
                 if (port.rendezvous) add(*port.rendezvous);
@@ -102,9 +100,12 @@ private:
             const bool payload = region.kind == WorkKind::Host || region.supplied_operand || observation_.resources[resource].has_payload(begin, end);
             if (timed && payload) {
 
-                // Only the entire native copy carries the measured operand. An internal cut cannot copy it twice.
-                const auto copy = begin == region.begin && end == region.end ? region.copy : nullptr;
-                graph_.work.push_back({ region.scope, resource, region.kind, start, finish, copy });
+                // Only an intact span owns its full operand and declared physical work.
+                auto & work = graph_.work.emplace_back(region.scope, resource, region.kind, start, finish);
+                if (begin == region.begin && end == region.end) {
+                    work.copy = region.copy;
+                    work.primitives = region.primitives;
+                }
                 if (evidence_) evidence_->work_spans.push_back(*span);
                 return;
             }
@@ -198,7 +199,6 @@ private:
     std::vector<SerialEvents> serial_events_;
     std::vector<std::size_t> service_first_;
 };
-
 } // namespace
 
 ProjectedGraph CoarseProjection::project(NativeObservation observation, bool include_evidence) {
@@ -220,8 +220,7 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     ResourceProjection projection(observation, graph, evidence);
     projection.project();
     if (evidence) {
-        for (auto & event : evidence->events)
-            event.time_ns = observation.measurements->time(observation.spans[event.span].resource, event.order);
+        for (auto & event : evidence->events) event.time_ns = observation.measurements->time(observation.spans[event.span].resource, event.order);
     }
 
     graph.environment = std::move(observation.environment);
@@ -233,7 +232,7 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
         for (auto & access : observation.scopes[scope].slot_accesses)
             graph.scopes[scope].slot_accesses.push_back({ std::move(access.value), projection.event(access.start), projection.event(access.finish) });
         for (auto & port : observation.scopes[scope].ports) {
-            GraphPort boundary{ std::move(port.name), port.direction, port.use, port.relation, projection.event(port.at), std::move(port.tensor) };
+            GraphPort boundary{ std::move(port.name), port.direction, port.use, port.relation, projection.event(port.event), std::move(port.tensor) };
             if (port.wait) boundary.wait = StreamWait<std::size_t>{ port.wait->resource, projection.event(port.wait->begin) };
             if (port.rendezvous) boundary.rendezvous = projection.event(*port.rendezvous);
             boundary.signal = std::move(port.signal);
@@ -253,5 +252,4 @@ ProjectedGraph CoarseProjection::project(NativeObservation observation, bool inc
     graph.validate();
     return result;
 }
-
 } // namespace prologue

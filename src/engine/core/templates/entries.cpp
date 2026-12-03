@@ -60,8 +60,7 @@ public:
             for (const auto & access : source.scopes[scope].slot_accesses) {
                 retain(access.start, access.finish);
                 if (access.value.access == StateAccess::Read) {
-                    for (const auto & request : access.value.requests)
-                        slot_inputs_[access.start].emplace(access.value.pool, access.value.field, request);
+                    for (const auto & request : access.value.requests) slot_inputs_[access.start].emplace(access.value.pool, access.value.field, request);
                 }
             }
             for (const auto & port : source.scopes[scope].ports) {
@@ -126,7 +125,13 @@ public:
         }
         for (const auto identity : work_ids_) {
             const auto & piece = source_.work[identity];
-            graph_.work.push_back({ scope_ids_.at(piece.scope), piece.resource, piece.kind, event_ids_.at(piece.start), event_ids_.at(piece.finish), piece.copy });
+            graph_.work.push_back({ scope_ids_.at(piece.scope),
+                                    piece.resource,
+                                    piece.kind,
+                                    event_ids_.at(piece.start),
+                                    event_ids_.at(piece.finish),
+                                    piece.copy,
+                                    piece.primitives });
         }
         for (const auto & [target, _] : event_ids_) {
             for (const auto identity : extraction_.incoming_[target]) connect(source_.edges[identity]);
@@ -148,7 +153,6 @@ public:
         }
         std::ranges::sort(graph_.edges);
         graph_.edges.erase(std::unique(graph_.edges.begin(), graph_.edges.end()), graph_.edges.end());
-        graph_.validate();
         return std::move(graph_);
     }
 
@@ -235,8 +239,7 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source)
         for (const auto & access : scope.slot_accesses) {
             retained_[access.start] = retained_[access.finish] = true;
             if (access.value.access != StateAccess::Write) continue;
-            for (const auto & request : access.value.requests)
-                slot_outputs_[access.finish].emplace(access.value.pool, access.value.field, request);
+            for (const auto & request : access.value.requests) slot_outputs_[access.finish].emplace(access.value.pool, access.value.field, request);
         }
         for (const auto & access : scope.kv_accesses) retained_[access.start] = retained_[access.finish] = true;
     }
@@ -267,8 +270,5 @@ EntryExtraction::EntryExtraction(const CoarseGraph & source)
     for (std::size_t position = 0; position < order.size(); ++position) event_order_[order[position]] = position;
 }
 
-CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins) const {
-    return Cut(*this, scope).extract(origins);
-}
-
+CoarseGraph EntryExtraction::extract(std::size_t scope, std::vector<std::size_t> * origins) const { return Cut(*this, scope).extract(origins); }
 } // namespace prologue

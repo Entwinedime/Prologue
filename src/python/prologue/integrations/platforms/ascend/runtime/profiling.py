@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import re
 import threading
 import time
 from collections import Counter
@@ -22,7 +21,6 @@ import torch_npu
 
 from prologue.common.io import read_jsonl, write_json
 from prologue.integrations.platforms.ascend.clock import HostClockCalibration, HostClockSample
-from prologue.integrations.platforms.ascend.placement import WorkerPlacement, read_cpu_list
 
 
 def native_function(library, symbol, result, *operands):
@@ -31,32 +29,11 @@ def native_function(library, symbol, result, *operands):
     return function
 
 
-class WorkerThread(ctypes.Structure):
-    _fields_ = [("local", ctypes.c_int), ("kernel", ctypes.c_uint32)]
-
-
-class TraceLayout(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_uint32) for name in ("id", "first", "second")]
-
-
-class WakeLayout(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_uint32) for name in ("id", "recipient", "producer", "flags")]
-
-
 class AscendThreadActivity:
-    trace_events = Path("/opt/prologue/trace-events")
-    host_tasks = Path("/opt/prologue/host-proc/self/task")
-    kernel_fields = (
-        ("sched/sched_switch", (("prev_pid", 4), ("prev_state", 8))),
-        ("syscalls/sys_enter_futex", (("uaddr", 8), ("op", 8))),
-        ("syscalls/sys_exit_futex", (("ret", 8),)),
-    )
-
     def __init__(self):
         bridge = ctypes.PyDLL(None)
         self.open = native_function(
             bridge, "prologue_thread_activity_start", ctypes.c_void_p,
-            ctypes.POINTER(WorkerThread), ctypes.c_size_t, ctypes.POINTER(TraceLayout), ctypes.POINTER(WakeLayout),
             ctypes.POINTER(ctypes.c_int), ctypes.c_size_t,
         )
         self.close = native_function(
@@ -64,51 +41,10 @@ class AscendThreadActivity:
             ctypes.c_void_p, ctypes.c_char_p,
         )
 
-    @classmethod
-    def layout(cls, event, layout_type, fields):
-        source = cls.trace_events / event
-        observed = {name: (int(offset), int(size)) for name, offset, size in re.findall(
-            r"field:[^;]*?\b(\w+);\s+offset:(\d+);\s+size:(\d+);", (source / "format").read_text(),
-        )}
-        if observed.get("common_type") != (0, 2) or any(observed.get(name, (0, 0))[1] != size for name, size in fields):
-            raise ValueError(f"unsupported worker tracepoint layout: {event}")
-        return layout_type(int((source / "id").read_text()), *(observed[name][0] for name, _ in fields))
-
-    @classmethod
-    def owned_threads(cls):
-        threads = []
-        for task in cls.host_tasks.iterdir():
-            try:
-                status = (task / "status").read_text()
-            except FileNotFoundError:
-                continue
-            namespace, = (line for line in status.splitlines() if line.startswith("NSpid:"))
-            values = namespace.split()
-            threads.append(WorkerThread(int(values[-1]), int(values[1])))
-        return threads
-
-    @staticmethod
-    def online_cpus():
-        cpus = read_cpu_list(WorkerPlacement.online_cpus)
-        return (ctypes.c_int * len(cpus))(*cpus)
-
-    def start(self, *, detailed=False):
-        layouts, wake, cpus = None, None, ()
-        if detailed:
-
-            # The host proc view is used only for this worker's kernel thread identities.
-            selected = self.owned_threads()
-            layouts = (TraceLayout * len(self.kernel_fields))(
-                *(self.layout(event, TraceLayout, fields) for event, fields in self.kernel_fields),
-            )
-            wake = self.layout("sched/sched_waking", WakeLayout, (("pid", 4), ("common_pid", 4), ("common_flags", 1)))
-            cpus = self.online_cpus()
-        else:
-            selected = [WorkerThread(int(task.name), 0) for task in Path("/proc/self/task").iterdir()]
-
-        threads = (WorkerThread * len(selected))(*selected)
-        self.handle = self.open(threads, len(threads), layouts, ctypes.byref(wake) if wake is not None else None,
-                                cpus if detailed else None, len(cpus))
+    def start(self):
+        selected = [int(task.name) for task in Path("/proc/self/task").iterdir()]
+        threads = (ctypes.c_int * len(selected))(*selected)
+        self.handle = self.open(threads, len(threads))
         if not self.handle:
             raise RuntimeError("cannot open CPU activity observation for the native worker")
 
@@ -118,7 +54,7 @@ class AscendThreadActivity:
 
     @contextmanager
     def record(self, output):
-        self.start(detailed=True)
+        self.start()
         try:
             yield
         finally:

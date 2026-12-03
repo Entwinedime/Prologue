@@ -2,7 +2,7 @@
 
 **更新日期**　2026-12-03
 
-**进度**　**Phase 1–5 均已通过独立审查并裁决 PASS**（重建后的 Phase 5 一轮收敛 PASS：[phase5/plan.md](phase5/plan.md)、[phase5/reviews/review-r1.md](phase5/reviews/review-r1.md)，验证层与示例净减 `87.6%` 行数与 `94.9%` `raise`）。当前停止屏障设在 **Phase 8 PASS** 之后，现正式启动 **Phase 6（C++ 引擎、探针与共享层全量瘦身与现代提纯）**。
+**进度**　**Phase 1–6 均已通过独立审查并裁决 PASS**（Phase 6 C++ 引擎与探针全量瘦身两轮收敛 PASS：[phase6/plan.md](phase6/plan.md)、[phase6/reviews/review-r2.md](phase6/reviews/review-r2.md)，生产 `throw` 砍 `69.8%`、卸掉 `OpenSSL`、打通 18 原语接缝）。当前停止屏障设在 **Phase 8 PASS** 之后，现正式启动 **Phase 7A（Python 公共底座、平台/运行时底层与 SGLang 控制面重建）**。
 
 **当前交接**　由权威 Agent（`gemini-4-neon-xhigh`）长期维护本窗口；按 [swarm-workflow.md](swarm-workflow.md) 逐 Phase 独立规划、实施、审查并显式 `commit + push`。
 
@@ -13,8 +13,8 @@
 | **Phase 3** | 图粗化、探针与硬件平台底层闭包 | `core/graph` + `src/probes` + `platforms/ascend` + `runtimes/pytorch` | [phase-3](phases/phase-3-graph-probes-platform-closure.md) | [phase3/plan.md](phase3/plan.md) · [review-r3.md](phase3/reviews/review-r3.md) | **已完成（PASS）** |
 | **Phase 4** | C++23 仿真引擎全核心收口闭包 | `src/engine/{core/{contracts,templates,serving},adapters,tools}` + CMake | [phase-4](phases/phase-4-cpp-engine-core-closure.md) | [phase4/plan.md](phase4/plan.md) · [review-r3.md](phase4/reviews/review-r3.md) | **已完成（PASS）** |
 | **Phase 5** | 验证层与公开示例彻底清场重建 | `verification/` + `example/` + `host/cli/commands/verify.py` | [phase-5](phases/phase-5-verification-examples-rebuild.md) | [phase5/plan.md](phase5/plan.md) · [review-r1.md](phase5/reviews/review-r1.md) | **已完成（PASS）** |
-| **Phase 6** | C++ 引擎、探针与共享层全量瘦身提纯 | `src/engine/` + `src/probes/` + `src/shared/` + 根 `CMakeLists.txt` | [phase-6](phases/phase-6-cpp-engine-probes-diet.md) | [phase6/plan.md](phase6/plan.md) · `phase6/reviews/` | **进行中（规划）** |
-| **Phase 7A** | Python 底座、平台底层与 SGLang 控制面重建 | `common` + `workers` + `integrations/{bindings,platforms,runtimes}` + `sglang/{abi,shared,control}` + `control` Dockerfile | [phase-7a](phases/phase-7a-python-core-platform-control-rebuild.md) | [phase7a/plan.md](phase7a/plan.md) · `phase7a/reviews/` | 待做 |
+| **Phase 6** | C++ 引擎、探针与共享层全量瘦身提纯 | `src/engine/` + `src/probes/` + `src/shared/` + 根 `CMakeLists.txt` | [phase-6](phases/phase-6-cpp-engine-probes-diet.md) | [phase6/plan.md](phase6/plan.md) · [review-r2.md](phase6/reviews/review-r2.md) | **已完成（PASS）** |
+| **Phase 7A** | Python 底座、平台底层与 SGLang 控制面重建 | `common` + `workers` + `integrations/{bindings,platforms,runtimes}` + `sglang/{abi,shared,control}` + `control` Dockerfile | [phase-7a](phases/phase-7a-python-core-platform-control-rebuild.md) | [phase7a/plan.md](phase7a/plan.md) · `phase7a/reviews/` | **进行中（规划）** |
 | **Phase 7B** | SGLang 观察层 18 原语贯通与采集配方重建 | `sglang/{observation,acquisition}` + `sglang` Dockerfile | [phase-7b](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | [phase7b/plan.md](phase7b/plan.md) · `phase7b/reviews/` | 待做 |
 | **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · `phase8/reviews/` | 待做 |
 | **Phase 9** | 大范围实验验证与跨配置实证 | 全系统实证收官（*位于停止屏障之后*） | [phase-9](phases/phase-9-large-scale-validation.md) | [phase9/plan.md](phase9/plan.md) · `phase9/reviews/` | 待做 |

@@ -14,30 +14,22 @@ std::optional<ExecutionInput> CommunicationLinks::preceding_service(const Coarse
     if (lane == channels_.end() || !lane->second.tail) return std::nullopt;
 
     // The service waits for the native route's frontier; posting can still run ahead.
-    const auto work = std::ranges::find_if(graph.work, [](const auto & piece) {
-        return piece.scope == 0 && piece.kind == WorkKind::Collective;
-    });
+    const auto work = std::ranges::find_if(graph.work, [](const auto & piece) { return piece.scope == 0 && piece.kind == WorkKind::Collective; });
     return ExecutionInput{ *lane->second.tail, work->start, Relation::Order };
 }
 
-void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::size_t> events,
-                                std::span<const ServiceDuration> durations, Timeline & timeline) {
-    std::set<std::pair<std::string, std::size_t>> orders;
+void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::size_t> events, std::span<const ServiceDuration> durations,
+                                Timeline & timeline) {
     std::vector<std::size_t> scopes;
     for (std::size_t scope = 0; scope < graph.scopes.size(); ++scope) {
-        if (const auto & communication = graph.scopes[scope].communication) {
-            const auto & group = *communication;
-            if (!orders.emplace(group.channel, group.order).second) throw std::invalid_argument("action repeats a communication channel position");
-            scopes.push_back(scope);
-        }
+        if (graph.scopes[scope].communication) scopes.push_back(scope);
     }
     if (scopes.empty()) return;
 
     std::vector<std::optional<Collective>> collectives(graph.scopes.size());
     for (std::size_t index = 0; index < graph.work.size(); ++index) {
         const auto & work = graph.work[index];
-        if (work.kind == WorkKind::Collective)
-            collectives[work.scope] = Collective{ events[work.start], events[work.finish], durations[index].value_or(0) };
+        if (work.kind == WorkKind::Collective) collectives[work.scope] = Collective{ events[work.start], events[work.finish], durations[index].value_or(0) };
     }
     std::ranges::sort(scopes, [&](auto left, auto right) {
         const auto & first = *graph.scopes[left].communication;
@@ -51,14 +43,13 @@ void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::
         const auto & collective = collectives[scope_id];
         std::map<std::tuple<Direction, std::string, bool>, TensorLayout> payload;
         if (group.operation == "transfer") {
-            if (group.members.size() != 2 || group.required != group.members) throw std::invalid_argument("transfer requires one sender and one receiver");
             const auto direction = group.rank == group.members.front() ? Direction::Input : Direction::Output;
             for (const auto & field : scope.ports) {
                 if (field.use != PortUse::Data && field.use != PortUse::Metadata) continue;
-                if (!payload.empty() || field.direction != direction) throw std::invalid_argument("transfer requires one payload with the endpoint's direction");
+                if (!payload.empty() || field.direction != direction)
+                    throw std::invalid_argument("transfer requires one payload with the endpoint's direction");
 
                 // State-backed transfers expose payload geometry; KV accesses own their contents and hazards.
-                if (!field.tensor) throw std::invalid_argument("transfer payload has no layout");
                 payload.emplace(std::tuple{ Direction::Input, std::string("payload"), true }, TensorLayout{ field.tensor->dtype, field.tensor->shape });
             }
             if (payload.empty()) throw std::invalid_argument("transfer has no payload");
@@ -77,8 +68,9 @@ void CommunicationLinks::insert(const CoarseGraph & graph, std::span<const std::
         if (group.ordered_service) lane.tail = collective->finish;
         auto [position, inserted] = pending_.try_emplace(key, Exchange{ group.operation, group.members, payload, collective.has_value(), {} });
         auto & exchange = position->second;
-        if (!inserted && (exchange.operation != group.operation || exchange.members != group.members || exchange.payload != payload
-            || exchange.collective != collective.has_value()))
+        if (!inserted
+            && (exchange.operation != group.operation || exchange.members != group.members || exchange.payload != payload
+                || exchange.collective != collective.has_value()))
             throw std::invalid_argument("communication participants disagree on channel " + group.channel);
         if (payload.empty()) ++coverage_.undeclared_endpoints;
         else ++coverage_.checked_endpoints;
@@ -117,9 +109,7 @@ void CommunicationLinks::append_retained_events(std::vector<std::size_t> & event
         if (lane.tail) events.push_back(*lane.tail);
     }
     for (const auto & [_, exchange] : pending_) {
-        for (const auto & [rank, endpoint] : exchange.endpoints)
-            events.push_back(endpoint.collective ? endpoint.collective->ready : endpoint.ready);
+        for (const auto & [rank, endpoint] : exchange.endpoints) events.push_back(endpoint.collective ? endpoint.collective->ready : endpoint.ready);
     }
 }
-
 } // namespace prologue

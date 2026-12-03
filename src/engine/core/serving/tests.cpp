@@ -108,14 +108,13 @@ CoarseGraph invocation_graph() {
     return graph;
 }
 
-void dual_timing_and_bindings() {
+void measured_timing_and_transport() {
     using Json = nlohmann::json;
     const auto graph = invocation_graph();
     const auto layout = measured_graph_layout(graph);
     auto step = Json::parse(R"({
         "operation":"action","source":{"scope":0},"identity":{"action":"step","parameters":{},"work":{}},
-        "layout":0,"endpoints":[[800,0],[801,40]],"services":[[0,1]],"bindings":{"transport_order":[]},
-        "boundaries":[],"service_ns":null
+        "layout":0,"endpoints":[[800,0],[801,40]],"services":[[0,1]]
     })");
     Json source{
         { "context_values",                                           Json::array() },
@@ -127,12 +126,10 @@ void dual_timing_and_bindings() {
     const ActionInputKey key{ "step", {}, { "{}" } };
     ExecutionInputs exact(read_execution_inputs(source), nullptr);
     const auto invocation = exact.invocation("actor", key);
-    require(invocation.timing(graph).work_ns[0] == 40, "measured layout takes precedence over semantic fallback");
-    require(invocation.bindings() && invocation.bindings()->transport_order && invocation.bindings()->transport_order->empty(),
-            "explicit empty bindings survive execution input decoding");
+    require(invocation.timing(graph).work_ns[0] == 40, "measured layout binds service to matching endpoints");
     source["layouts"][0] = Json::object();
     ExecutionInputs different(read_execution_inputs(source), nullptr);
-    rejects([&] { different.invocation("actor", key).timing(graph); }, "semantic boundary fallback requires a host tail array");
+    rejects([&] { different.invocation("actor", key).timing(graph); }, "first measured action layout divergence");
     source["actors"]["actor"]["steps"][0]["layout"] = 1U;
     rejects([&] { read_execution_inputs(source); }, "valid layout index");
 
@@ -150,8 +147,7 @@ void dual_timing_and_bindings() {
     require(worker.state_inputs(absent, work).empty(), "missing transport order needs no relocation");
     rejects([&] { worker.state_inputs(empty, work); }, "does not cover each destination");
     require(invocation_bindings_document(empty) == Json{{"transport_order", Json::array()}}, "full trace preserves empty transport order");
-    auto full = read_action_work(Json::parse(R"({"bindings":{}, "members":[], "preparation":{"replay":true}})"));
-    auto diagnostic = *full.scope;
+    auto diagnostic = *read_scope_work(Json::object());
     diagnostic.trace_bindings = empty;
     require(graph_json(diagnostic)["bindings"] == invocation_bindings_document(empty), "full graph writes resolved bindings");
     TemplateFrame transport;
@@ -239,12 +235,12 @@ void peer_session(bool reject) {
     MeasuredInputs source;
     source.layouts = { measured_graph_layout(invocation_graph()).identity };
     auto & steps = source.actors["actor"];
-    const InvocationTiming input{
-        InvocationBindings{ std::vector<std::string>{} },
-        {},
-        MeasuredActionTiming{ 0, { { 10, TimeWindow{ 0, 0 } }, { 11, TimeWindow{ 20, 20 } } }, { { 0, 1 } } },
-        {}
+    const InvocationTiming input = MeasuredActionTiming{
+        0,
+        { { 10, TimeWindow{ 0, 0 } }, { 11, TimeWindow{ 20, 20 } } },
+        { { 0, 1 } }
     };
+
     steps.push_back({
         ActionInputKey{ "step", {}, { "{}" } },
         { "{}" },
@@ -254,7 +250,7 @@ void peer_session(bool reject) {
     ExecutionInputs conditions(std::move(source), nullptr);
     const ServiceCosts costs(std::nullopt);
     ServiceTimes times({}, &conditions, costs, nullptr);
-    NativeController control(requests, instances, peer, { "{}" }, timeline, times, nullptr, nullptr);
+    NativeController control(requests, instances, peer, { "{}" }, timeline, times, nullptr);
     const auto result = ServingSession(control,
                                        timeline,
                                        times,
@@ -262,8 +258,8 @@ void peer_session(bool reject) {
                                            { "actor", { graphs, dependencies } }
     })
                             .run();
-    require(graphs.supplied && graphs.supplied->transport_order && graphs.supplied->transport_order->empty(),
-            "supplied invocation bindings override live bindings, including an empty list");
+    require(graphs.supplied && graphs.supplied->transport_order && *graphs.supplied->transport_order == std::vector<std::string>{ "live" },
+            "invocation timing preserves native transport order");
     if (reject) require(!result && std::holds_alternative<TemplateGapInfo>(result.error()), "native template gap is a serving value");
     else require(result && result->completed_ns == 20 && peer.messages.empty(), "fake peer completed measured serving");
 }
@@ -341,13 +337,12 @@ void external_cost_gaps() {
     };
     require(scan(100) && !scan(500), "changing fallback crosses the next arrival boundary");
 }
-
 } // namespace
 
 int main() {
     logical_boundary_keeps_its_witness();
     resource_slots();
-    dual_timing_and_bindings();
+    measured_timing_and_transport();
     peer_session(false);
     peer_session(true);
     raw_cost_gap_condition();

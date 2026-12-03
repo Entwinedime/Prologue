@@ -20,7 +20,6 @@ struct Resource;
 struct TensorCopy;
 enum class WorkKind : std::uint8_t;
 
-using PartitionValue = std::variant<std::string, std::int64_t, double, bool>;
 using ScopePartition = std::vector<PartitionValue>;
 
 struct PrimitiveStep {

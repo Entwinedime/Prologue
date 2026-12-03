@@ -105,14 +105,6 @@ class AscendDeployment:
             arguments.extend(["--mount", f"type=bind,src={self.compiler_cache},dst={destination}",
                               "--env", f"TRITON_CACHE_DIR={destination}"])
 
-        if detailed_timing:
-
-            # Kernel wake recipients use the host PID namespace even though workers keep their private namespace.
-            arguments.extend([
-                "--mount", "type=bind,src=/sys/kernel/tracing/events,dst=/opt/prologue/trace-events,readonly",
-                "--mount", "type=bind,src=/proc,dst=/opt/prologue/host-proc,readonly",
-            ])
-
         for name, value in self.environment.items():
             arguments.extend(["--env", f"{name}={value}"])
         if latency_only and not performance_timing:

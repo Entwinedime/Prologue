@@ -80,6 +80,7 @@ struct PiecewiseAffineModel {
     AxisIndex regime_axis;
     std::vector<Segment> segments;
 };
+
 struct Knot {
     double x;
     std::int64_t ns;

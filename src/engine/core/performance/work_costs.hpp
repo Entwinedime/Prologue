@@ -206,8 +206,8 @@ public:
     const std::string & identity() const { return identity_; }
 
     GraphTiming timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, const DomainContext & context, ExtrapolationPolicy policy,
-                       ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool record_bindings = false, bool stop_at_gap = false,
-                       GapCollector * collector = nullptr, const GapCollector::CaptureInvocation & invocation = {}) const;
+                       ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool stop_at_gap = false, GapCollector * collector = nullptr,
+                       const GapCollector::CaptureInvocation & invocation = {}) const;
     CostEstimate interval(std::size_t definition, std::size_t interval, WorkKind kind, const WorkFeatures & features, ExtrapolationPolicy policy,
                           ExtrapolationLedger & ledger, bool record_bindings, bool record_axes = false) const;
     CostEstimate external(const TransportIdentity & identity, WorkKind kind, const WorkFeatures & features, ExtrapolationPolicy policy,

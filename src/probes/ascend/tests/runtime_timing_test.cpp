@@ -14,7 +14,7 @@
 namespace {
 using namespace prologue::ascend;
 
-std::barrier rendezvous{2};
+std::barrier rendezvous{ 2 };
 thread_local bool pause_here = false;
 TimingHook pause_at = TimingHook::BeforeAdmission;
 
@@ -83,7 +83,8 @@ void admission(const Capture & capture) {
     writer.join();
     record("new_session", 2);
     const auto result = capture.stop();
-    require(result.intervals.find("new_session") != std::string::npos && result.marks.find(",2,") != std::string::npos && result.marks.find(",1,") == std::string::npos);
+    require(result.intervals.find("new_session") != std::string::npos && result.marks.find(",2,") != std::string::npos
+            && result.marks.find(",1,") == std::string::npos);
 }
 
 void admitted(const Capture & capture) {
@@ -122,7 +123,7 @@ void old_sample(const Capture & capture) {
 
 void retirement(const Capture & capture) {
     pause_at = TimingHook::BeforeRetirement;
-    for (const bool retired_first : {true, false}) {
+    for (const bool retired_first : { true, false }) {
         capture.start();
         std::jthread writer([] {
             record("retiring", 3);
@@ -143,7 +144,7 @@ void retirement(const Capture & capture) {
 }
 
 void stress(const Capture & capture) {
-    std::barrier windows{9};
+    std::barrier windows{ 9 };
     std::vector<std::jthread> threads;
     for (int i = 0; i < 8; ++i) {
         threads.emplace_back([&, i] {
@@ -163,9 +164,8 @@ void stress(const Capture & capture) {
         windows.arrive_and_wait();
         windows.arrive_and_wait();
         const auto result = capture.stop();
-        const auto expected = epoch <= 6 ? 2000 : 1000;
-        require(std::ranges::count(result.intervals, '\n') == expected &&
-                std::ranges::count(result.marks, '\n') == expected);
+        const auto expected = epoch <= 6 ? 2'000 : 1'000;
+        require(std::ranges::count(result.intervals, '\n') == expected && std::ranges::count(result.marks, '\n') == expected);
     }
 }
 

@@ -42,6 +42,7 @@ public:
     bool parameterized() const;
     std::set<std::string> variables() const;
     Expression substitute(const std::map<std::string, Expression> & expressions) const;
+
 private:
     explicit Expression(Operation operation);
     template <class Resolve> std::int64_t evaluate_with(const Resolve & resolve) const;

@@ -12,25 +12,18 @@
 
 namespace prologue {
 
-struct ResourceChanges;
-
 // Observe native control decisions without maintaining another copy of their state.
 class ControlObserver {
 public:
     virtual ~ControlObserver() = default;
-    virtual void condition_used(std::string_view group, std::size_t step, std::string_view operation, const CanonicalJson & source) = 0;
-    virtual void initialized(const CanonicalJson & instances, const CanonicalJson & requests, std::int64_t clock_epoch_ns) = 0;
-    virtual void input_read(const CanonicalJson & identity, std::span<const std::size_t> requests, bool in_flow, std::int64_t time_ns,
-                            std::optional<std::int64_t> poll_deadline_ns) = 0;
-    virtual void observed_values(std::string_view group, std::size_t boundary, const CanonicalJson & values, std::int64_t time_ns) = 0;
-    virtual void native_protocol(std::string_view group, const CanonicalJson & record, std::int64_t time_ns) = 0;
-    virtual void queried(std::string_view group, std::size_t boundary, const CanonicalJson & result, const CanonicalJson & clocks, std::int64_t time_ns) = 0;
-    virtual void completion_read(std::string_view group, std::size_t boundary, std::string_view signal, std::size_t event, bool result,
-                                 std::int64_t time_ns) = 0;
-    virtual void notification_declared(const CanonicalJson & identity, std::size_t event) = 0;
-    virtual void notification_ready(const CanonicalJson & identity, std::size_t event, std::span<const std::size_t> prerequisites, std::int64_t time_ns) = 0;
+    virtual void condition_used(std::string_view, std::size_t, std::string_view, const CanonicalJson &) {}
+    virtual void initialized(const CanonicalJson &, const CanonicalJson &, std::int64_t) {}
+    virtual void input_read(const CanonicalJson &, std::span<const std::size_t>, bool, std::int64_t, std::optional<std::int64_t>) {}
+    virtual void observed_values(std::string_view, std::size_t, const CanonicalJson &, std::int64_t) {}
+    virtual void native_protocol(std::string_view, const CanonicalJson &, std::int64_t) {}
+    virtual void queried(std::string_view, std::size_t, const CanonicalJson &, const CanonicalJson &, std::int64_t) {}
+    virtual void notification_declared(const CanonicalJson &, std::size_t) {}
 };
-
 
 class CoarseGraph;
 
@@ -38,26 +31,10 @@ class CoarseGraph;
 class ExecutionObserver {
 public:
     virtual ~ExecutionObserver() = default;
-    virtual void inserted(const CoarseGraph & graph, std::span<const std::size_t> events, const GraphTiming & timing, std::int64_t time_ns) = 0;
-    virtual void rejected_layout(const CoarseGraph & graph, std::string_view group, std::size_t step) = 0;
-    virtual void connected(std::size_t source, std::size_t target, Relation relation, std::int64_t delay_ns, std::optional<std::size_t> activation) = 0;
-    virtual void activated(std::size_t event, std::int64_t time_ns) = 0;
-    virtual void completed(std::size_t event, std::int64_t time_ns) = 0;
-    virtual void conditioned(const BoundaryCondition & condition) = 0;
-};
-
-
-struct KvPageRange;
-
-// Observe the authoritative resource service; recording must not create a second allocation ledger.
-class ResourceObserver {
-public:
-    virtual ~ResourceObserver() = default;
-    virtual void applied(std::string_view group, const CanonicalJson & operation, const CanonicalJson & result, const ResourceChanges & changes,
-                         std::int64_t time_ns) = 0;
-    virtual void bound(std::size_t invocation, std::string_view pool, std::string_view request, std::optional<std::size_t> slot, std::int64_t begin,
-                       std::span<const KvPageRange> ranges) = 0;
-    virtual void state_bound(std::size_t invocation, std::string_view pool, std::string_view field, std::string_view request, std::size_t slot) = 0;
+    virtual void inserted(const CoarseGraph &, std::span<const std::size_t>) {}
+    virtual void rejected_layout(const CoarseGraph &, std::string_view, std::size_t) {}
+    virtual void connected(std::size_t, std::size_t, Relation, std::int64_t, std::optional<std::size_t>) {}
+    virtual void completed(std::size_t, std::int64_t) {}
 };
 
 } // namespace prologue

@@ -52,7 +52,6 @@ std::expected<GraphTiming, CostGapInfo> ServiceTimes::action(const ServingAction
                                  costs_.policy(),
                                  ledger_,
                                  gap,
-                                 observer_ != nullptr,
                                  true,
                                  collector_,
                                  collector_ ? GapCollector::CaptureInvocation(capture) : GapCollector::CaptureInvocation{});
@@ -88,5 +87,4 @@ TimingSummary ServiceTimes::finish() const {
     if (given_) return GivenTimingSummary{ *given_ };
     return ModeledTimingSummary{ queries_, query_time_.count(), ledger_ };
 }
-
 } // namespace prologue

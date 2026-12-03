@@ -34,18 +34,11 @@ struct ExecutionInput {
     Relation relation;
 };
 
-struct TimedDependency {
-    std::size_t source;
-    std::size_t target;
-    std::int64_t delay_ns;
-};
-
 class Timeline {
 public:
     explicit Timeline(std::vector<Resource> resources, ExecutionObserver * observer = nullptr);
 
     // All queue, rendezvous and control decisions are already edges in a fixed execution.
-    static std::vector<std::int64_t> replay(std::span<const std::int64_t> releases_ns, std::span<const TimedDependency> dependencies);
 
     // Accept a validated graph and bound input readiness; check resources, durations and boundary conditions here.
     std::vector<std::size_t> insert(const CoarseGraph & graph, const GraphTiming & timing, std::span<const ExecutionInput> inputs);
@@ -54,8 +47,8 @@ public:
     bool in_flight(std::size_t event) const;
     void observe(std::size_t source, std::size_t boundary);
     std::size_t defer();
-    void resolve(std::size_t event, std::span<const std::size_t> sources, Relation relation = Relation::Communication,
-                 std::optional<TimeWindow> window = {}, ServiceDuration service_ns = 0);
+    void resolve(std::size_t event, std::span<const std::size_t> sources, Relation relation = Relation::Communication, std::optional<TimeWindow> window = {},
+                 ServiceDuration service_ns = 0);
     void retain(std::span<const std::size_t> events);
     bool done() const;
     std::int64_t now_ns() const;
@@ -103,7 +96,7 @@ private:
 
     private:
         static constexpr std::size_t block_size = 256;
-        static constexpr std::size_t reclamation_batch = 4096;
+        static constexpr std::size_t reclamation_batch = 4'096;
         struct Block {
             std::array<Event, block_size> records;
             std::bitset<block_size> live;
@@ -114,8 +107,11 @@ private:
         std::vector<std::size_t> retired_;
     };
 
-    void connect(std::size_t source, std::size_t target, std::int64_t delay_ns, Relation relation,
-                 std::optional<std::size_t> activation = {});
+    std::vector<std::size_t> register_events(const CoarseGraph & graph, std::span<const std::size_t> resources);
+    void bind_conditions(std::span<const BoundaryCondition * const> conditions, std::size_t offset);
+    void schedule_ready(const CoarseGraph & graph, std::span<const std::size_t> resources, std::span<const std::size_t> identities,
+                        const std::vector<bool> & has_previous, const std::vector<bool> & has_next);
+    void connect(std::size_t source, std::size_t target, std::int64_t delay_ns, Relation relation, std::optional<std::size_t> activation = {});
     void schedule(std::size_t event);
 
     std::vector<Resource> resources_;

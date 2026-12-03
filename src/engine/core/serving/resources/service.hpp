@@ -2,19 +2,25 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
-
 #include <variant>
 #include <vector>
 
-#include "core/serving/resources/changes.hpp"
 #include "core/serving/resources/kv_pool.hpp"
-#include "core/serving/resources/slot_pool.hpp"
 
 namespace prologue {
+
+// Logical returns invalidate old contents; pending accesses still protect physical reuse.
+struct ResourceChanges {
+    std::vector<std::size_t> returned_pages;
+    std::vector<std::size_t> returned_slots;
+    std::vector<std::pair<std::string, std::size_t>> returned_fields;
+    bool capacity_increased = false;
+};
 
 struct DeclareResources {
     std::set<std::string> fields;
@@ -40,6 +46,7 @@ struct ReleaseSlot {
     std::string field;
     std::size_t slot;
 };
+
 struct FreeSlotsQuery {};
 enum class CapacityQuery : std::uint8_t { Slots, Pages, EvictableTokens, ProtectedTokens };
 struct MatchPrefix {
@@ -94,6 +101,21 @@ using ResourceReply = std::variant<std::monostate, std::size_t, std::int64_t, bo
                                    std::vector<std::vector<std::size_t>>, AllocatedSlots>;
 
 // Native control requests ownership changes; graph execution receives the returned physical pages.
+// A physical row can be reserved before it is associated with a request.
+class SlotPool {
+public:
+    explicit SlotPool(std::size_t capacity);
+    std::size_t available() const;
+    std::optional<std::size_t> allocate();
+    void bind(std::size_t request, std::size_t slot);
+    void release(std::size_t slot);
+    std::size_t slot(std::size_t request) const;
+
+private:
+    std::deque<std::size_t> free_;
+    std::map<std::size_t, std::size_t> bindings_;
+};
+
 class ResourceService {
 public:
     explicit ResourceService(KvPool & pool);

@@ -35,7 +35,7 @@ class CollectiveOperand:
 
         operation = {"dimension": self.gather_dim} if self.gather_dim is not None else {"reduction": "sum"}
         return {
-            "backend": f"{type(communicator).__module__}.{type(communicator).__qualname__}",
+            "backend": platform_domain().collective_backend,
             "input_layout": "contiguous", **operation,
         }
 

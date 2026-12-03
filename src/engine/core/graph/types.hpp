@@ -11,6 +11,7 @@
 
 #include "core/contracts/serving.hpp"
 #include "core/graph/state.hpp"
+#include "core/performance/catalog.hpp"
 
 namespace prologue {
 
@@ -19,6 +20,17 @@ enum class WorkKind : std::uint8_t { Host, Device, Transfer, Communication, Coll
 enum class Relation : std::uint8_t { Order, Submission, Data, Signal, Control, State, Communication, Observation };
 enum class Direction : std::uint8_t { Input, Output };
 enum class PortUse : std::uint8_t { Control, Data, Metadata, Signal };
+
+enum class CollectiveBackend : std::uint8_t { Unknown, Hccl, HcclAllToAll, P2p };
+
+struct PrimitiveStepSpec {
+    PrimitiveId primitive;
+    std::map<std::string, PartitionValue, std::less<>> partition{};
+    std::map<std::string, Expression, std::less<>> features{};
+
+    std::strong_ordering operator<=>(const PrimitiveStepSpec & other) const;
+    bool operator==(const PrimitiveStepSpec & other) const;
+};
 
 // Snapshot accepted commands on the peer stream; host queueing and device submission can finish later.
 template <class Boundary> struct StreamWait {
@@ -78,7 +90,6 @@ struct Resource : ResourceClass {
     std::optional<std::string> binding{};
 
     bool operator==(const Resource &) const = default;
-
 };
 
 // Actual geometry is evidence; a rule is a separate declaration for template construction.
@@ -129,7 +140,7 @@ struct ScopeWork {
 struct ScopeBindings {
     std::string collective_group{};
     std::string required_peers{};
-    std::string local_backend{};
+    CollectiveBackend collective_backend = CollectiveBackend::Unknown;
     CanonicalJson local_implementation{};
     std::string state_input{};
     std::string raw_json{};
@@ -153,7 +164,6 @@ struct ScopeInfo {
               std::map<std::string, Expression> arguments, std::shared_ptr<const ScopeWork> work, std::shared_ptr<const ScopeBindings> bindings,
               std::vector<Expression> guards, std::shared_ptr<const RowCall> row_call = {});
 
-
     std::optional<std::size_t> parent;
     std::string role;
     std::string site;
@@ -167,7 +177,6 @@ struct ScopeInfo {
     std::shared_ptr<const RowCall> row_call{};
 
     bool admits_row_of(const ScopeInfo & source, std::size_t member, std::string_view request) const;
-
 };
 
 struct PackedRows {

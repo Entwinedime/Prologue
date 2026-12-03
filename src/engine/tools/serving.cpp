@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <expected>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -128,59 +129,8 @@ private:
     UniqueFd socket_;
     std::string rx_buffer_;
     bool connected_ = true;
-    PeerDecode decode_{ [](std::string_view action, JsonValue facts) {
-                           if (!facts.is_object()) throw std::invalid_argument("native condition requires an object");
-                           return sglang::NativeTemplates::condition(action, facts);
-                       },
-                        false,
-                        false };
+    PeerDecode decode_{ [](std::string_view action, JsonValue facts) { return sglang::NativeTemplates::condition(action, facts); }, false, false };
 };
-
-class PublishedTemplates {
-public:
-    explicit PublishedTemplates(std::filesystem::path directory) : directory_(std::move(directory)) {}
-
-    prologue::TemplateLibrary read(std::size_t index, const nlohmann::json & header) {
-        const JsonFile body(directory_ / (std::to_string(index) + ".json"));
-        return prologue::read_template_library(body.root(), &header, [this](const auto & declaration) { return definition(declaration); });
-    }
-
-private:
-    std::filesystem::path directory_;
-    std::map<std::string, prologue::SharedTemplateDefinition> definitions_;
-
-    prologue::SharedTemplateDefinition definition(const nlohmann::json & declaration) {
-        using prologue::TemplateDefinition;
-        const auto reference = declaration.find("object");
-        if (reference == declaration.end()) return TemplateDefinition::freeze(read_template_definition(declaration));
-        const auto & key = reference->get_ref<const std::string &>();
-        if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
-            throw std::invalid_argument("invalid published template definition key");
-        if (const auto found = definitions_.find(key); found != definitions_.end()) return found->second;
-
-        // Published addresses identify the canonical JSON body, independently of each worker's definition id.
-        const auto body = read_json(directory_ / "definitions" / (key + ".json"));
-        const auto digest = definition_digest(body);
-        if (digest != key) throw std::invalid_argument("published template definition differs from its content address: " + key);
-        auto parsed = TemplateDefinition::freeze(read_template_definition(body));
-        definitions_.emplace(digest, parsed);
-        return parsed;
-    }
-};
-
-Json input_object(const std::filesystem::path & path, std::string_view label) {
-    if (path.empty()) return nullptr;
-    auto document = read_json(path);
-    if (!document.is_object()) throw std::invalid_argument(std::string(label) + " requires an object");
-    return document;
-}
-
-void check_task_fields(const Json & task) {
-    for (const auto & [field, _] : task.items()) {
-        if (field != "template_sources" && field != "instances" && field != "workload" && field != "given_work_ns")
-            throw std::invalid_argument("unknown serving input field: " + field);
-    }
-}
 
 class ServingProgram {
 public:
@@ -198,21 +148,14 @@ public:
         }
     }
 
-    Json run(const Json & task, const Json & timing, StreamPeer & peer, GapCollector * collector, const std::filesystem::path & trace_path = {}) {
+    std::expected<Json, ServingGap> run(const Json & task, const Json & timing, StreamPeer & peer, GapCollector * collector,
+                                        const std::filesystem::path & trace_path = {}) {
         std::unique_ptr<ExecutionTrace> trace;
         if (!trace_path.empty()) trace = std::make_unique<ExecutionTrace>(trace_path);
         peer.diagnostics(trace != nullptr, !timing.is_null());
-        auto output =
-            sglang::serve(selections_, sglang::read_serving_task(selections_, task, timing), costs_, peer, trace.get(), trace.get(), trace.get(), collector);
-        if (!output) {
-            std::visit(
-                [&](const auto & gap) {
-                    using T = std::decay_t<decltype(gap)>;
-                    if constexpr (std::is_same_v<T, TemplateGapInfo>) throw TemplateGap(template_document(gap));
-                    else throw CostGap(serving_cost_gap_document(costs_.library(), gap));
-                },
-                output.error());
-        }
+        auto output = sglang::serve(selections_, sglang::read_serving_task(selections_, task, timing), costs_, peer, trace.get(), trace.get(), collector);
+        if (!output) return std::unexpected(std::move(output.error()));
+
         auto result = serving_result_document(output->result);
         result.update(timing_document(output->timing, costs_));
         result["cpu_protocol"] = cpu_summary_document(output->cpu);
@@ -230,15 +173,39 @@ public:
         return report;
     }
 
+    Json publish_gap(const std::filesystem::path & directory, const ServingGap & gap) const {
+        return std::visit(Overloaded{
+                              [&](const TemplateGapInfo & details) {
+                                  auto document = template_document(details);
+                                  Publication(directory / "template-gap.json").write(document);
+                                  return document;
+                              },
+                              [&](const auto & details) {
+                                  auto document = serving_cost_gap_document(costs_.library(), details);
+                                  Publication(directory / "cost-gap.json").write(document);
+                                  return document;
+                              },
+                          },
+                          gap);
+    }
+
 private:
     static std::map<std::size_t, TemplateLibrary> load(const std::filesystem::path & directory, const Json & headers) {
         std::map<std::size_t, TemplateLibrary> libraries;
-        PublishedTemplates published(directory);
-        for (const auto & header : headers.get_ref<const Json::array_t &>()) {
+        std::map<std::string, SharedTemplateDefinition> definitions;
+        const auto definition = [&](const Json & declaration) {
+            const auto reference = declaration.find("object");
+            if (reference == declaration.end()) return TemplateDefinition::freeze(read_template_definition(declaration));
+            const auto & key = reference->get_ref<const std::string &>();
+            const auto [found, fresh] = definitions.try_emplace(key);
+            if (fresh) found->second = TemplateDefinition::freeze(read_template_definition(read_json(directory / "definitions" / (key + ".json"))));
+            return found->second;
+        };
+        for (const auto & header : headers) {
             const auto index = libraries.size();
-            libraries.emplace(index, published.read(index, header));
+            const JsonFile body(directory / (std::to_string(index) + ".json"));
+            libraries.emplace(index, read_template_library(body.root(), &header, definition));
         }
-        if (libraries.empty()) throw std::invalid_argument("serving needs a template source");
         return libraries;
     }
 
@@ -251,65 +218,60 @@ private:
 Json run_job(ServingProgram & program, StreamPeer & peer, const std::filesystem::path & directory, const std::optional<GapCollectionConfig> & collection) {
     std::optional<GapCollector> collector;
     if (collection) collector.emplace(*collection);
-    Json receipt = {{"status", "complete"}};
-    Json output;
-    auto destination = directory / "result.json";
+    const auto failed = [](std::string_view error) {
+        return Json{
+            { "status", "failed" },
+            {  "error",    error }
+        };
+    };
+    std::expected<Json, ServingGap> result;
     try {
-        const auto task = read_json(directory / "task.json");
-        check_task_fields(task);
-        if (task.contains("template_sources")) throw std::invalid_argument("batch workload cannot replace the loaded templates");
-        output = program.run(task, nullptr, peer, collector ? &*collector : nullptr);
-    } catch (const CostGap & gap) {
-        receipt = {{"status", "cost_gap"}};
-        destination = directory / "cost-gap.json";
-        output = gap.details();
-    } catch (const TemplateGap & gap) {
-        receipt = {{"status", "template_gap"}};
-        destination = directory / "template-gap.json";
-        output = gap.details();
-    } catch (const std::exception & error) {
+        result = program.run(read_json(directory / "task.json"), nullptr, peer, collector ? &*collector : nullptr);
+    }
+    catch (const std::exception & error) {
         if (!peer.connected()) throw;
-        receipt = {{"status", "failed"}, {"error", error.what()}};
+        peer.reset();
+        return failed(error.what());
     }
 
     // The next workload can start only after the native world and its pipes have closed.
-    if (auto control_failure = peer.reset(); control_failure && receipt.at("status") == "complete")
-        receipt = {
-            { "status",                    "failed" },
-            {  "error", std::move(*control_failure) }
-        };
-
-    if (receipt.at("status") != "failed") {
-        try {
-            const bool truncated = receipt.at("status") == "template_gap";
-            if (collector) {
-                Publication(directory / "cost-gaps.json").write(program.gap_report(*collector, truncated, output));
-                if (!truncated && collector->unique_count()) {
-                    return {
-                        {         "status",          "gaps_collected" },
-                        {    "unique_gaps", collector->unique_count() },
-                        { "total_gap_hits",   collector->total_hits() }
-                    };
-                }
-            }
-            Publication(destination).write(output);
-        }
-        catch (const std::exception & error) {
-            receipt = {
-                { "status",     "failed" },
-                {  "error", error.what() }
+    auto control_failure = peer.reset();
+    try {
+        if (!result) {
+            const auto & gap = result.error();
+            const bool truncated = std::holds_alternative<TemplateGapInfo>(gap);
+            if (collector && truncated) Publication(directory / "cost-gaps.json").write(program.gap_report(*collector, true, nullptr));
+            program.publish_gap(directory, gap);
+            return {
+                { "status", truncated ? "template_gap" : "cost_gap" }
             };
         }
-    }
-    return receipt;
-}
+        if (control_failure) return failed(*control_failure);
 
+        if (collector) {
+            Publication(directory / "cost-gaps.json").write(program.gap_report(*collector, false, *result));
+            if (collector->unique_count()) {
+                return {
+                    {         "status",          "gaps_collected" },
+                    {    "unique_gaps", collector->unique_count() },
+                    { "total_gap_hits",   collector->total_hits() }
+                };
+            }
+        }
+        Publication(directory / "result.json").write(*result);
+        return {
+            { "status", "complete" }
+        };
+    }
+    catch (const std::exception & error) {
+        return failed(error.what());
+    }
+}
 } // namespace
 
-std::optional<Json> serve_one(const std::filesystem::path & templates, const std::filesystem::path & task_path, const std::filesystem::path & output,
-                              const ServingOptions & options) {
-    if (!options.timing.empty() && !options.costs.empty())
-        throw std::invalid_argument("select either measured execution inputs or independent costs");
+std::expected<std::optional<Json>, Json> serve_one(const std::filesystem::path & templates, const std::filesystem::path & task_path,
+                                                   const std::filesystem::path & output, const ServingOptions & options) {
+    if (!options.timing.empty() && !options.costs.empty()) throw std::invalid_argument("select either measured execution inputs or independent costs");
 
     if (options.collection) {
         const auto gaps = std::filesystem::weakly_canonical(options.collect_gaps);
@@ -319,40 +281,33 @@ std::optional<Json> serve_one(const std::filesystem::path & templates, const std
 
     StreamPeer peer(options.socket);
     const auto task = read_json(task_path);
-    check_task_fields(task);
     ServingProgram program(templates, task, options);
     std::optional<GapCollector> collector;
     if (options.collection) collector.emplace(*options.collection);
-    try {
-        auto result = program.run(task, input_object(options.timing, "execution inputs"), peer, collector ? &*collector : nullptr, options.trace);
-        if (collector) {
-            Publication(options.collect_gaps).write(program.gap_report(*collector, false, result));
-            if (collector->unique_count()) return std::nullopt;
-        }
-        return result;
-    } catch (const CostGap & gap) {
-        Publication(output.parent_path() / "cost-gap.json").write(gap.details());
-        throw;
-    } catch (const TemplateGap & gap) {
-        if (collector) Publication(options.collect_gaps).write(program.gap_report(*collector, true, nullptr));
-        Publication(output.parent_path() / "template-gap.json").write(gap.details());
-        throw;
+    const auto timing = options.timing.empty() ? Json{} : read_json(options.timing);
+    auto result = program.run(task, timing, peer, collector ? &*collector : nullptr, options.trace);
+    if (!result) {
+        const auto & gap = result.error();
+        if (collector && std::holds_alternative<TemplateGapInfo>(gap)) Publication(options.collect_gaps).write(program.gap_report(*collector, true, nullptr));
+        return std::unexpected(program.publish_gap(output.parent_path(), gap));
     }
+    if (collector) {
+        Publication(options.collect_gaps).write(program.gap_report(*collector, false, *result));
+        if (collector->unique_count()) return std::nullopt;
+    }
+    return std::move(*result);
 }
 
-void serve_batch(const std::filesystem::path & templates, const std::filesystem::path & setup,
-                 const std::filesystem::path & jobs, const ServingOptions & options) {
+void serve_batch(const std::filesystem::path & templates, const std::filesystem::path & setup, const std::filesystem::path & jobs,
+                 const ServingOptions & options) {
     if (options.socket.empty()) throw std::invalid_argument("serve-batch requires a separate native control socket");
     StreamPeer peer(options.socket);
     const auto task = read_json(setup);
-    check_task_fields(task);
     ServingProgram program(templates, task, options);
-    std::size_t next = 0;
 
     std::string line;
     while (std::getline(std::cin, line)) {
         const auto identity = read_nonnegative_integer(Json::parse(line), "batch workload identity");
-        if (static_cast<std::uint64_t>(identity) != next++) throw std::invalid_argument("batch workload identities must increase from zero");
         auto receipt = run_job(program, peer, jobs / std::to_string(identity), options.collection);
         receipt["run"] = identity;
         std::cout << receipt.dump() << '\n' << std::flush;
@@ -360,5 +315,4 @@ void serve_batch(const std::filesystem::path & templates, const std::filesystem:
     }
     peer.send(PeerClose{});
 }
-
 } // namespace prologue

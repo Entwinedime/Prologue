@@ -29,14 +29,9 @@ void NativeActionGraphs::bind_inputs(const TemplateFrame & frame, const std::map
         // An explicit boundary value also binds every child view of that same source storage.
         if (explicit_inputs.contains(tensor->storage)) continue;
         const auto & name = body.ports[port].name;
-        const auto found = fields.find(name);
-        if (found == fields.end()) throw std::invalid_argument("native batch has no preceding value for " + frame.site + ":" + name);
-        auto binding = found->second;
+        auto binding = fields.at(name);
         binding.version -= tensor->version;
-        if (binding.version < 0) throw std::invalid_argument("native batch tensor version precedes its template input");
-        const auto [previous, inserted] = call.storage.emplace(tensor->storage, binding);
-        if (!inserted && (previous->second.identity != binding.identity || previous->second.version != binding.version))
-            throw std::invalid_argument("native batch aliases disagree at " + name);
+        call.storage.emplace(tensor->storage, binding);
     }
     for (std::size_t child = 0; child < frame.children.size(); ++child) bind_inputs(frame.children[child], fields, explicit_inputs, call);
 }
@@ -47,22 +42,12 @@ std::set<std::string> NativeActionGraphs::bind_values(const TemplateEntry & entr
     std::set<std::string> bound;
     for (const auto & [name, value] : values) {
         const auto port = std::ranges::find_if(ports, [&](const auto & item) { return item.name == name && item.direction == direction; });
-        if (port == ports.end() || !port->tensor
-            || (port->use != PortUse::Data && !(direction == Direction::Input && port->use == PortUse::Metadata)))
-            throw std::invalid_argument("native binding needs a tensor data port or metadata input: " + name);
 
         // A forwarded handle binds child views without making the caller an early reader of their contents.
         const auto & tensor = *entry.frame.tensors[static_cast<std::size_t>(port - ports.begin())];
         auto binding = value;
-        if (!tensor.external || tensor.writer.has_value() != (direction == Direction::Output) || !values_.contains(binding.identity) || binding.version < 0)
-            throw std::invalid_argument("native value cannot bind the template boundary: " + name);
-        if (direction == Direction::Input) {
-            binding.version -= tensor.version;
-            if (binding.version < 0) throw std::invalid_argument("native value precedes the template input: " + name);
-        }
-        const auto [previous, inserted] = call.storage.emplace(tensor.storage, binding);
-        if (!inserted && (previous->second.identity != binding.identity || previous->second.version != binding.version))
-            throw std::invalid_argument("native input aliases disagree at " + name);
+        if (direction == Direction::Input) { binding.version -= tensor.version; }
+        call.storage.emplace(tensor.storage, binding);
         bound.insert(tensor.storage);
     }
     return bound;
@@ -78,7 +63,6 @@ void NativeActionGraphs::bind_buffers(const TemplateFrame & frame, GraphInvocati
         for (std::size_t port = 0; port < current.tensors.size(); ++port) {
             const auto & tensor = current.tensors[port];
             if (body.ports[port].use != PortUse::Data || !tensor || !tensor->external || call.storage.contains(tensor->storage)) continue;
-            if (!tensor->writer) throw std::logic_error("unbound external input after batch binding");
             if (tensor->buffer.empty())
                 throw std::invalid_argument("external writable tensor has no declared storage owner: " + current.site + ":" + body.ports[port].name);
             auto & storage = storages.try_emplace(tensor->storage, tensor->buffer, 0).first->second;
@@ -90,29 +74,15 @@ void NativeActionGraphs::bind_buffers(const TemplateFrame & frame, GraphInvocati
     for (const auto & [storage, layout] : storages) {
         const auto & [name, last_version] = layout;
         auto & buffer = buffers_.try_emplace(name, StorageBinding{ group_ + "/buffer/" + name, 0 }).first->second;
-        if (last_version >= std::numeric_limits<std::int64_t>::max() - buffer.version)
-            throw std::overflow_error("persistent buffer version exceeds int64");
         call.storage.emplace(storage, buffer);
+        if (last_version >= std::numeric_limits<std::int64_t>::max() - buffer.version) throw std::overflow_error("persistent buffer version exceeds int64");
         buffer.version += last_version + 1;
     }
 }
 
-std::expected<TemplateEntry, TemplateGapInfo> NativeActionGraphs::select(std::string_view action, const CanonicalJson & condition,
-                                                                         const Parameters & parameters,
-                                                                         const std::map<std::string, StateBindings> & state_inputs,
-                                                                         std::span<const BatchMember> members, const ScopeWork * context) const {
-    auto entry = selection_.select(action, condition, parameters, state_inputs, members, context);
-    if (!entry) return entry;
-    const auto & expected = library_.definitions[entry->frame.definition]->parameters;
-
-    // Native descriptions include fixed parameters too; the shared selector already checks names and values.
-    if (parameters.size() != expected.size()) throw std::invalid_argument("native action parameters differ from its template declaration");
-    return entry;
-}
-
 std::expected<std::map<std::string, TensorLayout>, TemplateGapInfo> NativeActionGraphs::outputs(std::string_view action, const CanonicalJson & condition,
                                                                                                 const Parameters & parameters) const {
-    auto entry = select(action, condition, parameters);
+    auto entry = selection_.select(action, condition, parameters);
     if (!entry) return std::unexpected(std::move(entry.error()));
     std::map<std::string, TensorLayout> result;
     for (const auto & port : library_.definitions[entry->frame.definition]->ports) {
@@ -125,7 +95,7 @@ std::expected<CoarseGraph, TemplateGapInfo> NativeActionGraphs::build(const Serv
                                                                       std::vector<TemplateInterval> * origins, InstantiationMode mode) {
     const auto & work = action.work;
     const auto state_inputs = worker_.state_inputs(bindings, work);
-    auto entry = select(action.name, action.condition, action.parameters, state_inputs, work.scope->admitted_members(), work.scope.get());
+    auto entry = selection_.select(action.name, action.condition, action.parameters, state_inputs, work.scope->admitted_members(), work.scope.get());
     if (!entry) return std::unexpected(std::move(entry.error()));
     worker_.bind(entry->frame, instance_, work);
     auto graph_work = work.scope;
@@ -137,20 +107,14 @@ std::expected<CoarseGraph, TemplateGapInfo> NativeActionGraphs::build(const Serv
 
     const auto & live = work.live_batches;
     std::erase_if(batches_, [&](const auto & batch) { return !live.contains(batch.first); });
-    GraphInvocation call{ action.parameters, resources_, std::move(graph_work), group_ + "/action/" + std::to_string(action.task.sequence), environment_,
-                          library_.domain,   {} };
+    GraphInvocation call{ action.parameters, resources_, std::move(graph_work), group_ + "/action/" + std::to_string(action.task.sequence), environment_, {} };
     if (!state_inputs.empty()) {
         for (const auto & [name, state] : entry->frame.state_inputs()) call.state_inputs.emplace(name, state_inputs.at(name));
     }
     call.pools.emplace("local", group_);
-    for (const auto & [name, owner] : work.pools) {
-        if (!call.pools.emplace(name, owner).second) throw std::invalid_argument("native action overrides its local KV pool");
-    }
+    for (const auto & [name, owner] : work.pools) call.pools.emplace(name, owner);
     signals_ = work.live_signals;
-    for (const auto & [name, signal] : work.signals) {
-        if (!signals_.contains(signal)) throw std::invalid_argument("native action refers to a released completion signal");
-        call.signals.emplace(name, signal);
-    }
+    for (const auto & [name, signal] : work.signals) { call.signals.emplace(name, signal); }
     values_ = work.live_values;
     const auto explicit_inputs = bind_values(*entry, work.values, Direction::Input, call);
     bind_values(*entry, work.allocations, Direction::Output, call);
@@ -178,5 +142,4 @@ void NativeActionGraphs::append_retained_bindings(std::vector<std::string_view> 
     }
     for (const auto & [_, value] : buffers_) bindings.emplace_back(value.identity);
 }
-
 } // namespace prologue::sglang

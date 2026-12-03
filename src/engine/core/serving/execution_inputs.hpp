@@ -25,13 +25,7 @@ struct MeasuredGraphLayout {
     std::vector<std::size_t> events;
 };
 
-struct MeasuredGraphTail {
-    CanonicalJson identity;
-    std::size_t event;
-};
-
 MeasuredGraphLayout measured_graph_layout(const CoarseGraph & graph);
-std::vector<MeasuredGraphTail> measured_host_tails(const CoarseGraph & graph);
 
 struct InputPosition {
     std::string group;
@@ -76,29 +70,13 @@ struct NotificationKey {
 struct NamedBoundary {
     std::string port;
     Direction direction;
-    bool resource_tail;
 
     auto operator<=>(const NamedBoundary &) const = default;
 };
 
-struct ResourceTail {
-    ResourceKind kind;
-    std::string role;
-
-    auto operator<=>(const ResourceTail &) const = default;
-};
-
-using BoundarySelector = std::variant<NamedBoundary, ResourceTail>;
-
 struct SemanticTiming {
-    std::map<BoundarySelector, TimeWindow> boundaries;
+    std::map<NamedBoundary, TimeWindow> boundaries;
     ServiceDuration service;
-};
-
-struct HostTailTiming {
-    CanonicalJson identity;
-    std::size_t event;
-    TimeWindow window;
 };
 
 struct MeasuredActionTiming {
@@ -107,19 +85,13 @@ struct MeasuredActionTiming {
     std::vector<std::pair<std::size_t, std::size_t>> services;
 };
 
-struct InvocationTiming {
-    std::optional<InvocationBindings> bindings;
-    std::optional<SemanticTiming> semantic;
-    std::optional<MeasuredActionTiming> measured;
-    std::optional<std::vector<HostTailTiming>> host_tails;
-};
+using InvocationTiming = std::variant<MeasuredActionTiming, SemanticTiming>;
 
 struct InvocationInput {
     const InvocationTiming & record;
     InputPosition position;
     const CanonicalJson * layout;
 
-    std::optional<InvocationBindings> bindings() const { return record.bindings; }
     GraphTiming timing(const CoarseGraph & graph, ExecutionObserver * observer = nullptr) const;
 };
 
@@ -136,7 +108,6 @@ struct MeasuredInputs {
     std::map<NotificationKey, TimeWindow> notifications;
     std::map<std::vector<InputPosition>, std::array<TimeWindow, 2>> transfers;
     bool has_cpu_steps = false;
-    bool has_port_actions = false;
 };
 
 struct MeasuredTimingSummary {
@@ -151,7 +122,6 @@ struct MeasuredTimingSummary {
 class ExecutionInputs {
 public:
     ExecutionInputs(MeasuredInputs source, ControlObserver * observer);
-    void bind(std::span<const std::string> participants) const;
     InvocationInput invocation(const std::string & group, ExecutionInputStep::Identity identity);
     std::optional<TimeWindow> input(const std::string & group, InputReadKey identity, bool in_flow);
     TimeWindow notification(const NotificationKey & identity);

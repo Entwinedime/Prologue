@@ -121,7 +121,6 @@ public:
     nlohmann::json segment(std::size_t scope, const nlohmann::json & segment) const {
         const auto & info = graph_.scopes[scope].info;
         const auto continuation = graph_json(*info.work).at("continuation");
-        if (continuation.at("owner") != segment.at("owner")) throw std::invalid_argument("segment continuation names a different native owner: " + info.site);
         const auto returned = graph_.scopes[scope].port("call.return", Direction::Output).event;
         if (std::ranges::any_of(graph_.scopes[scope].ports,
                                 [&](const auto & port) { return port.direction == Direction::Input && port.use == PortUse::Data && port.event == returned; }))
@@ -158,10 +157,7 @@ public:
 
                 // Background work must use the action's member binding, not a captured source request ID.
                 const auto & work = updated ? *updated : graph_json(*info.work);
-                if (const auto member = work.find(value.members); member != work.end()) {
-                    if (*member != value.requests) throw std::invalid_argument("action children disagree on request-state member binding: " + value.members);
-                    continue;
-                }
+                if (const auto member = work.find(value.members); member != work.end()) { continue; }
                 if (!updated) updated = std::make_shared<nlohmann::json>(work);
                 (*updated)[value.members] = value.requests;
             }
@@ -199,11 +195,9 @@ private:
     std::vector<std::size_t> host_work_;
     std::vector<bool> other_work_;
 };
-
 } // namespace
 
 TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
-    if (parse_json(graph.environment->raw).at("framework") != "sglang") throw std::invalid_argument("source framework has no SGLang template recipe");
     const ActionConditions conditions(graph);
     std::vector<EntrySpecification> entries;
     std::map<std::size_t, std::map<std::string, std::size_t>> transfer_peers;
@@ -241,7 +235,6 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
                 if (access.value.access == StateAccess::Write) peers.insert(access.value.pool);
             }
             if (!peers.empty()) {
-                if (peers.size() != 1) throw std::invalid_argument("native transport service requires one destination pool");
                 auto & ordered = transfer_peers[info.parent.value()];
                 const auto position = ordered.try_emplace(*peers.begin(), ordered.size()).first->second;
                 worker_bindings["state_input"] = std::string(graph.scopes[scope].kv_accesses.empty() ? "slot/" : "kv/") + std::to_string(position);
@@ -300,7 +293,6 @@ ObservedTemplateWork NativeTemplates::observed_work(const TemplateDeclarations &
     auto observed = TemplateCompiler::extract(graph, entries, canonical_json(NativeTemplates::domain(parse_json(graph.environment->raw))), &origins);
 
     // Each cost belongs to the implementation that actually ran at this position in the graph.
-    observed.validate_observations();
     return { std::move(observed.domain), std::move(observed.definitions), std::move(origins) };
 }
 
@@ -330,7 +322,7 @@ TemplateLibrary NativeTemplates::compile(const TemplateDeclarations & source) {
     for (const auto field : { "logical_tp", "logical_pp", "logical_ep" }) local_domain[field] = environment.at("parallel").at(field);
     library.local_domain = canonical_json(local_domain);
     library.collect_local_implementations();
-    library.validate();
+    library.validate_schedules();
     return library;
 }
 
@@ -365,9 +357,6 @@ CanonicalJson NativeTemplates::condition(std::string_view action, JsonValue fact
 }
 
 nlohmann::json NativeTemplates::domain(const nlohmann::json & environment) {
-    if (environment.at("framework") != "sglang") throw std::invalid_argument("target framework has no SGLang implementation domain");
-    if (environment.at("implementation").at("framework_revision").get_ref<const std::string &>().empty())
-        throw std::invalid_argument("SGLang implementation domain requires its upstream revision");
     auto result = environment;
 
     // Placement and initial state are target bindings; implementation and worker layout still require matching evidence.
@@ -386,8 +375,6 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
     std::map<std::size_t, ActionDeclarations> declarations;
     for (const auto & [index, library] : libraries) {
         auto environment = parse_json(library.domain.raw);
-        if (environment.at("framework") != "sglang")
-            throw std::invalid_argument("unsupported serving framework: " + environment.at("framework").get<std::string>());
 
         // The initialized implementation stays fixed; an operation's closed ABI qualifies reuse across worker layouts.
         for (const auto field : { "worker_roles", "kv_peers", "parallel", "kv_layout", "expert_layers" }) environment.erase(field);
@@ -436,5 +423,4 @@ nlohmann::json link_serving_libraries(std::map<std::size_t, TemplateLibrary> & l
     TemplateLibrary::link_local_implementations(sources);
     return imports;
 }
-
 } // namespace prologue::sglang

@@ -1,7 +1,6 @@
 #include "core/templates/production.hpp"
 #include "core/templates/entries.hpp"
 
-
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -76,8 +75,7 @@ public:
                     storage_.emplace(tensor.storage, spaces[storage_owner] + "storage/" + std::to_string(storage_counts[storage_owner]++));
 
                 // A local storage name can span siblings. Its allocating call is independent of that shared namespace.
-                if (tensor.allocation && *tensor.allocation != 0)
-                    scopes_[*tensor.allocation].frame.allocations.insert(storage_.at(tensor.storage));
+                if (tensor.allocation && *tensor.allocation != 0) scopes_[*tensor.allocation].frame.allocations.insert(storage_.at(tensor.storage));
             }
         }
         for (std::size_t event = 0; event < source.events.size(); ++event) {
@@ -128,8 +126,7 @@ public:
         }
     }
 
-    TemplateEntry compile(const EntrySpecification & entry, std::span<const std::size_t> original_events,
-                          ObservedIntervals * evidence) {
+    TemplateEntry compile(const EntrySpecification & entry, std::span<const std::size_t> original_events, ObservedIntervals * evidence) {
 
         // Compile children first to derive their call interfaces before sharing the caller's structure.
         for (std::size_t scope = scopes_.size(); scope-- > 0;) {
@@ -138,22 +135,24 @@ public:
             const auto & compiled = scopes_[scope];
             for (std::size_t interval = 0; interval < compiled.work.size(); ++interval) {
                 const auto & piece = source_.work[compiled.work[interval]];
-                const auto bounds = std::pair{original_events[piece.start], original_events[piece.finish]};
-                if (!evidence->try_emplace(bounds, compiled.frame.definition, interval).second)
-                    throw std::invalid_argument("compiled work repeats an observed interval");
+                const auto bounds = std::pair{ original_events[piece.start], original_events[piece.finish] };
+                evidence->try_emplace(bounds, compiled.frame.definition, interval);
             }
         }
         const auto uses_members = std::ranges::any_of(source_.scopes, [](const auto & scope) { return bool(scope.info.row_call); });
         const auto & root = source_.scopes[0].info;
         const auto point = ObservedArguments::capture(root.parameters, uses_members ? root.work->admitted_members() : std::span<const BatchMember>{});
-        return { entry.action, entry.condition, std::move(scopes_[0].frame), {point} };
+        return { entry.action, entry.condition, std::move(scopes_[0].frame), { point } };
     }
 
 private:
     std::size_t edge_owner(const GraphEdge & edge, const std::vector<std::set<std::size_t>> & boundaries) const {
         const auto owner = source_.common_scope(source_.events[edge.source].scope, source_.events[edge.target].scope);
         std::optional<std::size_t> candidate;
-        for (const auto & [external, internal] : { std::pair{ edge.source, edge.target }, std::pair{ edge.target, edge.source } }) {
+        for (const auto & [external, internal] : {
+                 std::pair{ edge.source, edge.target },
+                 std::pair{ edge.target, edge.source }
+        }) {
             for (const auto scope : boundaries[external]) {
                 if (scope == owner || !source_.contains(owner, scope)) continue;
                 if (!source_.contains(scope, source_.events[internal].scope) && !boundaries[internal].contains(scope)) continue;
@@ -212,27 +211,11 @@ private:
             for (auto scope = *tensor.writer; scope != 0; scope = *source_.scopes[scope].info.parent) writer->push_back(child_positions_[scope]);
             std::reverse(writer->begin(), writer->end());
         }
-        return { values_.at(tensor.value),
-                 storage_.at(tensor.storage),
-                 tensor.version - versions_.at(tensor.storage),
-                 external_.contains(tensor.storage),
-                 std::move(writer),
-                 external_.contains(tensor.storage) ? tensor.buffer : std::string{} };
+        return { values_.at(tensor.value),           storage_.at(tensor.storage), tensor.version - versions_.at(tensor.storage),
+                 external_.contains(tensor.storage), std::move(writer),           external_.contains(tensor.storage) ? tensor.buffer : std::string{} };
     }
 
-    void compile_scope(std::size_t scope) {
-        auto & compiled = scopes_[scope];
-        const auto & observed = source_.scopes[scope];
-        TemplateDefinition definition;
-        definition.role = observed.info.role;
-        definition.implementation = observed.info.implementation;
-
-        // The adapter declares call inputs; observation context in work never adds template parameters.
-        for (const auto & [name, value] : observed.info.parameters) definition.parameters.insert(name);
-        for (const auto & [name, value] : observed.info.constants) definition.fixed.insert(name);
-
-        auto & frame = compiled.frame;
-
+    void compile_state(std::size_t scope, const GraphScope & observed, TemplateDefinition & definition, TemplateFrame & frame) {
         // Import identities follow named boundaries, not whichever implementation edge happens to mention them first.
         for (const auto & port : observed.ports) {
             reference(scope, port.event, definition, frame);
@@ -240,7 +223,6 @@ private:
             if (port.rendezvous) reference(scope, *port.rendezvous, definition, frame);
         }
 
-        std::set<Expression> predicates;
         for (const auto & predicate : observed.info.guards) {
             if (predicate.evaluate(observed.info.parameters) == 0) throw std::invalid_argument("native guard contradicts source at " + observed.info.site);
             frame.guard.branches.push_back(predicate);
@@ -254,8 +236,6 @@ private:
         if (!frame.bindings->state_input.empty()) frame.state_input = frame.bindings->state_input;
         frame.constants = observed.info.constants;
         for (const auto & access : observed.slot_accesses) {
-            if (observed.info.work->slot_members.at(access.value.members) != access.value.requests)
-                throw std::invalid_argument("slot member binding differs from observation at " + frame.site);
             frame.state.slots.push_back(access.value.pool);
             definition.slot_accesses.push_back({ access.value.field,
                                                  access.value.access,
@@ -266,8 +246,6 @@ private:
         }
         for (const auto & access : observed.kv_accesses) {
             if (!access.value.rule) throw std::invalid_argument("KV access has no declared member range rule at " + frame.site);
-            if (access.value.rule->evaluate(observed.info.work->admitted_members()) != access.value.regions)
-                throw std::invalid_argument("declared KV range differs from observation at " + frame.site);
 
             definition.kv_accesses.push_back({ access.value.access,
                                                *access.value.rule,
@@ -275,6 +253,9 @@ private:
                                                reference(scope, access.finish, definition, frame) });
             frame.state.kv.push_back({ access.value.pool, access.value.layer, access.value.slice });
         }
+    }
+
+    void compile_schedule(std::size_t scope, const ScopeCompilation & compiled, TemplateDefinition & definition, TemplateFrame & frame) {
         for (const auto event : compiled.events) definition.events.push_back(resource(source_.events[event].resource, definition, frame));
         definition.exports.resize(compiled.exports.size());
         for (const auto & [event, position] : compiled.exports) definition.exports[position] = reference(scope, event, definition, frame);
@@ -283,15 +264,20 @@ private:
             definition.work.push_back({ resource(piece.resource, definition, frame),
                                         piece.kind,
                                         reference(scope, piece.start, definition, frame),
-                                        reference(scope, piece.finish, definition, frame), piece.copy });
+                                        reference(scope, piece.finish, definition, frame),
+                                        piece.copy,
+                                        piece.primitives });
         }
         for (const auto edge : compiled.edges) {
             const auto & link = source_.edges[edge];
             definition.edges.push_back({ reference(scope, link.source, definition, frame), reference(scope, link.target, definition, frame), link.kind });
         }
+    }
 
+    void compile_interface(std::size_t scope, const GraphScope & observed, const ScopeCompilation & compiled, TemplateDefinition & definition,
+                           TemplateFrame & frame) {
+        std::set<Expression> predicates;
         for (const auto & port : observed.ports) {
-            if (port.use == PortUse::Signal && scope != 0) throw std::invalid_argument("cross-action signals must be exposed on the action boundary");
             TemplatePort boundary{ port.name, port.direction, port.use, port.relation, reference(scope, port.event, definition, frame), std::nullopt };
             if (port.wait)
                 boundary.wait =
@@ -304,8 +290,6 @@ private:
                 if (tensor.packing) boundary.tensor->packing = tensor.packing->rule;
                 for (std::size_t axis = 0; axis < tensor.shape.size(); ++axis) {
                     const auto & dimension = (*tensor.shape_rule)[axis];
-                    if (dimension.evaluate(observed.info.parameters) != tensor.shape[axis])
-                        throw std::invalid_argument("declared boundary shape differs from observation at " + frame.site + ":" + port.name);
 
                     // Empty dimensions can omit work and child calls; resizing cannot invent the missing structure.
                     if (dimension.parameterized())
@@ -325,15 +309,29 @@ private:
         for (const auto child : compiled.children) {
             auto & result = scopes_[child];
             const auto & info = source_.scopes[child].info;
-            const auto & child_definition = *library_.definitions[result.frame.definition];
             TemplateCall call{ library_.call_interface(result.frame), info.arguments, {}, info.row_call };
-            auto bound = call.bind(observed.info.parameters, observed.info.work->admitted_members());
-            if (result.frame.bind(child_definition, std::move(bound.parameters)) != info.parameters)
-                throw std::invalid_argument("declared call arguments differ from observation at " + info.site);
             for (const auto imported : result.imports) call.imports.push_back(reference(scope, imported, definition, frame));
             definition.children.push_back(std::move(call));
             frame.children.push_back(std::move(result.frame));
         }
+    }
+
+    void compile_scope(std::size_t scope) {
+        auto & compiled = scopes_[scope];
+        const auto & observed = source_.scopes[scope];
+        TemplateDefinition definition;
+        definition.role = observed.info.role;
+        definition.implementation = observed.info.implementation;
+
+        // The adapter declares call inputs; observation context in work never adds template parameters.
+        for (const auto & [name, value] : observed.info.parameters) definition.parameters.insert(name);
+        for (const auto & [name, value] : observed.info.constants) definition.fixed.insert(name);
+
+        auto & frame = compiled.frame;
+
+        compile_state(scope, observed, definition, frame);
+        compile_schedule(scope, compiled, definition, frame);
+        compile_interface(scope, observed, compiled, definition, frame);
 
         // Equality uses the normalized structure only; source sites, resources and tensor identities stay in the frame.
         const auto [found, inserted] = shared_.try_emplace(definition, library_.definitions.size());
@@ -352,7 +350,6 @@ private:
     std::map<std::string, std::string> values_;
     std::map<std::string, std::string> storage_;
 };
-
 } // namespace
 
 TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<const EntrySpecification> entries, CanonicalJson domain,
@@ -379,13 +376,11 @@ TemplateLibrary TemplateCompiler::extract(const CoarseGraph & source, std::span<
         origins->clear();
         origins->reserve(source.work.size());
         for (const auto & work : source.work) {
-            auto binding = evidence.extract({work.start, work.finish});
+            auto binding = evidence.extract({ work.start, work.finish });
             if (binding.empty()) throw std::invalid_argument("observed work has no unique template interval");
             origins->push_back(binding.mapped());
         }
-        if (!evidence.empty()) throw std::invalid_argument("template contains work outside the observed intervals");
     }
     return library;
 }
-
 } // namespace prologue

@@ -1,5 +1,9 @@
 #include "core/templates/library.hpp"
+
 #include "core/graph/dependency_order.hpp"
+#include "core/templates/selection.hpp"
+
+#include <array>
 
 #include <algorithm>
 #include <functional>
@@ -12,14 +16,10 @@ namespace prologue {
 namespace {
 
 auto member_extent(const BatchMember & member) { return std::pair{ member.context_tokens, member.new_tokens }; }
-
 } // namespace
 
 TemplateCall::Inputs TemplateCall::bind(const Parameters & parent, std::span<const BatchMember> members) const {
-    if (row) {
-        if (row->member >= members.size()) throw std::invalid_argument("row call has no admitted member at " + std::to_string(row->member));
-        members = members.subspan(row->member, 1);
-    }
+    if (row) { members = members.subspan(row->member, 1); }
     Inputs result{ {}, members };
     for (const auto & [name, expression] : arguments)
         result.parameters.emplace(name, row ? expression.evaluate(members.front().context_tokens, members.front().new_tokens) : expression.evaluate(parent));
@@ -46,11 +46,7 @@ std::expected<Parameters, ParameterBindError> TemplateDefinition::bind(Parameter
     });
 }
 
-Parameters TemplateFrame::bind(const TemplateDefinition & body, Parameters arguments) const {
-    auto input = body.bind(std::move(arguments), constants);
-    if (!input) throw std::invalid_argument("template parameter contract at " + site);
-    return std::move(input.value());
-}
+Parameters TemplateFrame::bind(const TemplateDefinition & body, Parameters arguments) const { return body.bind(std::move(arguments), constants).value(); }
 
 ObservedArguments ObservedArguments::capture(const Parameters & parameters, std::span<const BatchMember> members) {
     ObservedArguments point{ parameters, {} };
@@ -96,7 +92,9 @@ StateContract StateBindings::contract() const {
 }
 
 std::strong_ordering TemplateWork::operator<=>(const TemplateWork & other) const {
-    if (const auto order = std::tie(resource, kind, start, finish) <=> std::tie(other.resource, other.kind, other.start, other.finish); order != 0)
+    if (const auto order =
+            std::tie(resource, kind, start, finish, primitives) <=> std::tie(other.resource, other.kind, other.start, other.finish, other.primitives);
+        order != 0)
         return order;
     if (copy && other.copy) return *copy <=> *other.copy;
     return bool(copy) <=> bool(other.copy);
@@ -113,19 +111,7 @@ std::strong_ordering TemplateCall::operator<=>(const TemplateCall & other) const
 bool TemplateCall::operator==(const TemplateCall & other) const { return (*this <=> other) == 0; }
 
 std::strong_ordering TemplateFrame::operator<=>(const TemplateFrame & other) const {
-    return std::tie(definition,
-                    guard,
-                    site,
-                    bindings->comparison_key,
-                    constants,
-                    resources,
-                    tensors,
-                    children,
-                    state,
-                    state_input,
-                    communication,
-                    allocations,
-                    alternatives)
+    return std::tie(definition, guard, site, bindings->comparison_key, constants, resources, tensors, children, state, state_input, communication, allocations)
            <=> std::tie(other.definition,
                         other.guard,
                         other.site,
@@ -137,8 +123,7 @@ std::strong_ordering TemplateFrame::operator<=>(const TemplateFrame & other) con
                         other.state,
                         other.state_input,
                         other.communication,
-                        other.allocations,
-                        other.alternatives);
+                        other.allocations);
 }
 
 bool TemplateFrame::operator==(const TemplateFrame & other) const { return (*this <=> other) == 0; }
@@ -315,9 +300,132 @@ private:
     std::map<std::tuple<const TemplateFrame *, bool, std::size_t>, std::size_t> endpoints_;
     std::vector<std::vector<std::size_t>> successors_;
 };
-
 } // namespace
 
 TemplateInterface TemplateLibrary::call_interface(const TemplateFrame & frame) const { return InterfaceConstruction(*this, frame).take(); }
 
+SharedTemplateDefinition TemplateDefinition::freeze(TemplateDefinition definition) { return std::make_shared<const TemplateDefinition>(std::move(definition)); }
+
+namespace {
+
+constexpr std::array<std::string_view, 6> batch_variables{ "batch.members",          "batch.query_tokens",   "batch.context_tokens", "batch.max_context_tokens",
+                                                           "batch.max_query_tokens", "batch.attention_pairs" };
+
+void check_variables(const auto & expression, const std::set<std::string> & parameters, bool primitive = false) {
+    for (const auto & name : expression.variables()) {
+        if (!parameters.contains(name) && (!primitive || std::ranges::find(batch_variables, name) == batch_variables.end()))
+            throw std::invalid_argument("template expression uses an undeclared parameter: " + name);
+    }
+}
+} // namespace
+
+void TemplateLibrary::validate_schedules() const {
+    for (const auto & body : definitions) {
+        for (const auto & piece : body->work) {
+            if (piece.copy)
+                for (const auto & extent : piece.copy->tensor.shape) check_variables(extent, body->parameters);
+            for (const auto & primitive : piece.primitives)
+                for (const auto & [axis, expression] : primitive.features) check_variables(expression, body->parameters, true);
+        }
+        for (const auto & port : body->ports) {
+            if (!port.tensor) continue;
+            for (const auto & extent : port.tensor->shape) check_variables(extent, body->parameters);
+            if (const auto & packing = port.tensor->packing) {
+                check_variables(packing->member_count, body->parameters);
+                check_variables(packing->row_extent, body->parameters);
+            }
+        }
+        for (const auto & child : body->children)
+            for (const auto & [name, expression] : child.arguments)
+                check_variables(expression, child.row ? std::set<std::string>{ "context_tokens", "new_tokens" } : body->parameters);
+    }
+
+    const TemplateSelection selection(*this);
+    std::map<const TemplateFrame *, std::set<std::size_t>> replacements;
+    for (const auto & family : selection.families_)
+        for (const auto & candidate : family)
+            if (candidate.definition != candidate.bindings->definition) replacements[candidate.bindings].insert(candidate.definition);
+
+    for (const auto & entry : entries) {
+        validate_frame_schedule(entry.frame);
+        std::vector<const TemplateFrame *> pending{ &entry.frame };
+        while (!pending.empty()) {
+            const auto & frame = *pending.back();
+            pending.pop_back();
+            check_variables(frame.guard, definitions[frame.definition]->parameters);
+            if (const auto found = replacements.find(&frame); found != replacements.end())
+                for (const auto replacement : found->second) validate_frame_schedule(entry.frame, &frame, replacement);
+            for (const auto & child : frame.children | std::views::reverse) pending.push_back(&child);
+        }
+
+        const auto states = entry.frame.state_inputs();
+        for (const auto & point : entry.observations)
+            if (!selection.select(entry.action, entry.condition, point.parameters, states, point.members()))
+                throw std::invalid_argument("template cannot select its source observation at " + entry.frame.site);
+    }
+}
+
+std::expected<std::optional<std::size_t>, Resource> match_template_resource(const Resource & lane, std::span<const Resource> observed,
+                                                                            std::span<const Resource> known) {
+    const auto equivalent = [&](const Resource & other) {
+        return other.kind == lane.kind && other.rank == lane.rank && other.role == lane.role && other.serial == lane.serial && other.binding == lane.binding;
+    };
+
+    // A declared logical lane survives process-local stream numbers. Unnamed lanes still need an unambiguous match.
+    if (!lane.binding) {
+        auto exact = std::ranges::find(known, lane);
+        if (exact != known.end()) return std::optional(static_cast<std::size_t>(exact - known.begin()));
+    }
+    auto found = std::ranges::find_if(known, equivalent);
+    if (found == known.end()) return std::nullopt;
+    if (std::ranges::count_if(known, equivalent) != 1 || std::ranges::count_if(observed, equivalent) != 1) return std::unexpected(lane);
+    return std::optional(static_cast<std::size_t>(found - known.begin()));
+}
+
+namespace {
+
+void relocate(TemplateFrame & frame, const std::vector<std::size_t> & definitions, const std::vector<std::size_t> & lanes) {
+    frame.definition = definitions.at(frame.definition);
+    for (auto & lane : frame.resources) lane = lanes.at(lane);
+    for (auto & child : frame.children) relocate(child, definitions, lanes);
+}
+} // namespace
+
+std::expected<void, Resource> TemplateLibrary::join_observation(const TemplateLibrary & observed) {
+    if (domain != observed.domain || local_domain != observed.local_domain || resources.at(0).rank != observed.resources.at(0).rank)
+        throw std::invalid_argument("local observations belong to different worker domains");
+
+    // Idle initialization may only have run a control thread. New lanes come from this worker's actual call.
+    std::vector<std::size_t> lanes, bodies;
+    std::vector<Resource> added;
+    for (const auto & lane : observed.resources) {
+        const auto found = match_template_resource(lane, observed.resources, resources);
+        if (!found) return std::unexpected(found.error());
+        lanes.push_back(found->value_or(resources.size() + added.size()));
+        if (!*found) added.push_back(lane);
+    }
+    resources.insert(resources.end(), added.begin(), added.end());
+    std::map<TemplateDefinition, std::size_t> known;
+    for (std::size_t i = 0; i < definitions.size(); ++i) known.emplace(*definitions[i], i);
+    for (const auto & definition : observed.definitions) {
+        auto [body, inserted] = known.try_emplace(*definition, definitions.size());
+        bodies.push_back(body->second);
+        if (inserted) definitions.push_back(definition);
+    }
+
+    // A whole observation retains its own arguments; identical programs accumulate the measured coordinates.
+    std::map<std::tuple<std::string, CanonicalJson, TemplateFrame>, std::size_t> calls;
+    const auto key = [](const TemplateEntry & entry) { return std::tuple{ entry.action, entry.condition, entry.frame }; };
+    for (std::size_t i = 0; i < entries.size(); ++i) calls.emplace(key(entries[i]), i);
+    for (auto entry : observed.entries) {
+        if (entry.observations.empty()) continue;
+        relocate(entry.frame, bodies, lanes);
+        auto [call, inserted] = calls.try_emplace(key(entry), entries.size());
+        if (inserted) entries.push_back(std::move(entry));
+        else entries[call->second].observations.merge(entry.observations);
+    }
+    collect_local_implementations();
+    validate_schedules();
+    return {};
+}
 } // namespace prologue

@@ -8,14 +8,12 @@ namespace prologue::ascend {
 
 enum class Observation : std::uint8_t { Off, Structure, Timing };
 extern std::atomic<Observation> observation;
-extern std::atomic_bool host_activity;
 
 class RuntimeSample {
 public:
     explicit RuntimeSample(const char * name, bool enabled = true) noexcept;
     void enter() noexcept;
-    void finish(int result, std::uint32_t tasks = 0, std::size_t bytes = 0, int direction = -1,
-                const void * source = nullptr) const noexcept;
+    void finish(int result, std::uint32_t tasks = 0, std::size_t bytes = 0, int direction = -1, const void * source = nullptr) const noexcept;
 
 private:
     const char * name_;

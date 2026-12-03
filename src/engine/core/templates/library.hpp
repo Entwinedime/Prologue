@@ -39,6 +39,7 @@ struct TemplateWork {
     TemplateReference start;
     TemplateReference finish;
     std::shared_ptr<const TensorCopy> copy{};
+    std::vector<PrimitiveStepSpec> primitives{};
 
     std::strong_ordering operator<=>(const TemplateWork & other) const;
     bool operator==(const TemplateWork & other) const;
@@ -51,31 +52,21 @@ struct TemplateEdge {
     auto operator<=>(const TemplateEdge &) const = default;
 };
 
-struct TemplatePort {
+template <class Event> struct TemplateBoundary {
     std::string name;
     Direction direction;
     PortUse use;
     Relation relation;
-    TemplateReference event;
+    Event event;
     std::optional<TensorRule> tensor;
-    std::optional<StreamWait<TemplateReference>> wait{};
-    std::optional<TemplateReference> rendezvous{};
+    std::optional<StreamWait<Event>> wait{};
+    std::optional<Event> rendezvous{};
 
-    auto operator<=>(const TemplatePort &) const = default;
+    auto operator<=>(const TemplateBoundary &) const = default;
 };
 
-struct InterfacePort {
-    std::string name;
-    Direction direction;
-    PortUse use;
-    Relation relation;
-    std::size_t event;
-    std::optional<TensorRule> tensor;
-    std::optional<StreamWait<std::size_t>> wait;
-    std::optional<std::size_t> rendezvous;
-
-    auto operator<=>(const InterfacePort &) const = default;
-};
+using TemplatePort = TemplateBoundary<TemplateReference>;
+using InterfacePort = TemplateBoundary<std::size_t>;
 
 struct TemplateInterface {
     std::string role;
@@ -163,9 +154,6 @@ struct TemplateDefinition {
     std::expected<Parameters, ParameterBindError> bind(Parameters arguments, const Parameters & constants) const;
 
     auto operator<=>(const TemplateDefinition &) const = default;
-
-private:
-    void validate() const;
 };
 
 using SharedTemplateDefinition = std::shared_ptr<const TemplateDefinition>;
@@ -240,8 +228,6 @@ struct ObservedArguments {
     std::vector<BatchMember> members() const;
 };
 
-struct ObservedBranch;
-
 struct TemplateFrame {
 
     // Implementation selection belongs to this call; the shared caller only specifies its interface.
@@ -257,7 +243,6 @@ struct TemplateFrame {
     std::optional<std::string> state_input;
     std::optional<CommunicationGroup> communication;
     std::set<std::string> allocations{};
-    std::vector<ObservedBranch> alternatives;
     std::shared_ptr<const ScopeCostSpec> cost_spec{};
 
     std::strong_ordering operator<=>(const TemplateFrame & other) const;
@@ -267,20 +252,12 @@ struct TemplateFrame {
     std::map<std::string, StateBindings> state_inputs() const;
 };
 
-// A measured alternative qualifies this call only. Its ancestors gain no new whole-action observation.
-struct ObservedBranch {
-    TemplateFrame frame;
-    ObservedArguments input;
-    auto operator<=>(const ObservedBranch &) const = default;
-};
-
 struct GraphInvocation {
     const Parameters & parameters;
     std::span<const Resource> resources;
     std::shared_ptr<const ScopeWork> work;
     std::string identity;
     std::shared_ptr<const CanonicalJson> environment;
-    const CanonicalJson & domain;
     std::map<std::string, StorageBinding> storage;
     std::map<std::string, std::string> signals{};
     std::map<std::string, std::string> pools{};
@@ -338,12 +315,10 @@ struct LocalImplementation {
 class TemplateLibrary {
 public:
     std::expected<void, Resource> join_observation(const TemplateLibrary & observed);
-    void validate_observations() const;
-    void validate() const;
-    void validate_selection() const;
-    void validate_replacement_schedules(const std::map<const TemplateFrame *, std::set<std::size_t>> & replacements) const;
     TemplateInterface call_interface(const TemplateFrame & frame) const;
     std::optional<LocalContract> local_contract(const TemplateFrame & frame, const std::vector<std::size_t> & position) const;
+    void validate_schedules() const;
+
     void collect_local_implementations();
     static void link_local_implementations(std::span<TemplateLibrary *> libraries);
 
@@ -357,6 +332,9 @@ public:
     std::vector<std::string> definition_keys;
     std::vector<TemplateEntry> entries;
     std::vector<LocalImplementation> implementations;
+
+private:
+    void validate_frame_schedule(const TemplateFrame & root, const TemplateFrame * replacement_frame = nullptr, std::size_t replacement = 0) const;
 };
 
 std::expected<std::optional<std::size_t>, Resource> match_template_resource(const Resource & lane, std::span<const Resource> observed,

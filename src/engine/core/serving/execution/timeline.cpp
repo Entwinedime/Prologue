@@ -37,10 +37,10 @@ private:
 };
 
 std::int64_t after(std::int64_t time_ns, std::int64_t delay_ns) {
-    if (delay_ns > std::numeric_limits<std::int64_t>::max() - time_ns) throw std::overflow_error("execution time exceeds int64 nanoseconds");
-    return time_ns + delay_ns;
+    std::int64_t result;
+    if (__builtin_add_overflow(time_ns, delay_ns, &result)) throw std::overflow_error("execution time exceeds int64 nanoseconds");
+    return result;
 }
-
 } // namespace
 
 Timeline::Timeline(std::vector<Resource> resources, ExecutionObserver * observer)
@@ -79,9 +79,7 @@ const Timeline::Event & Timeline::Events::at(std::size_t identity) const {
     return *event;
 }
 
-Timeline::Event & Timeline::Events::at(std::size_t identity) {
-    return const_cast<Event &>(std::as_const(*this).at(identity));
-}
+Timeline::Event & Timeline::Events::at(std::size_t identity) { return const_cast<Event &>(std::as_const(*this).at(identity)); }
 
 void Timeline::Events::retire(std::size_t identity) {
     // Drop visibility at the original boundary and release storage in bounded batches.
@@ -97,57 +95,58 @@ void Timeline::Events::retire(std::size_t identity) {
     retired_.clear();
 }
 
-std::vector<std::int64_t> Timeline::replay(std::span<const std::int64_t> releases_ns, std::span<const TimedDependency> dependencies) {
-    Timeline timeline({}, nullptr);
-    for (std::size_t index = 0; index < releases_ns.size(); ++index) timeline.defer();
-    for (const auto & edge : dependencies) {
-        if (edge.source >= releases_ns.size() || edge.target >= releases_ns.size() || edge.delay_ns < 0)
-            throw std::invalid_argument("a fixed dependency requires declared endpoints and a nonnegative duration");
-        timeline.connect(edge.source, edge.target, edge.delay_ns, Relation::Order);
+std::vector<std::size_t> Timeline::register_events(const CoarseGraph & graph, std::span<const std::size_t> resources) {
+    std::vector<std::size_t> identities;
+    identities.reserve(graph.events.size());
+    for (const auto & event : graph.events) {
+        identities.push_back(next_event_);
+        events_.append(next_event_++, Event{ resources[event.resource], 0, 0, now_ns_, {}, {}, false, false, {}, {}, {} });
     }
+    unfinished_ += graph.events.size();
+    work_count_ += graph.work.size();
+    if (observer_) observer_->inserted(graph, identities);
+    return identities;
+}
 
-    // Release every boundary after installing its complete native prerequisites.
-    for (std::size_t index = 0; index < releases_ns.size(); ++index)
-        timeline.resolve(index, {}, Relation::Control, {}, releases_ns[index]);
-    std::vector<std::int64_t> times(releases_ns.size());
-    while (const auto event = timeline.advance()) times[event->event] = event->time_ns;
-    if (!timeline.done()) throw std::invalid_argument("fixed execution contains a causal cycle");
-    return times;
+void Timeline::bind_conditions(std::span<const BoundaryCondition * const> conditions, std::size_t offset) {
+    for (std::size_t event = 0; event < conditions.size(); ++event) {
+        const auto * boundary = conditions[event];
+        if (!boundary) continue;
+        if (const auto & window = boundary->effective_window()) {
+            auto & node = events_.at(offset + event);
+            node.ready_ns = std::max(now_ns_, window->begin_ns);
+            node.latest_ns = window->end_ns;
+        }
+    }
+}
+
+void Timeline::schedule_ready(const CoarseGraph & graph, std::span<const std::size_t> resources, std::span<const std::size_t> identities,
+                              const std::vector<bool> & has_previous, const std::vector<bool> & has_next) {
+    if (identities.empty()) return;
+    const auto offset = identities.front();
+    // Each serial resource continues from its own preceding invocation, without an all-resource barrier.
+    const auto preceding = tails_;
+    for (std::size_t event = 0; event < graph.events.size(); ++event) {
+        const auto resource = resources[graph.events[event].resource];
+        if (!resources_[resource].serial) continue;
+        if (!has_previous[event] && preceding[resource]) connect(*preceding[resource], offset + event, 0, Relation::Order);
+        if (!has_next[event]) tails_[resource] = offset + event;
+    }
+    for (const auto event : identities) schedule(event);
 }
 
 std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const GraphTiming & timing, std::span<const ExecutionInput> inputs) {
     const auto & work_ns = timing.work_ns;
     const auto & boundaries = timing.boundaries;
-    if (work_ns.size() != graph.work.size()) throw std::invalid_argument("execution requires one service duration or completion condition per work interval");
     std::vector<std::size_t> resources;
     resources.reserve(graph.resources.size());
-    for (const auto & resource : graph.resources) {
-        const auto found = resource_ids_.find(std::tie(resource.kind, resource.rank, resource.identity));
-        if (found == resource_ids_.end() || resources_[found->second] != resource) throw std::invalid_argument("action uses an undeclared execution resource");
-        resources.push_back(found->second);
-    }
-    for (const auto duration : work_ns) {
-        if (duration && *duration < 0) throw std::invalid_argument("service duration must be nonnegative nanoseconds");
-    }
-    for (const auto & input : inputs) {
-        if (!events_.find(input.source) || input.target >= graph.events.size()) throw std::invalid_argument("undefined invocation input boundary");
-    }
+    for (const auto & resource : graph.resources) { resources.push_back(resource_ids_.at(std::tie(resource.kind, resource.rank, resource.identity))); }
+
     std::vector<const BoundaryCondition *> conditions(boundaries.empty() ? 0 : graph.events.size());
     for (const auto & boundary : boundaries) {
-        if (boundary.event >= graph.events.size() || (!boundary.effective_window() && !boundary.source_event))
-            throw std::invalid_argument("invalid invocation boundary condition");
         if (const auto & window = boundary.effective_window(); window && (window->begin_ns < 0 || window->end_ns < std::max(now_ns_, window->begin_ns)))
-            throw std::invalid_argument("invalid completion window for event " + std::to_string(boundary.event)
-                                        + " at submission " + std::to_string(now_ns_));
-        if (std::exchange(conditions[boundary.event], &boundary)) throw std::invalid_argument("duplicate invocation boundary condition");
-    }
-
-    for (std::size_t index = 0; index < graph.work.size(); ++index) {
-        if (work_ns[index]) continue;
-        const auto * finish = conditions.empty() ? nullptr : conditions[graph.work[index].finish];
-        if (!finish || !finish->effective_window())
-            throw std::invalid_argument("missing service cost and completion condition for work " + std::to_string(index)
-                                        + " in scope " + std::to_string(graph.work[index].scope));
+            throw std::invalid_argument("invalid completion window for event " + std::to_string(boundary.event) + " at submission " + std::to_string(now_ns_));
+        conditions[boundary.event] = &boundary;
     }
 
     std::vector<EventAdjacency::Edge> submissions;
@@ -165,25 +164,8 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
 
     // Check execution inputs before publishing boundaries; graph construction already established structural validity.
     const auto offset = next_event_;
-    std::vector<std::size_t> identities;
-    identities.reserve(graph.events.size());
-    for (const auto & event : graph.events) {
-        identities.push_back(next_event_);
-        events_.append(next_event_++, Event{ resources[event.resource], 0, 0, now_ns_, {}, {}, false, false, {}, {}, {} });
-    }
-    unfinished_ += graph.events.size();
-    work_count_ += graph.work.size();
-    if (observer_) observer_->inserted(graph, identities, timing, now_ns_);
-    for (std::size_t event = 0; event < conditions.size(); ++event) {
-        const auto * boundary = conditions[event];
-        if (!boundary) continue;
-        if (const auto & window = boundary->effective_window()) {
-            auto & node = events_.at(offset + event);
-            node.ready_ns = std::max(now_ns_, window->begin_ns);
-            node.latest_ns = window->end_ns;
-        }
-        if (observer_) observer_->conditioned({ offset + event, boundary->measured_window, boundary->source_event, boundary->derived_window });
-    }
+    auto identities = register_events(graph, resources);
+    bind_conditions(conditions, offset);
 
     std::vector<bool> has_previous(graph.events.size()), has_next(graph.events.size());
     for (const auto & edge : graph.edges) {
@@ -201,9 +183,8 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
             auto & finish = events_.at(offset + work.finish);
             ++finish.pending;
             ++finish.holds;
-        } else {
-            connect(offset + work.start, offset + work.finish, work_ns[index].value_or(0), Relation::Order);
         }
+        else { connect(offset + work.start, offset + work.finish, work_ns[index].value_or(0), Relation::Order); }
         has_previous[work.finish] = true;
         has_next[work.start] = true;
     }
@@ -232,15 +213,7 @@ std::vector<std::size_t> Timeline::insert(const CoarseGraph & graph, const Graph
     }
     for (const auto & input : inputs) connect(input.source, offset + input.target, 0, input.relation);
 
-    // Each serial resource continues from its own preceding invocation, without an all-resource barrier.
-    const auto preceding = tails_;
-    for (std::size_t event = 0; event < graph.events.size(); ++event) {
-        const auto resource = resources[graph.events[event].resource];
-        if (!resources_[resource].serial) continue;
-        if (!has_previous[event] && preceding[resource]) connect(*preceding[resource], offset + event, 0, Relation::Order);
-        if (!has_next[event]) tails_[resource] = offset + event;
-    }
-    for (const auto event : identities) schedule(event);
+    schedule_ready(graph, resources, identities, has_previous, has_next);
     return identities;
 }
 
@@ -276,18 +249,9 @@ std::size_t Timeline::defer() {
 void Timeline::resolve(std::size_t event, std::span<const std::size_t> sources, Relation relation, std::optional<TimeWindow> window,
                        ServiceDuration service_ns) {
     auto & target = events_.at(event);
-    if (target.holds == 0 || target.completed_ns) throw std::invalid_argument("communication completion is not awaiting peers");
-    if ((service_ns && *service_ns < 0) || (!service_ns && !window))
-        throw std::invalid_argument("external service requires nonnegative nanoseconds or an explicit completion window");
-    for (const auto source : sources) {
-        if (!events_.find(source) || source == event) throw std::invalid_argument("invalid cross-action communication input");
-    }
     if (window) {
-        if (window->begin_ns < 0 || window->end_ns < window->begin_ns || target.latest_ns)
-            throw std::invalid_argument("boundary requires one ordered nonnegative time window");
         target.ready_ns = std::max(target.ready_ns, window->begin_ns);
         target.latest_ns = window->end_ns;
-        if (observer_) observer_->conditioned({ event, window });
     }
     const auto delay = service_ns ? *service_ns : 0;
     if (sources.empty()) target.ready_ns = std::max(target.ready_ns, after(now_ns_, delay));
@@ -329,7 +293,6 @@ std::optional<EventCompletion> Timeline::advance(std::optional<std::int64_t> unt
             event.activated = true;
 
             // Queue acceptance and a wait's snapshot happen before completion, which may itself wait for the stream.
-            if (observer_ && (!event.enqueues.empty() || !event.waits.empty())) observer_->activated(identity, time_ns);
             for (const auto command_id : event.enqueues) {
                 auto & command = commands_.at(command_id);
                 if (--command.pending == 0) {
@@ -400,5 +363,4 @@ void Timeline::retain(std::span<const std::size_t> retained) {
 bool Timeline::done() const { return unfinished_ == 0; }
 std::int64_t Timeline::now_ns() const { return now_ns_; }
 std::size_t Timeline::work_count() const { return work_count_; }
-
 } // namespace prologue

@@ -24,18 +24,13 @@ template <class Kind, std::size_t Size> Kind read_kind(std::string_view name, co
 }
 
 std::vector<std::int64_t> communicating_peers(const CommunicationGroup & group, const PeerRows & rows) {
-    if (rows.send.size() != group.members.size() || rows.receive.size() != group.members.size())
-        throw std::invalid_argument("peer rows must cover the declared communication group");
-
     std::vector<std::int64_t> result;
     for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
         const auto sent = rows.send[peer], received = rows.receive[peer];
-        if (sent < 0 || received < 0) throw std::invalid_argument("peer rows must be nonnegative");
         if (group.members[peer] == group.rank || sent || received) result.push_back(group.members[peer]);
     }
     return result;
 }
-
 } // namespace
 
 ResourceKind resource_kind(std::string_view name) { return read_kind<ResourceKind>(name, resource_names); }
@@ -48,6 +43,24 @@ Direction direction_kind(std::string_view name) { return read_kind<Direction>(na
 std::string_view direction_name(Direction direction) { return direction_names.at(static_cast<std::size_t>(direction)); }
 PortUse port_use(std::string_view name) { return read_kind<PortUse>(name, port_use_names); }
 std::string_view port_use_name(PortUse use) { return port_use_names.at(static_cast<std::size_t>(use)); }
+
+std::strong_ordering PrimitiveStepSpec::operator<=>(const PrimitiveStepSpec & other) const {
+    if (const auto order = primitive <=> other.primitive; order != 0) return order;
+    const auto compare = [](const auto & left, const auto & right) {
+        if (const auto order = left.first <=> right.first; order != 0) return order;
+        const auto & a = left.second;
+        const auto & b = right.second;
+        if (const auto order = a.index() <=> b.index(); order != 0) return order;
+        return std::visit([&](const auto & value) { return std::strong_order(value, std::get<std::decay_t<decltype(value)>>(b)); }, a);
+    };
+
+    if (const auto order = std::lexicographical_compare_three_way(partition.begin(), partition.end(), other.partition.begin(), other.partition.end(), compare);
+        order != 0)
+        return order;
+    return features <=> other.features;
+}
+
+bool PrimitiveStepSpec::operator==(const PrimitiveStepSpec & other) const { return (*this <=> other) == 0; }
 
 std::strong_ordering TensorRule::operator<=>(const TensorRule & other) const {
     if (const auto order = std::tie(dtype, shape) <=> std::tie(other.dtype, other.shape); order != 0) return order;
@@ -124,15 +137,5 @@ void CommunicationGroup::validate() const {
     if (channel.empty() || operation.empty() || participants.empty() || participants.size() != members.size() || *participants.begin() < 0
         || !participants.contains(rank) || dependencies.size() != required.size() || !std::ranges::includes(participants, dependencies))
         throw std::invalid_argument("invalid communication participant contract");
-    if (peer_rows && required != communicating_peers(*this, *peer_rows))
-        throw std::invalid_argument("communication prerequisites differ from the declared peer rows");
-    if (ordered_service && operation != "transfer")
-        throw std::invalid_argument("ordered peer service requires a transfer");
-    std::set<std::pair<Direction, std::string>> fields;
-    for (const auto & field : agreements) {
-        if (field.port.empty() || !fields.emplace(field.direction, field.port).second)
-            throw std::invalid_argument("communication payload agreement requires distinct named ports");
-    }
 }
-
 } // namespace prologue

@@ -28,8 +28,5 @@ nlohmann::json template_document(const TemplateDefinition & definition);
 nlohmann::json template_document(const TemplateLibrary & library);
 nlohmann::json template_document(const TemplateGapInfo & gap);
 nlohmann::json query_template(const TemplateSelection & selection, const nlohmann::json & demand);
-nlohmann::json template_evidence(const TemplateLibrary & library, const nlohmann::json & measured, const TemplateLibrary & recipient);
-TemplateLibrary supplement_template(const TemplateLibrary & library, const nlohmann::json & demand, const nlohmann::json & evidence);
-std::string definition_digest(const nlohmann::json & definition);
 
 } // namespace prologue

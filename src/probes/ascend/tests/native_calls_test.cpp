@@ -71,12 +71,12 @@ int main() {
     std::ifstream log(directory / (std::to_string(getpid()) + ".jsonl"));
     std::string row;
     require(static_cast<bool>(std::getline(log, row)) && row.find("\"api\":\"halSqCqAllocate\"") != std::string::npos
-            && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":23") != std::string::npos,
+                && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":23") != std::string::npos,
             "cold allocation must identify the physical queue before the first post");
     auto posted = 0;
     while (std::getline(log, row)) {
         require(row.find("\"api\":\"halSqTaskSend\"") != std::string::npos
-                && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":0,\"tasks\":5") != std::string::npos,
+                    && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":0,\"tasks\":5") != std::string::npos,
                 "posted work must resolve to the recorded allocation");
         ++posted;
     }

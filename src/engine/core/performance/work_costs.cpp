@@ -10,7 +10,6 @@ namespace prologue {
 namespace {
 
 PrimitiveId residual_primitive(WorkKind kind) { return kind == WorkKind::Host ? PrimitiveId::HostInterval : PrimitiveId::ConfigResidual; }
-
 } // namespace
 
 CostLibrary::CostLibrary(AxisTable axes, std::vector<CostBinding> models, std::array<Registry, kShareTierNames.size()> routes, Domains domains)
@@ -241,7 +240,13 @@ CostEstimate WorkCosts::interval(std::size_t definition, std::size_t ordinal, Wo
     if (external && kind == WorkKind::Transfer)
         return evaluate(lookup(external, 0, features.phase, {}), primitive, coordinates, policy, ledger, record_bindings, record_axes);
 
-    auto cost = evaluate(lookup(indices_[definition], ordinal, features.phase, features.transport), primitive, coordinates, policy, ledger, record_bindings, record_axes);
+    auto cost = evaluate(lookup(indices_[definition], ordinal, features.phase, features.transport),
+                         primitive,
+                         coordinates,
+                         policy,
+                         ledger,
+                         record_bindings,
+                         record_axes);
     // Physical peer observations may qualify an otherwise unobserved residual rendezvous.
     if (!cost && external && kind == WorkKind::Collective) {
         if (const auto profile = lookup(external, 0, {}, {})) return evaluate(profile, primitive, coordinates, policy, ledger, record_bindings, record_axes);
@@ -262,13 +267,12 @@ CostEstimate WorkCosts::external(const TransportIdentity & identity, WorkKind ki
 }
 
 GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const TemplateInterval> origins, const DomainContext & context, ExtrapolationPolicy policy,
-                              ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool record_bindings, bool stop_at_gap,
-                              GapCollector * collector, const GapCollector::CaptureInvocation & invocation) const {
+                              ExtrapolationLedger & ledger, std::optional<CostGapInfo> & first_gap, bool stop_at_gap, GapCollector * collector,
+                              const GapCollector::CaptureInvocation & invocation) const {
     WorkCoordinates coordinates(graph);
     std::vector<FeatureVector> compiled;
     GraphTiming result;
     result.work_ns.reserve(graph.work.size());
-    if (record_bindings) result.model_bindings.reserve(graph.work.size());
     for (std::size_t index = 0; index < graph.work.size(); ++index) {
         const auto & work = graph.work[index];
         const auto & origin = origins[index];
@@ -291,6 +295,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
                                 features,
                                 descriptor };
         };
+
         const auto record = [&](const StepGap & failure) {
             const auto make_detail = [&] { return detail(failure); };
             collector->record_interval(
@@ -308,10 +313,10 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
         auto cost = descriptor ? evaluate_descriptor(*descriptor,
                                                      policy,
                                                      ledger,
-                                                     record_bindings,
+                                                     false,
                                                      false,
                                                      collector ? RecordFailure([&record](const StepGap & gap) { record(gap); }) : RecordFailure{})
-                               : interval(origin.definition, origin.interval, work.kind, features, compiled[point], policy, ledger, record_bindings);
+                               : interval(origin.definition, origin.interval, work.kind, features, compiled[point], policy, ledger, false);
 
         if (!cost) {
             if (collector) {
@@ -323,9 +328,7 @@ GraphTiming WorkCosts::timing(const CoarseGraph & graph, std::span<const Templat
             }
         }
         result.work_ns.push_back(cost ? ServiceDuration(cost->ns) : collector ? ServiceDuration(collector->fallback()) : std::nullopt);
-        if (record_bindings) result.model_bindings.push_back(cost ? std::move(cost->bindings) : ModelBindings{});
     }
     return result;
 }
-
 } // namespace prologue

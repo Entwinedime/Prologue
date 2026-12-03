@@ -11,14 +11,12 @@
 
 #include "core/contracts/serving.hpp"
 #include "core/serving/action_graphs.hpp"
-#include "core/serving/control.hpp"
 #include "core/serving/controller/control_peer.hpp"
 #include "core/serving/controller/cpu_messages.hpp"
-#include "core/serving/controller/delivery.hpp"
-#include "core/serving/execution_inputs.hpp"
-#include "core/serving/observer.hpp"
 #include "core/serving/execution/dependencies.hpp"
 #include "core/serving/execution/timing.hpp"
+#include "core/serving/execution_inputs.hpp"
+#include "core/serving/observer.hpp"
 #include "core/serving/resources/kv_pool.hpp"
 #include "core/serving/resources/service.hpp"
 
@@ -33,6 +31,27 @@ struct NativeParticipant {
     GraphDependencies & dependencies;
 };
 
+struct IngressRound {
+    std::int64_t time_ns;
+    std::vector<std::size_t> requests;
+};
+
+// Input availability and receive cohorts are independent of the batches chosen by native control.
+class RequestDelivery {
+public:
+    RequestDelivery(std::span<const Request> requests, std::optional<std::vector<IngressRound>> ingress);
+    std::optional<std::int64_t> next_ns() const;
+    bool ready(std::int64_t now_ns) const;
+    std::vector<std::size_t> take(std::int64_t now_ns);
+    const std::set<std::size_t> & delivered() const;
+
+private:
+    std::vector<IngressRound> rounds_;
+    std::size_t next_ = 0;
+    std::set<std::size_t> delivered_;
+    bool observed_;
+};
+
 struct NativeInstance {
     std::string id;
     ServingSettings settings;
@@ -45,21 +64,21 @@ struct NativeInstance {
 };
 
 // The peer owns native queues and progress; this endpoint owns delivery and in-flight work only.
-class NativeController final : public ServingControl {
+class NativeController {
 public:
     NativeController(std::vector<Request> requests, std::span<const NativeInstance> instances, ControlPeer & peer, CanonicalJson prefixes, Timeline & timeline,
-                     ServiceTimes & times, ResourceObserver * observer, ControlObserver * control_observer);
+                     ServiceTimes & times, ControlObserver * control_observer);
 
-    std::expected<std::optional<ServingAction>, ServingGap> plan(std::int64_t now_ns) override;
+    std::expected<std::optional<ServingAction>, ServingGap> plan(std::int64_t now_ns);
     void finish(const ServingAction & action, std::size_t returned_event, std::size_t caller_returned_event, std::int64_t completed_ns,
-                const std::map<std::string, StorageBinding> & values) override;
-    bool notify(std::size_t event) override;
-    void append_retained_events(std::vector<std::size_t> & events) const override;
-    std::optional<std::int64_t> next_wakeup_ns(std::int64_t now_ns) const override;
-    bool done() const override;
-    std::size_t free_pages() const override;
-    std::size_t request_count() const override;
-    const Request & request(std::size_t identity) const override;
+                const std::map<std::string, StorageBinding> & values);
+    bool notify(std::size_t event);
+    void append_retained_events(std::vector<std::size_t> & events) const;
+    std::optional<std::int64_t> next_wakeup_ns(std::int64_t now_ns) const;
+    bool done() const;
+    std::size_t free_pages() const;
+    std::size_t request_count() const;
+    const Request & request(std::size_t identity) const;
     CpuProtocolSummary cpu_summary() const;
 
 private:
@@ -67,7 +86,7 @@ private:
     bool try_shutdown();
     std::expected<std::optional<ServingAction>, ServingGap> handle_message(PeerCall call, std::int64_t now_ns);
     void receive_input(std::size_t call, const std::string & group, const ReadInput & message, std::int64_t now_ns);
-    void declare_notification(std::size_t call, const std::string & group, const DeclareNotice & message);
+    void declare_notification(std::size_t call, const DeclareNotice & message);
     PeerMessage receive_call();
     void send_turn(bool next);
     void reply(std::size_t call, PeerReply result);
@@ -76,7 +95,6 @@ private:
     void reach_idle(const std::string & group, std::size_t call, bool waiting);
     bool release_idle(const std::string & instance);
     std::optional<std::size_t> completion_event(const std::string & signal) const;
-    std::size_t read_boundary(const std::string & group, std::size_t boundary) const;
     std::expected<void, ExternalGapInfo> resolve_notifications();
     std::expected<void, ExternalGapInfo> cpu_call(std::size_t call, const std::string & group, const CpuCall & message);
     bool release_cpu();
@@ -106,7 +124,6 @@ private:
 
     struct PendingRead {
         std::size_t boundary;
-        std::int64_t time_ns;
         std::size_t caller_returned;
         std::optional<std::size_t> reply;
     };
@@ -129,7 +146,6 @@ private:
     ControlPeer & peer_;
     Timeline & timeline_;
     ServiceTimes & times_;
-    ResourceObserver * observer_;
     ControlObserver * control_observer_;
     CpuMessages cpu_;
     std::map<std::size_t, std::set<std::string>> observed_;

@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
+#include "core/graph/types.hpp"
 #include "core/serving/execution/timeline.hpp"
 #include "core/serving/execution/timing.hpp"
-#include "core/graph/types.hpp"
 
 namespace prologue {
 
@@ -27,8 +27,7 @@ struct PayloadCoverage {
 class CommunicationLinks {
 public:
     std::optional<ExecutionInput> preceding_service(const CoarseGraph & graph) const;
-    void insert(const CoarseGraph & graph, std::span<const std::size_t> events,
-                std::span<const ServiceDuration> durations, Timeline & timeline);
+    void insert(const CoarseGraph & graph, std::span<const std::size_t> events, std::span<const ServiceDuration> durations, Timeline & timeline);
     bool empty() const;
     void append_retained_events(std::vector<std::size_t> & events) const;
     const PayloadCoverage & payload_coverage() const { return coverage_; }

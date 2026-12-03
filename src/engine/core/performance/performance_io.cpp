@@ -12,58 +12,29 @@
 
 #include "core/contracts/json_io.hpp"
 #include "core/contracts/serving.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/graph/types.hpp"
 #include "core/templates/library.hpp"
 
 namespace prologue {
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CollectiveOperand, dtype, dimensions, elements_axis)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(LocalCopyTransport, caller, implementation, direction, resource)
+
 namespace {
 
 using Json = nlohmann::json;
 
-template <class Enum, std::size_t N> Enum decode_enum(const std::array<std::string_view, N> & names, const std::string & name) {
-    const auto found = std::ranges::find(names, name);
-    if (found == names.end()) throw std::invalid_argument("unknown performance catalog value: " + name);
-    return static_cast<Enum>(found - names.begin());
-}
-
-double number(const Json & value) {
-    if (!value.is_number()) throw std::invalid_argument("cost model requires numeric data");
-    const auto result = value.get<double>();
-    if (!std::isfinite(result) || result < 0) throw std::invalid_argument("cost model requires finite nonnegative values");
-    return result;
-}
-
-const Json::array_t & list(const Json & value) { return value.get_ref<const Json::array_t &>(); }
-
-SupportRange range(const Json & value) {
-    if (list(value).size() != 2) throw std::invalid_argument("cost support requires two endpoints");
-    const SupportRange support{ number(value[0]), number(value[1]) };
-    if (support.lo > support.hi) throw std::invalid_argument("cost support endpoints are reversed");
-    return support;
+SupportRange decode_support(const Json & value) {
+    const auto [lo, hi] = value.get<std::array<double, 2>>();
+    return { lo, hi };
 }
 
 Json encode_range(SupportRange support) { return { support.lo, support.hi }; }
 
-
-PartitionValue partition_value(const Json & value) {
-    if (value.is_string()) return value.get<std::string>();
-    if (value.is_boolean()) return value.get<bool>();
-    if (value.is_number_integer()) return read_integer(value, "partition value");
-    if (value.is_number_float()) {
-        const auto result = value.get<double>();
-        if (std::isfinite(result)) {
-            if (std::trunc(result) == result && result >= -0x1p63 && result < 0x1p63) return static_cast<std::int64_t>(result);
-            return result;
-        }
-    }
-    throw std::invalid_argument("partition values must be strings, numbers or booleans");
-}
-
 PartitionKey partition_key(PrimitiveId primitive, const Json & partition) {
     const auto keys = kPrimitives[static_cast<std::size_t>(primitive)].partition_keys;
-    if (!partition.is_object() || partition.size() != keys.size()) throw std::invalid_argument("invalid primitive partition shape");
     PartitionKey key{ primitive, {} };
-    for (const auto name : keys) key.values.push_back(partition_value(partition.at(name)));
+    for (const auto name : keys) key.values.push_back(read_partition_value(partition.at(name)));
     return key;
 }
 
@@ -74,55 +45,32 @@ Json partition_document(PrimitiveId primitive, const ScopePartition & partition)
     return result;
 }
 
-PrimitiveId primitive_id(const Json & source) { return decode_enum<PrimitiveId>(kPrimitiveIdNames, source.at("primitive").get<std::string>()); }
+PrimitiveId primitive_id(const Json & source) { return read_primitive_id(source.at("primitive").get<std::string>()); }
 
-ModelForm model_form(const Json & source) { return decode_enum<ModelForm>(kModelFormNames, source.at("form").get<std::string>()); }
+ModelForm model_form(const Json & source) {
+    const auto & name = source.at("form").get_ref<const std::string &>();
+    const auto found = std::ranges::find(kModelFormNames, name);
+    if (found == kModelFormNames.end()) throw std::invalid_argument("unknown performance catalog value: " + name);
+    return static_cast<ModelForm>(found - kModelFormNames.begin());
+}
 
 ConstantModel constant(AxisTable & axes, const Json & source) {
-    ConstantModel model{ number(source.at("startup_ns")), {} };
-    if (!service_ns(model.startup_ns)) throw std::invalid_argument("invalid constant duration");
-    const auto support = source.find("observed_support");
-    if (source.value("axis_free", false)) {
-        if (support != source.end()) throw std::invalid_argument("axis-free constant cannot declare observed support");
-    }
-    else {
-        if (support == source.end()) throw std::invalid_argument("constant requires axis-free or observed support");
-        for (const auto & [name, bounds] : support->get_ref<const Json::object_t &>()) model.observed_support.push_back({ axes.intern(name), range(bounds) });
-        if (model.observed_support.empty()) throw std::invalid_argument("constant requires nonempty observed support");
-    }
+    ConstantModel model{ source.at("startup_ns").get<double>(), {} };
+    if (!source.value("axis_free", false))
+        for (const auto & [name, bounds] : source.at("observed_support").items())
+            model.observed_support.push_back({ axes.intern(name), decode_support(bounds) });
     return model;
 }
 
 AffineModel affine(AxisTable & axes, const Json & source) {
-    AffineModel model{ number(source.at("startup_ns")), {} };
-    std::set<AxisIndex> used;
-    auto maximum = model.startup_ns;
-    for (const auto & row : list(source.at("terms"))) {
-        const auto axis = axes.intern(row.at("axis").get_ref<const std::string &>());
-        const auto support = range(row.at("support"));
-        const auto rate = number(row.at("rate"));
-        if (rate == 0 || !used.insert(axis).second) throw std::invalid_argument("affine terms require distinct axes and positive rates");
+    AffineModel model{ source.at("startup_ns").get<double>(), {} };
+    for (const auto & row : source.at("terms")) {
         model.terms.push_back({
-            { axis, support },
-            rate
+            { axes.intern(row.at("axis").get_ref<const std::string &>()), decode_support(row.at("support")) },
+            row.at("rate").get<double>()
         });
-        maximum += support.hi * rate;
     }
-    if (model.terms.empty() || !service_ns(maximum)) throw std::invalid_argument("invalid affine service duration");
     return model;
-}
-
-SegmentBody segment_body(AxisTable & axes, const Json & source) {
-    switch (model_form(source)) {
-    case ModelForm::Constant:
-        return constant(axes, source);
-    case ModelForm::Affine:
-        return affine(axes, source);
-    case ModelForm::PiecewiseAffine:
-    case ModelForm::BoundedCurve:
-        throw std::invalid_argument("invalid service segment body");
-    }
-    std::unreachable();
 }
 
 ServiceModel decode_model(AxisTable & axes, const Json & source) {
@@ -133,30 +81,22 @@ ServiceModel decode_model(AxisTable & axes, const Json & source) {
         return affine(axes, source);
     case ModelForm::PiecewiseAffine: {
         PiecewiseAffineModel model{ axes.intern(source.at("regime_axis").get_ref<const std::string &>()), {} };
-        const auto & segments = list(source.at("segments"));
+        const auto & segments = source.at("segments").get_ref<const Json::array_t &>();
         for (const auto & row : segments) {
             const auto & boundary = row.at("max_value");
-            const auto support = range(row.at("regime_support"));
-            const auto last = &row == &segments.back();
-            if (last != boundary.is_null()) throw std::invalid_argument("only the final segment is unbounded");
-            const auto limit = last ? std::nullopt : std::optional(number(boundary));
-            if ((limit && *limit < support.hi)
-                || (!model.segments.empty() && (*model.segments.back().max_value >= support.lo || (limit && *model.segments.back().max_value >= *limit))))
-                throw std::invalid_argument("segment boundaries and their support must be ordered");
-            model.segments.push_back({ limit, support, segment_body(axes, row.at("body")) });
+            const auto limit = &row == &segments.back() ? std::nullopt : std::optional(boundary.get<double>());
+            const auto & body = row.at("body");
+            auto segment = body.at("form") == "constant" ? SegmentBody{ constant(axes, body) } : SegmentBody{ affine(axes, body) };
+            model.segments.push_back({ limit, decode_support(row.at("regime_support")), std::move(segment) });
         }
-        if (model.segments.empty()) throw std::invalid_argument("piecewise model requires segments");
         return model;
     }
     case ModelForm::BoundedCurve: {
         BoundedCurveModel model{ axes.intern(source.at("axis").get_ref<const std::string &>()), {} };
-        for (const auto & row : list(source.at("knots"))) {
-            if (list(row).size() != 2) throw std::invalid_argument("curve knot requires a coordinate and duration");
-            const Knot knot{ number(row[0]), read_nonnegative_integer(row[1], "curve knot service ns") };
-            if (!model.knots.empty() && model.knots.back().x >= knot.x) throw std::invalid_argument("curve knots must be ordered");
+        for (const auto & row : source.at("knots")) {
+            const Knot knot{ row[0].get<double>(), read_nonnegative_integer(row[1], "curve knot service ns") };
             model.knots.push_back(knot);
         }
-        if (model.knots.size() < 2) throw std::invalid_argument("curve requires at least two knots");
         return model;
     }
     }
@@ -165,35 +105,28 @@ ServiceModel decode_model(AxisTable & axes, const Json & source) {
 
 NamedFeatures read_axes(const Json & source) {
     NamedFeatures result;
-    for (const auto & [name, value] : source.get_ref<const Json::object_t &>()) result.emplace(name, number(value));
+    for (const auto & [name, value] : source.get_ref<const Json::object_t &>()) result.emplace(name, value.get<double>());
     return result;
 }
 
 WorkDescriptor read_descriptor(const Json & rows) {
     WorkDescriptor result;
-    for (const auto & row : list(rows)) {
+    for (const auto & row : rows) {
         const auto primitive = primitive_id(row);
         auto key = partition_key(primitive, row.at("partition"));
         result.steps.push_back({ primitive, std::move(key.values), read_axes(row.at("features")) });
     }
-    if (result.steps.empty()) throw std::invalid_argument("work descriptor requires at least one step");
-    if (result.steps.size() > 1 && std::ranges::any_of(result.steps, [](const PrimitiveStep & step) {
-            return kPrimitives[static_cast<std::size_t>(step.primitive)].tier == ShareTier::TopologyLink;
-        }))
-        throw std::invalid_argument("topology services require separate causal work");
     return result;
 }
 
 Json descriptor_document(const WorkDescriptor & descriptor) {
-    auto result = Json::array();
-    for (const auto & step : descriptor.steps) {
-        result.push_back({
+    return json_array(descriptor.steps, [](const auto & step) -> Json {
+        return {
             { "primitive", kPrimitiveIdNames[static_cast<std::size_t>(step.primitive)] },
             { "partition", partition_document(step.primitive, step.partition) },
             { "features", step.features }
-        });
-    }
-    return result;
+        };
+    });
 }
 
 std::string_view reason_name(ModelGapReason reason) {
@@ -236,42 +169,34 @@ Json sample_bounds(const CostLibrary & library, const StepGap & gap, const Named
     auto bounds = Json::object();
     if (!gap.model) return bounds;
     const auto put = [&](AxisIndex axis, SupportRange support) { bounds[library.axes().name(axis)] = encode_range(support); };
-    const auto body = [&]<class Model>(const Model & model) {
-        if constexpr (std::is_same_v<Model, ConstantModel>) {
-            for (const auto & support : model.observed_support) put(support.axis, support.range);
-        }
-        else {
-            for (const auto & term : model.terms) put(term.support.axis, term.support.range);
-        }
-    };
-    std::visit(
-        [&]<class Model>(const Model & model) {
-            if constexpr (std::is_same_v<Model, BoundedCurveModel>) { put(model.axis, { model.knots.front().x, model.knots.back().x }); }
-            else if constexpr (std::is_same_v<Model, PiecewiseAffineModel>) {
-                const auto value = features.find(library.axes().name(model.regime_axis));
-                if (value == features.end()) { put(model.regime_axis, { model.segments.front().regime_support.lo, model.segments.back().regime_support.hi }); }
-                else {
-                    const auto segment =
-                        std::ranges::find_if(model.segments, [&](const Segment & row) { return !row.max_value || value->second <= *row.max_value; });
-                    std::visit(body, segment->body);
-                    put(model.regime_axis, segment->regime_support);
-                }
-            }
-            else body(model);
-        },
-        library[*gap.model].model);
+    const auto body = Overloaded{ [&](const ConstantModel & model) {
+                                     for (const auto & axis : model.observed_support) put(axis.axis, axis.range);
+                                 },
+                                  [&](const AffineModel & model) {
+                                      for (const auto & term : model.terms) put(term.support.axis, term.support.range);
+                                  } };
+    std::visit(Overloaded{ body,
+                           [&](const BoundedCurveModel & model) { put(model.axis, { model.knots.front().x, model.knots.back().x }); },
+                           [&](const PiecewiseAffineModel & model) {
+                               const auto value = features.find(library.axes().name(model.regime_axis));
+                               if (value == features.end()) {
+                                   put(model.regime_axis, { model.segments.front().regime_support.lo, model.segments.back().regime_support.hi });
+                                   return;
+                               }
+                               const auto segment =
+                                   std::ranges::find_if(model.segments, [&](const Segment & row) { return !row.max_value || value->second <= *row.max_value; });
+                               std::visit(body, segment->body);
+                               put(model.regime_axis, segment->regime_support);
+                           } },
+               library[*gap.model].model);
     return bounds;
 }
 
 std::string_view gap_status(const StepGap & gap) { return gap.model ? "outside_sample_ranges" : "unseen_work"; }
-
 } // namespace
-
-CostGap::CostGap(Json details) : std::runtime_error("no qualified service cost at " + details.at("site").get<std::string>()), details_(std::move(details)) {}
 
 TransportIdentity transport_identity(Json value) {
     if (value.is_null()) return {};
-    if (!value.is_object()) throw std::invalid_argument("transport identity requires an object");
     if (auto axes = value.find("row_axes"); axes != value.end()) {
         const auto prefix = "collective.peer." + std::to_string(read_nonnegative_integer(value.at("rank"), "peer rank")) + ".";
         auto & names = axes->get_ref<Json::array_t &>();
@@ -280,15 +205,9 @@ TransportIdentity transport_identity(Json value) {
     const auto operation = value.value("operation", "");
     if (operation == "local_copy" && value.size() == 5 && value.contains("caller") && value.contains("implementation") && value.contains("direction")
         && value.contains("resource")) {
-        const auto & resource = list(value.at("resource"));
-        if (resource.size() != 2) throw std::invalid_argument("local copy transport requires its resource kind and role");
-        return LocalCopyTransport{
-            value.at("caller").get<std::string>(),
-            value.at("implementation").get<std::string>(),
-            value.at("direction").get<std::string>(),
-            { resource[0].get<std::string>(), resource[1].get<std::string>() }
-        };
+        return value.get<LocalCopyTransport>();
     }
+
     if (value.contains("ports") && value.contains("implementation") && value.contains("members") && value.contains("required") && value.contains("rank")
         && value.size() == 6U + value.contains("local_implementation") + value.contains("row_axes")) {
         CollectiveTransport identity{ operation,
@@ -296,14 +215,7 @@ TransportIdentity transport_identity(Json value) {
                                       value.at("required").get<std::vector<std::int64_t>>(),
                                       read_integer(value.at("rank"), "rank"),
                                       value.at("implementation").get<std::string>() };
-        for (const auto & [direction, ports] : value.at("ports").items()) {
-            for (const auto & [name, port] : ports.items()) {
-                identity.ports[direction].emplace(name,
-                                                  CollectiveOperand{ port.at("dtype").get<std::string>(),
-                                                                     static_cast<std::size_t>(read_nonnegative_integer(port.at("dimensions"), "dimensions")),
-                                                                     port.at("elements_axis").get<std::string>() });
-            }
-        }
+        value.at("ports").get_to(identity.ports);
         if (const auto local = value.find("local_implementation"); local != value.end()) identity.local_implementation = canonical_json(*local);
         if (value.contains("row_axes")) identity.row_axes = value.at("row_axes").get<std::vector<std::string>>();
         return identity;
@@ -341,42 +253,32 @@ Json external_service_document(const ExternalService & identity) {
 }
 
 Json transport_document(const TransportIdentity & transport) {
-    if (const auto * external = std::get_if<ExternalService>(&transport)) return external_service_document(*external);
-    if (const auto * copy = std::get_if<LocalCopyTransport>(&transport))
-        return {
-            {      "operation",         "local_copy" },
-            {         "caller",         copy->caller },
-            { "implementation", copy->implementation },
-            {      "direction",      copy->direction },
-            {       "resource",       copy->resource }
-        };
-    if (const auto * collective = std::get_if<CollectiveTransport>(&transport)) {
-        auto ports = Json::object();
-        for (const auto & [direction, operands] : collective->ports) {
-            for (const auto & [name, operand] : operands) {
-                ports[direction][name] = {
-                    {         "dtype",         operand.dtype },
-                    {    "dimensions",    operand.dimensions },
-                    { "elements_axis", operand.elements_axis }
-                };
-            }
-        }
-        Json identity{
-            {      "operation",      collective->operation },
-            {        "members",        collective->members },
-            {       "required",       collective->required },
-            {           "rank",           collective->rank },
-            { "implementation", collective->implementation },
-            {          "ports",           std::move(ports) }
-        };
-        if (!collective->local_implementation.empty()) identity["local_implementation"] = Json::parse(collective->local_implementation.raw);
-        if (collective->row_axes) identity["row_axes"] = *collective->row_axes;
-        return identity;
-    }
-    if (const auto * external = std::get_if<CanonicalJson>(&transport)) return Json::parse(external->raw);
-    return nullptr;
-}
+    return std::visit(Overloaded{
+                          [](std::monostate) -> Json { return nullptr; },
+                          [](const CanonicalJson & value) { return Json::parse(value.raw); },
+                          [](const ExternalService & value) { return external_service_document(value); },
+                          [](const LocalCopyTransport & copy) {
+                              Json identity = copy;
+                              identity["operation"] = "local_copy";
+                              return identity;
+                          },
+                          [](const CollectiveTransport & collective) {
+                              Json identity{
+                                  {      "operation",      collective.operation },
+                                  {        "members",        collective.members },
+                                  {       "required",       collective.required },
+                                  {           "rank",           collective.rank },
+                                  { "implementation", collective.implementation },
+                                  {          "ports",          collective.ports }
+                              };
 
+                              if (!collective.local_implementation.empty()) identity["local_implementation"] = Json::parse(collective.local_implementation.raw);
+                              if (collective.row_axes) identity["row_axes"] = *collective.row_axes;
+                              return identity;
+                          },
+                      },
+                      transport);
+}
 } // namespace
 
 CostLibrary decode_cost_library(const Json & asset) {
@@ -389,50 +291,40 @@ CostLibrary decode_cost_library(const Json & asset) {
 
     const auto append = [&](const Json & source, ShareTier tier, bool routed) {
         auto key = partition_key(primitive_id(source), source.at("partition"));
-        if (kPrimitives[static_cast<std::size_t>(key.primitive)].tier != tier) throw std::invalid_argument("model is stored in the wrong sharing tier");
         const ModelRef ref{ models.size() };
-        if (routed && !routes[static_cast<std::size_t>(tier)].emplace(key, ref).second) throw std::invalid_argument("cost asset repeats a primitive partition");
+        if (routed) routes[static_cast<std::size_t>(tier)].emplace(key, ref);
         auto model = decode_model(axes, source);
-        if (std::holds_alternative<BoundedCurveModel>(model) && key.primitive != PrimitiveId::HostInterval && key.primitive != PrimitiveId::ConfigResidual)
-            throw std::invalid_argument("bounded curves are reserved for residual work");
         models.push_back({ std::move(key), std::move(model) });
         return ref;
     };
 
     const auto & shared = asset.at("shared_models");
     for (const auto tier : { ShareTier::HardwareGlobal, ShareTier::TopologyLink }) {
-        for (const auto & source : list(shared.at(kShareTierNames[static_cast<std::size_t>(tier)]))) append(source, tier, true);
+        for (const auto & source : shared.at(kShareTierNames[static_cast<std::size_t>(tier)])) append(source, tier, true);
     }
-    for (const auto & source : list(asset.at("domains"))) {
+    for (const auto & source : asset.at("domains")) {
         const auto & identity = source.at("domain");
-        if (!identity.is_object()) throw std::invalid_argument("cost domain requires an object");
         auto [domain, inserted] = domains.try_emplace(canonical_json(identity).raw);
-        if (!inserted) throw std::invalid_argument("cost asset repeats a domain");
         auto & table = domain->second;
-        const auto & definitions = list(source.at("definitions"));
+        const auto & definitions = source.at("definitions");
         for (std::size_t i = 0; i < definitions.size(); ++i) {
             const auto & definition = definitions[i];
-            if (!table.definitions.emplace(definition.dump(), i).second) throw std::invalid_argument("cost domain repeats a definition");
+            table.definitions.emplace(definition.dump(), i);
             if (const auto external = definition.find("external"); external != definition.end()) {
-                const auto & work = list(definition.at("work"));
-                if (work.size() != 1) throw std::invalid_argument("external definition requires one work interval");
-                const auto kind = work_kind(work[0].at("kind").get<std::string>());
-                if (!table.external.emplace(CostLibrary::Domain::ExternalSite{ transport_identity(*external), kind }, i).second)
-                    throw std::invalid_argument("duplicate external work definition");
+                const auto kind = work_kind(definition.at("work").at(0).at("kind").get<std::string>());
+                table.external.emplace(CostLibrary::Domain::ExternalSite{ transport_identity(*external), kind }, i);
             }
         }
-        for (const auto & model : list(source.at("models"))) {
+
+        for (const auto & model : source.at("models")) {
             const auto definition = model.find("definition");
             const auto ref = append(model, ShareTier::ConfigPrivate, definition == model.end());
             if (definition == model.end()) continue;
             const auto ordinal = static_cast<std::size_t>(read_nonnegative_integer(*definition, "model definition"));
             const auto interval = static_cast<std::size_t>(read_nonnegative_integer(model.at("interval"), "model interval"));
-            const auto & declared = definitions.at(ordinal);
-            list(declared.at("work")).at(interval);
             const auto phase = model.at("phase").get<std::string>();
             const auto transport = transport_identity(model.value("transport", Json()));
-            if (!table.models.emplace(CostLibrary::Domain::Site{ ordinal, interval, phase, transport }, ref).second)
-                throw std::invalid_argument("cost domain repeats a model binding");
+            table.models.emplace(CostLibrary::Domain::Site{ ordinal, interval, phase, transport }, ref);
         }
     }
     return CostLibrary(std::move(axes), std::move(models), std::move(routes), std::move(domains));
@@ -440,23 +332,16 @@ CostLibrary decode_cost_library(const Json & asset) {
 
 CostLibrary read_cost_library(const std::filesystem::path & path) { return decode_cost_library(read_json(path)); }
 
-WorkCosts bind_costs(const CostLibrary & library, const CanonicalJson & domain, std::span<const SharedTemplateDefinition> definitions) {
-    std::vector<std::string> keys;
-    keys.reserve(definitions.size());
-    for (const auto & definition : definitions) keys.push_back(template_document(*definition).dump());
-    return WorkCosts(library, domain.raw, std::move(keys));
-}
-
 DomainContext read_domain_context(const std::filesystem::path & path) {
     DomainContext context;
     if (path.empty()) return context;
     const auto document = read_json(path);
     if (!document.is_object()) throw std::invalid_argument("topology context requires an object");
     if (const auto attributes = document.find("attributes"); attributes != document.end()) {
-        for (const auto & [name, value] : attributes->get_ref<const Json::object_t &>()) context.attributes.emplace(name, partition_value(value));
+        for (const auto & [name, value] : attributes->get_ref<const Json::object_t &>()) context.attributes.emplace(name, read_partition_value(value));
     }
     if (const auto links = document.find("topology_links"); links != document.end()) {
-        for (const auto & link : list(*links)) {
+        for (const auto & link : *links) {
             auto members = link.at("members").get<std::vector<std::int64_t>>();
             std::ranges::sort(members);
             if (!context.topology_links.emplace(std::move(members), link.at("topology_link").get<std::string>()).second)
@@ -495,13 +380,16 @@ Json feature_document(const WorkFeatures & features, const std::optional<WorkDes
 }
 
 Json bindings_document(const ModelBindings & bindings) {
-    if (const auto ref = std::get_if<ModelRef>(&bindings)) return ref->index;
-    if (const auto refs = std::get_if<std::vector<ModelRef>>(&bindings)) {
-        auto result = Json::array();
-        for (const auto ref : *refs) result.push_back(ref.index);
-        return result;
-    }
-    return nullptr;
+    return std::visit(Overloaded{
+                          [](std::monostate) -> Json { return nullptr; },
+                          [](ModelRef ref) -> Json { return ref.index; },
+                          [](const std::vector<ModelRef> & refs) {
+                              auto result = Json::array();
+                              for (const auto ref : refs) result.push_back(ref.index);
+                              return result;
+                          },
+                      },
+                      bindings);
 }
 
 Json ledger_document(const CostLibrary & library, const ExtrapolationLedger & ledger) {
@@ -532,8 +420,10 @@ Json ledger_document(const CostLibrary & library, const ExtrapolationLedger & le
     };
 }
 
-Json gap_document(const CostLibrary & library, std::string_view domain, const CostGapInfo & gap) {
-    const auto & features = gap.descriptor ? gap.descriptor->steps[gap.failure.step].features : gap.features.axes;
+namespace {
+
+Json gap_fields(const CostLibrary & library, const CostGapInfo & gap, const StepGap & failure, Json features) {
+    const auto & axes = gap.descriptor ? gap.descriptor->steps[gap.failure.step].features : gap.features.axes;
     return {
         { "site", gap.site },
         { "action_site", gap.action_site },
@@ -541,19 +431,23 @@ Json gap_document(const CostLibrary & library, std::string_view domain, const Co
         { "implementation", gap.implementation },
         { "resource", gap.resource },
         { "work", work_name(gap.kind) },
-        { "work_index", gap.work_index },
-        { "definition", Json::parse(gap.definition) },
         { "interval", gap.interval },
-        { "domain", Json::parse(domain) },
-        { "features", feature_document(gap.features, gap.descriptor) },
-        { "status", gap_status(gap.failure) },
-        { "sample_bounds", sample_bounds(library, gap.failure, features) },
-        { "failure", step_gap(library, gap.failure) }
+        { "features", std::move(features) },
+        { "status", gap_status(failure) },
+        { "sample_bounds", sample_bounds(library, failure, axes) },
+        { "failure", step_gap(library, failure) }
     };
 }
 
-namespace {
 Json invocation_document(const GapInvocationSummary & invocation);
+
+} // namespace
+
+Json gap_document(const CostLibrary & library, std::string_view domain, const CostGapInfo & gap) {
+    auto result = gap_fields(library, gap, gap.failure, feature_document(gap.features, gap.descriptor));
+    result["definition"] = Json::parse(gap.definition);
+    result["domain"] = Json::parse(domain);
+    return result;
 }
 
 Json gap_report_document(const CostLibrary & library, const GapCollector & collector, ExtrapolationPolicy policy, bool truncated) {
@@ -573,32 +467,21 @@ Json gap_report_document(const CostLibrary & library, const GapCollector & colle
     for (const auto & row : collector.gaps()) {
         const auto & gap = row.detail;
         auto failure = gap.failure;
-        const auto & axes = gap.descriptor ? gap.descriptor->steps[failure.step].features : gap.features.axes;
         auto features = feature_document(gap.features, gap.descriptor);
         if (gap.descriptor && (!failure.reason || failure.reason->reason != ModelGapReason::DurationOverflow)) {
             // Rechecking this row evaluates the reported failing step even if an earlier step also failed.
             features["steps"] = descriptor_document(WorkDescriptor{ { gap.descriptor->steps[failure.step] } });
             failure.step = 0;
         }
-        Json record{
-            { "site", gap.site },
-            { "action_site", gap.action_site },
-            { "scope", gap.scope },
-            { "implementation", gap.implementation },
-            { "resource", gap.resource },
-            { "work", work_name(gap.kind) },
-            { "domain_index", row.domain },
-            { "definition_index", row.definition },
-            { "interval", gap.interval },
-            { "features", std::move(features) },
-            { "status", gap_status(failure) },
-            { "sample_bounds", sample_bounds(library, failure, axes) },
-            { "failure", step_gap(library, failure) },
-            { "count", row.count }
-        };
+
+        auto record = gap_fields(library, gap, failure, std::move(features));
+        record["domain_index"] = row.domain;
+        record["definition_index"] = row.definition;
+        record["count"] = row.count;
         if (row.invocation) record["invocation"] = invocation_document(*row.invocation);
         gaps.push_back(std::move(record));
     }
+
     auto tiers = Json::object();
     for (std::size_t i = 0; i < kShareTierNames.size(); ++i) tiers[kShareTierNames[i]] = collector.by_tier()[i];
     Json result{
@@ -642,7 +525,6 @@ Json invocation_document(const GapInvocationSummary & invocation) {
     call["parameters"] = invocation.parameters;
     return call;
 }
-
 } // namespace
 
 CanonicalJson external_service_key(const ExternalService & identity) { return canonical_json(external_service_document(identity)); }
@@ -671,21 +553,20 @@ Json serving_cost_gap_document(const CostLibrary & library, const ExternalGapInf
 Json evaluate_points(const Json & input, const CostLibrary & library, ExtrapolationPolicy policy, bool bindings) {
     ExtrapolationLedger ledger;
     auto groups = Json::array();
-    for (const auto & group : list(input)) {
+    for (const auto & group : input) {
         const auto domain = canonical_json(group.value("domain", Json::object())).raw;
         const auto definitions = group.value("definitions", Json::array());
         std::vector<std::string> keys;
-        for (const auto & definition : list(definitions)) keys.push_back(definition.dump());
+        for (const auto & definition : definitions) keys.push_back(definition.dump());
         const WorkCosts costs(library, domain, std::move(keys));
         auto rows = Json::array();
-        for (const auto & point : list(group.at("points"))) {
+        for (const auto & point : group.at("points")) {
             const auto evaluate = [&]() -> CostEstimate {
                 if (point.is_object()) return costs.evaluate_descriptor(read_descriptor(point.at("steps")), policy, ledger, bindings, true);
-                if (list(point).size() != 3) throw std::invalid_argument("interval point needs a definition, interval and features");
                 const auto definition = static_cast<std::size_t>(read_nonnegative_integer(point[0], "point definition"));
                 const auto interval = static_cast<std::size_t>(read_nonnegative_integer(point[1], "point interval"));
-                const auto & declared = list(definitions).at(definition);
-                const auto kind = work_kind(list(declared.at("work")).at(interval).at("kind").get<std::string>());
+                const auto & declared = definitions.at(definition);
+                const auto kind = work_kind(declared.at("work").at(interval).at("kind").get<std::string>());
                 const auto & value = point[2];
                 if (const auto steps = value.find("steps"); steps != value.end())
                     return costs.evaluate_descriptor(read_descriptor(*steps), policy, ledger, bindings, true);
@@ -699,6 +580,7 @@ Json evaluate_points(const Json & input, const CostLibrary & library, Extrapolat
                         throw std::invalid_argument("external cost point transport disagrees with its definition");
                     return costs.external(identity, kind, features, policy, ledger, bindings, true);
                 }
+
                 return costs.interval(definition, interval, kind, features, policy, ledger, bindings, true);
             };
             const auto result = evaluate();
@@ -729,6 +611,7 @@ Json evaluate_points(const Json & input, const CostLibrary & library, Extrapolat
                         {          "ratio",                             axis.ratio }
                     });
             }
+
             rows.push_back(std::move(row));
         }
         groups.push_back(std::move(rows));
@@ -738,5 +621,4 @@ Json evaluate_points(const Json & input, const CostLibrary & library, Extrapolat
         { "extrapolation", ledger_document(library, ledger) }
     };
 }
-
 } // namespace prologue

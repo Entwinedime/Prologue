@@ -41,8 +41,6 @@ struct CpuPost {
     CpuMessageKey key;
     CpuDescriptor descriptor;
     CpuExecution execution;
-    std::string source;
-    std::string target;
 };
 
 struct CpuWait {
@@ -74,18 +72,16 @@ struct ActionValues {
     CanonicalJson values;
 };
 struct ReadResult {
-    std::size_t boundary;
     CanonicalJson result;
     CanonicalJson clocks;
 };
 struct CheckCompletion {
-    std::size_t boundary;
     std::string signal;
 };
 struct ObserveCompletion {
-    std::size_t boundary;
     std::size_t event;
 };
+
 struct DescribeAction {
     std::string action;
     CanonicalJson condition;
@@ -101,7 +97,6 @@ struct ActorIdle {
 };
 struct ResourceCall {
     ResourceRequest request;
-    CanonicalJson record;
 };
 
 using PeerCallPayload = std::variant<ServingAction, CpuCall, ReadInput, WakeActors, DeclareNotice, ActionValues, ReadResult, CheckCompletion, ObserveCompletion,
@@ -178,7 +173,6 @@ CanonicalJson configuration_record(const PeerConfigure & configuration);
 CanonicalJson requests_record(std::span<const Request> requests);
 CanonicalJson input_record(const InputReadKey & key, const CanonicalJson & record);
 CanonicalJson notification_record(const NotificationKey & key);
-CanonicalJson resource_record(const ResourceReply & reply);
 CanonicalJson outputs_record(std::span<const ActionOutput> outputs);
 std::shared_ptr<const ScopeBindings> cpu_binding(const CpuMessageKey & key, const CpuDescriptor & descriptor, const CpuExecution & execution);
 

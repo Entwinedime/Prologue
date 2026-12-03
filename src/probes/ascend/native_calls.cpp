@@ -1,10 +1,9 @@
 #include <acl/acl_rt.h>
 #include <driver/ascend_hal.h>
 
-#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,17 +12,15 @@
 #include <list>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
+#include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <link.h>
 #include <pthread.h>
-#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -33,30 +30,21 @@
 namespace {
 
 using prologue::ascend::Observation;
-using prologue::ascend::RuntimeSample;
-using prologue::ascend::host_activity;
 using prologue::ascend::observation;
+using prologue::ascend::PreserveErrno;
+using prologue::ascend::RuntimeSample;
 using prologue::ascend::UniqueFd;
 using prologue::ascend::write_retry;
 
 constexpr char unpublished_directory[] = "";
-constinit std::atomic<const char *> runtime_directory{unpublished_directory};
-constinit std::atomic_bool log_failed{false};
-
-struct PreserveErrno {
-    const int value = errno;
-    ~PreserveErrno() { errno = value; }
-};
+constinit std::atomic<const char *> runtime_directory{ unpublished_directory };
+constinit std::atomic_bool log_failed{ false };
 
 void report_log_failure() noexcept {
-    if (!log_failed.exchange(true, std::memory_order_relaxed))
-        std::fputs("prologue: cannot record native runtime API\n", stderr);
+    if (!log_failed.exchange(true, std::memory_order_relaxed)) std::fputs("prologue: cannot record native runtime API\n", stderr);
 }
 
-std::mutex & directory_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
+constinit std::mutex directory_mutex;
 
 const char * read_runtime_directory() {
     const char * value = std::getenv("PROLOGUE_NATIVE_RUNTIME_DIR");
@@ -77,40 +65,40 @@ const char * recording_directory(bool lifecycle = false) noexcept {
     // Early SQ allocations can precede the first explicit observer configuration.
     try {
         const PreserveErrno preserve;
-        std::scoped_lock lock(directory_mutex());
+        std::scoped_lock lock(directory_mutex);
         directory = runtime_directory.load(std::memory_order_acquire);
         if (directory != unpublished_directory) return directory;
         directory = read_runtime_directory();
         if (directory) runtime_directory.store(directory, std::memory_order_release);
         return directory;
-    } catch (...) {
+    }
+    catch (...) {
         report_log_failure();
         return nullptr;
     }
 }
 thread_local std::int64_t service_scope = -1;
 
-template <class Function> Function original(const char * name) {
-    const PreserveErrno preserve;
-    auto * symbol = dlsym(RTLD_NEXT, name);
-    if (symbol == nullptr) {
-        std::fprintf(stderr, "prologue: cannot resolve native API %s: %s\n", name, dlerror());
-    }
-
-    return reinterpret_cast<Function>(symbol);
+auto native_dlsym() {
+    static const auto resolve = reinterpret_cast<decltype(&dlsym)>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
+    return resolve;
 }
 
-template <class Function> Function driver_original(const char * name) {
+void * resolve_symbol(void * handle, const char * name) {
     const PreserveErrno preserve;
+    const auto resolve = native_dlsym();
+    auto * symbol = resolve && handle ? resolve(handle, name) : nullptr;
+    if (!symbol) std::fprintf(stderr, "prologue: cannot resolve native API %s: %s\n", name, dlerror());
+    return symbol;
+}
 
-    // MemFabric loads the driver locally; RTLD_NEXT cannot reliably resolve that handle.
+template <class Function> Function original(const char * name) { return reinterpret_cast<Function>(resolve_symbol(RTLD_NEXT, name)); }
+
+// MemFabric loads the driver locally; RTLD_NEXT cannot reliably resolve that handle.
+void * driver_symbol(const char * name) {
+    const PreserveErrno preserve;
     static auto * handle = dlopen("libascend_hal.so", RTLD_NOW | RTLD_NODELETE);
-    static const auto resolve = reinterpret_cast<decltype(&dlsym)>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
-    auto * symbol = handle == nullptr || resolve == nullptr ? nullptr : resolve(handle, name);
-    if (symbol == nullptr) {
-        std::fprintf(stderr, "prologue: cannot resolve native driver API %s: %s\n", name, dlerror());
-    }
-    return reinterpret_cast<Function>(symbol);
+    return resolve_symbol(handle, name);
 }
 
 struct HostTimestamp {
@@ -141,15 +129,11 @@ HostTimestamp host_timestamp() {
 class RuntimeLog {
 public:
     void append(const char * directory, const char * record, std::size_t size) noexcept {
-        if (log_failed.load(std::memory_order_relaxed)) return;
         const auto process = getpid();
         if (process_ != process || directory_ != directory) {
-            std::array<char, 4096> path{};
+            std::array<char, 4'096> path{};
             const auto length = std::snprintf(path.data(), path.size(), "%s/%d.jsonl", directory, process);
-            if (length < 0 || static_cast<std::size_t>(length) >= path.size()) {
-                report_log_failure();
-                return;
-            }
+            if (length < 0 || static_cast<std::size_t>(length) >= path.size()) return report_log_failure();
             file_.reset(open(path.data(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600));
             process_ = process;
             directory_ = directory;
@@ -166,177 +150,117 @@ private:
 };
 
 void append_record(const char * directory, const char * record, int size, std::size_t capacity) noexcept {
-    try {
-        if (size < 0 || static_cast<std::size_t>(size) >= capacity || log_failed.load(std::memory_order_relaxed)) {
-            report_log_failure();
-            return;
-        }
+    if (size < 0 || static_cast<std::size_t>(size) >= capacity) return report_log_failure();
+    if (log_failed.load(std::memory_order_relaxed)) return;
 
-        // POSIX teardown can log after C++ TLS destruction.
-        static const auto key = [] {
-            pthread_key_t result;
-            if (pthread_key_create(&result, [](void * log) { delete static_cast<RuntimeLog *>(log); }) != 0)
-                throw std::runtime_error("cannot allocate runtime log key");
-            return result;
-        }();
-        auto * log = static_cast<RuntimeLog *>(pthread_getspecific(key));
-        if (log == nullptr) {
-            auto owned = std::make_unique<RuntimeLog>();
-            if (pthread_setspecific(key, owned.get()) != 0) {
-                report_log_failure();
-                return;
-            }
-            log = owned.release();
-        }
-        log->append(directory, record, static_cast<std::size_t>(size));
-    } catch (...) {
-        report_log_failure();
-    }
-}
-
-const auto & torch_npu_code() {
-    using Range = std::pair<std::uintptr_t, std::uintptr_t>;
-    static const auto ranges = [] {
-        std::vector<Range> result;
-        dl_iterate_phdr([](dl_phdr_info * module, std::size_t, void * output) {
-            if (!module->dlpi_name || !std::string_view(module->dlpi_name).ends_with("/libtorch_npu.so")) return 0;
-            auto & code = *static_cast<std::vector<Range> *>(output);
-            try {
-                for (std::size_t index = 0; index < module->dlpi_phnum; ++index) {
-                const auto & segment = module->dlpi_phdr[index];
-                if (segment.p_type == PT_LOAD && (segment.p_flags & PF_X)) {
-                    const auto begin = module->dlpi_addr + segment.p_vaddr;
-                    code.emplace_back(begin, begin + segment.p_memsz);
-                }
-                }
-            } catch (...) {
-                report_log_failure();
-            }
-            return 1;
-        }, &result);
+    // POSIX teardown can log after C++ TLS destruction.
+    static const auto key = []() -> std::optional<pthread_key_t> {
+        pthread_key_t result;
+        if (pthread_key_create(&result, [](void * log) { delete static_cast<RuntimeLog *>(log); }) != 0) return std::nullopt;
         return result;
     }();
-    return ranges;
+    if (!key) return report_log_failure();
+    auto * log = static_cast<RuntimeLog *>(pthread_getspecific(*key));
+    if (!log) {
+        auto owned = std::unique_ptr<RuntimeLog>(new (std::nothrow) RuntimeLog);
+        if (!owned || pthread_setspecific(*key, owned.get()) != 0) return report_log_failure();
+        log = owned.release();
+    }
+    log->append(directory, record, static_cast<std::size_t>(size));
 }
 
-class QueueNotification {
-public:
-    explicit QueueNotification(const void * site) noexcept : directory_(directory(site)),
-                                                      begin_(directory_ == nullptr ? HostTimestamp{} : host_timestamp()) {}
-
-    void finish(const char * api, int fd, eventfd_t value) const noexcept {
-        if (directory_ == nullptr) return;
-        const auto end = host_timestamp();
-        const PreserveErrno preserve;
-        std::array<char, 320> record{};
-        const auto size = std::snprintf(record.data(), record.size(),
-                                        "{\"api\":\"%s\",\"thread\":%ld,\"fd\":%d,\"value\":%llu,\"result\":0,"
-                                        "\"begin_counter\":%llu,\"end_counter\":%llu,\"begin_raw_ns\":%lld,\"end_raw_ns\":%lld}\n",
-                                        api, syscall(SYS_gettid), fd, static_cast<unsigned long long>(value),
-                                        static_cast<unsigned long long>(begin_.counter), static_cast<unsigned long long>(end.counter),
-                                        static_cast<long long>(begin_.raw_ns), static_cast<long long>(end.raw_ns));
-        append_record(directory_, record.data(), size, record.size());
-    }
-
-private:
-    static const char * directory(const void * site) noexcept {
-        const PreserveErrno preserve;
-        if (!host_activity.load(std::memory_order_relaxed)) return nullptr;
-        const auto runtime = recording_directory();
-        if (!runtime) return nullptr;
-
-        // Module and symbol lookup must stay off the notification path.
-        const auto address = reinterpret_cast<std::uintptr_t>(site);
-        try {
-            const auto worker_queue = std::ranges::any_of(torch_npu_code(), [address](const auto & range) {
-                return range.first <= address && address < range.second;
-            });
-            return worker_queue ? runtime : nullptr;
-        } catch (...) {
-            report_log_failure();
-            return nullptr;
-        }
-    }
-
-    const char * directory_;
-    HostTimestamp begin_;
-};
-
 template <class... Values>
-void record_call(const char * directory, const char * name, HostTimestamp begin, HostTimestamp end,
-                 const char * format, Values... values) noexcept {
+void record_call(const char * directory, const char * name, HostTimestamp begin, HostTimestamp end, const char * format, Values... values) noexcept {
     const PreserveErrno preserve;
-    if (begin.raw_ns < 0 || end.raw_ns < 0) {
-        report_log_failure();
-        return;
-    }
+    if (begin.raw_ns < 0 || end.raw_ns < 0) return report_log_failure();
     std::array<char, 768> record{};
-    const auto header = std::snprintf(record.data(), record.size(),
+    const auto header = std::snprintf(record.data(),
+                                      record.size(),
                                       "{\"api\":\"%s\",\"thread\":%ld,\"begin_counter\":%ju,\"end_counter\":%ju,"
                                       "\"begin_raw_ns\":%jd,\"end_raw_ns\":%jd,",
-                                      name, syscall(SYS_gettid), static_cast<std::uintmax_t>(begin.counter),
-                                      static_cast<std::uintmax_t>(end.counter), static_cast<std::intmax_t>(begin.raw_ns),
+                                      name,
+                                      syscall(SYS_gettid),
+                                      static_cast<std::uintmax_t>(begin.counter),
+                                      static_cast<std::uintmax_t>(end.counter),
+                                      static_cast<std::intmax_t>(begin.raw_ns),
                                       static_cast<std::intmax_t>(end.raw_ns));
-    if (header < 0 || static_cast<std::size_t>(header) >= record.size()) {
-        report_log_failure();
-        return;
-    }
+    if (header < 0 || static_cast<std::size_t>(header) >= record.size()) return report_log_failure();
     const auto body = std::snprintf(record.data() + header, record.size() - static_cast<std::size_t>(header), format, values...);
     append_record(directory, record.data(), body < 0 ? body : header + body, record.size());
 }
 
+class CallRecord {
+public:
+    CallRecord(const char * name, bool lifecycle = false) : directory_(recording_directory(lifecycle)), name_(name) {}
+    explicit operator bool() const { return directory_ != nullptr; }
+    void start() { begin_ = host_timestamp(); }
+
+    template <class... Values> void write(HostTimestamp end, const char * format, Values... values) const noexcept {
+        record_call(directory_, name_, begin_, end, format, values...);
+    }
+
+private:
+    const char * directory_;
+    const char * name_;
+    HostTimestamp begin_{};
+};
+
 class DriverCall {
 public:
-    explicit DriverCall(const char * name, bool lifecycle = false) noexcept
-        : sample_(name, !lifecycle),
-          directory_(recording_directory(lifecycle)),
-          name_(name),
-          begin_(directory_ == nullptr ? HostTimestamp{} : host_timestamp()) {
+    explicit DriverCall(const char * name, bool lifecycle = false) noexcept : sample_(name, !lifecycle), record_(name, lifecycle) {
+        if (record_) record_.start();
         sample_.enter();
     }
 
-    drvError_t finish(drvError_t result, std::uint32_t device, std::uint32_t system, std::uint32_t queue,
-                      std::uint32_t stream = 0, std::uint32_t tasks = 0) const noexcept {
+    drvError_t finish(drvError_t result, std::uint32_t device, std::uint32_t system, std::uint32_t queue, std::uint32_t stream = 0,
+                      std::uint32_t tasks = 0) const noexcept {
         sample_.finish(static_cast<int>(result), tasks);
-        if (directory_ == nullptr) return result;
+        if (!record_) return result;
 
-        record_call(directory_, name_, begin_, host_timestamp(),
-                    "\"device\":%u,\"task_system\":%u,\"queue\":%u,\"stream\":%u,\"tasks\":%u,\"service\":%lld,\"result\":%d}\n",
-                    device, system, queue, stream, tasks, static_cast<long long>(service_scope), static_cast<int>(result));
+        record_.write(host_timestamp(),
+                      "\"device\":%u,\"task_system\":%u,\"queue\":%u,\"stream\":%u,\"tasks\":%u,\"service\":%lld,\"result\":%d}\n",
+                      device,
+                      system,
+                      queue,
+                      stream,
+                      tasks,
+                      static_cast<long long>(service_scope),
+                      static_cast<int>(result));
         return result;
     }
 
     drvError_t finish(drvError_t result, const void * source, const void * destination, std::size_t bytes) const noexcept {
         sample_.finish(static_cast<int>(result), 0, bytes);
-        if (directory_ == nullptr) return result;
+        if (!record_) return result;
 
         // Driver workers need no ACL context; observing a completed transfer must not create or query one.
-        record_call(directory_, name_, begin_, host_timestamp(), "\"source\":\"%llx\",\"destination\":\"%llx\",\"bytes\":%zu,\"result\":%d}\n",
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)),
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(destination)), bytes, static_cast<int>(result));
+        record_.write(host_timestamp(),
+                      "\"source\":\"%llx\",\"destination\":\"%llx\",\"bytes\":%zu,\"result\":%d}\n",
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)),
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(destination)),
+                      bytes,
+                      static_cast<int>(result));
         return result;
     }
 
 private:
     RuntimeSample sample_;
-    const char * directory_;
-    const char * name_;
-    HostTimestamp begin_;
+    CallRecord record_;
+};
+
+struct RuntimeOperands {
+    std::optional<aclrtStream> stream{};
+    aclrtEvent event = nullptr;
+    std::size_t bytes = 0;
+    int direction = -1;
+    const void * source = nullptr;
+    const void * destination = nullptr;
 };
 
 class RuntimeCall {
 public:
-    RuntimeCall(const char * name, aclrtStream stream = nullptr, bool has_stream = false, std::size_t bytes = 0, int direction = -1,
-                aclrtEvent event = nullptr, const void * source = nullptr, const void * destination = nullptr) noexcept
-        : sample_(name),
-          directory_(recording_directory()),
-          name_(name),
-          bytes_(bytes),
-          direction_(direction),
-          event_(event),
-          source_(source),
-          destination_(destination) {
-        if (directory_ == nullptr) {
+    RuntimeCall(const char * name, RuntimeOperands operands) noexcept : sample_(name), record_(name), operands_(operands) {
+        if (!record_) {
             sample_.enter();
             return;
         }
@@ -345,72 +269,81 @@ public:
         static const auto get_device = original<decltype(&aclrtGetDevice)>("aclrtGetDevice");
         static const auto get_stream = original<decltype(&aclrtStreamGetId)>("aclrtStreamGetId");
         if (get_device) device_status_ = get_device(&device_);
-        if (has_stream && get_stream) stream_status_ = get_stream(stream, &stream_);
+        if (operands.stream && get_stream) stream_status_ = get_stream(*operands.stream, &stream_);
 
         // Exclude observer-side identity lookup from the measured native call interval.
-        begin_ = host_timestamp();
+        record_.start();
     }
 
-    aclError finish(aclError result, aclrtEvent created = nullptr) const noexcept {
+    aclError finish(aclError result) const noexcept {
         const PreserveErrno preserve;
-        sample_.finish(static_cast<int>(result), 0, bytes_, direction_, source_);
-        if (directory_ == nullptr) return result;
+        sample_.finish(static_cast<int>(result), 0, operands_.bytes, operands_.direction, operands_.source);
+        if (!record_) return result;
 
         const auto end = host_timestamp();
 
         // Exact buffer ranges distinguish a completed driver transfer from staging or unrelated runtime copies.
         char buffers[128]{};
-        if (source_ != nullptr || destination_ != nullptr) {
-            std::snprintf(buffers, sizeof(buffers), ",\"source\":\"%llx\",\"destination\":\"%llx\"",
-                          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source_)),
-                          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(destination_)));
+        if (operands_.source != nullptr || operands_.destination != nullptr) {
+            std::snprintf(buffers,
+                          sizeof(buffers),
+                          ",\"source\":\"%llx\",\"destination\":\"%llx\"",
+                          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.source)),
+                          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.destination)));
         }
 
-        record_call(directory_, name_, begin_, end,
-                    "\"device\":%d,\"device_status\":%d,\"stream\":%d,\"stream_status\":%d,"
-                    "\"bytes\":%zu,\"direction\":%d,\"event\":\"%llx\",\"result\":%d%s}\n",
-                    device_, device_status_, stream_, stream_status_, bytes_, direction_,
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(created == nullptr ? event_ : created)), result, buffers);
+        record_.write(end,
+                      "\"device\":%d,\"device_status\":%d,\"stream\":%d,\"stream_status\":%d,"
+                      "\"bytes\":%zu,\"direction\":%d,\"event\":\"%llx\",\"result\":%d%s}\n",
+                      device_,
+                      device_status_,
+                      stream_,
+                      stream_status_,
+                      operands_.bytes,
+                      operands_.direction,
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(operands_.event)),
+                      result,
+                      buffers);
 
         return result;
     }
 
 private:
     RuntimeSample sample_;
-    const char * directory_;
-    const char * name_;
-    std::size_t bytes_;
-    int direction_;
-    aclrtEvent event_;
-    const void * source_;
-    const void * destination_;
-
+    CallRecord record_;
+    RuntimeOperands operands_;
     std::int32_t device_ = -1;
     std::int32_t stream_ = -1;
     aclError device_status_ = -1;
     aclError stream_status_ = -1;
-    HostTimestamp begin_{};
 };
 
+template <auto Hook, class... Args> aclError observe_runtime(const char * name, RuntimeOperands operands, Args... args) noexcept {
+    static const auto call = original<decltype(Hook)>(name);
+    if (!call) return ACL_ERROR_FAILURE;
+    const RuntimeCall observed(name, operands);
+    return observed.finish(call(args...));
+}
+
+template <auto Hook, class Finish, class... Args> drvError_t observe_driver(const char * name, bool lifecycle, Finish finish, Args... args) noexcept {
+    static const auto call = reinterpret_cast<decltype(Hook)>(driver_symbol(name));
+    if (!call) return DRV_ERROR_NOT_SUPPORT;
+    const DriverCall observed(name, lifecycle);
+    return finish(observed, call(args...));
+}
+
+template <auto Hook, class... Stream>
+aclError observe_copy(const char * name, void * destination, std::size_t capacity, const void * source, std::size_t bytes, aclrtMemcpyKind direction,
+                      Stream... stream) noexcept {
+    const RuntimeOperands operands{ .stream = std::optional<aclrtStream>{ stream... },
+                                    .bytes = bytes,
+                                    .direction = static_cast<int>(direction),
+                                    .source = source,
+                                    .destination = destination };
+    return observe_runtime<Hook>(name, operands, destination, capacity, source, bytes, direction, stream...);
+}
+
 } // namespace
-
-extern "C" int eventfd_read(int fd, eventfd_t * value) {
-    static const auto call = original<decltype(&eventfd_read)>("eventfd_read");
-    if (!call) { errno = ENOSYS; return -1; }
-    const QueueNotification notification(__builtin_return_address(0));
-    const auto result = call(fd, value);
-    if (result == 0 && value) notification.finish("eventfd_read", fd, *value);
-    return result;
-}
-
-extern "C" int eventfd_write(int fd, eventfd_t value) {
-    static const auto call = original<decltype(&eventfd_write)>("eventfd_write");
-    if (!call) { errno = ENOSYS; return -1; }
-    const QueueNotification notification(__builtin_return_address(0));
-    const auto result = call(fd, value);
-    if (result == 0) notification.finish("eventfd_write", fd, value);
-    return result;
-}
 
 extern "C" int prologue_sample_host(std::uint64_t * values) noexcept {
     if (!values) return -1;
@@ -421,54 +354,50 @@ extern "C" int prologue_sample_host(std::uint64_t * values) noexcept {
     return 0;
 }
 
+// Only the counter read constrains the offset to the host clock.
+template <class Counter> int bracket_counter(std::uint64_t * values, int attempts, Counter read_counter) noexcept {
+    auto narrowest = std::numeric_limits<std::int64_t>::max();
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const auto begin = monotonic_raw_ns();
+        const auto [counter, status] = read_counter();
+        const auto end = monotonic_raw_ns();
+        if (begin < 0 || end < 0) return -1;
+        if (status != 0) return status;
+        if (end - begin >= narrowest) continue;
+
+        narrowest = end - begin;
+        values[0] = counter;
+        values[1] = static_cast<std::uint64_t>(begin);
+        values[2] = static_cast<std::uint64_t>(end);
+    }
+    return 0;
+}
+
 extern "C" int prologue_sample_host_clock(std::uint64_t * values) noexcept {
     if (!values) return -1;
-    const auto begin = monotonic_raw_ns();
-    const auto counter = host_counter();
-    const auto end = monotonic_raw_ns();
-    if (begin < 0 || end < 0) return -1;
-    values[0] = counter;
-    values[1] = static_cast<std::uint64_t>(begin);
-    values[2] = static_cast<std::uint64_t>(end);
-    return 0;
+    return bracket_counter(values, 1, [] { return std::pair{ host_counter(), 0 }; });
 }
 
 extern "C" int prologue_sample_device(std::uint32_t device, std::uint64_t * values) noexcept {
     if (!values) return -1;
-    static const auto query = driver_original<decltype(&halGetDeviceInfo)>("halGetDeviceInfo");
+    static const auto query = reinterpret_cast<decltype(&halGetDeviceInfo)>(driver_symbol("halGetDeviceInfo"));
     if (!query) return -1;
-    auto narrowest = std::numeric_limits<std::int64_t>::max();
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        std::int64_t counter;
-
-        // Only the counter read constrains the offset to the host clock.
-        const auto begin = monotonic_raw_ns();
+    return bracket_counter(values, 5, [device] {
+        std::int64_t counter{};
         const auto status = query(device, MODULE_TYPE_SYSTEM, INFO_TYPE_SYS_COUNT, &counter);
-        const auto end = monotonic_raw_ns();
-        if (begin < 0 || end < 0) return -1;
-        if (status != 0) return static_cast<int>(status);
-
-        if (end - begin < narrowest) {
-            narrowest = end - begin;
-            values[0] = static_cast<std::uint64_t>(counter);
-            values[1] = static_cast<std::uint64_t>(begin);
-            values[2] = static_cast<std::uint64_t>(end);
-        }
-    }
-    return 0;
+        return std::pair{ static_cast<std::uint64_t>(counter), static_cast<int>(status) };
+    });
 }
 
-extern "C" int prologue_set_runtime_enabled(int enabled) noexcept {
-    try {
-        std::scoped_lock lock(directory_mutex());
-        runtime_directory.store(read_runtime_directory(), std::memory_order_release);
-        if (enabled && host_activity.load(std::memory_order_relaxed)) static_cast<void>(torch_npu_code());
-        observation.store(enabled ? Observation::Structure : Observation::Off, std::memory_order_release);
-        return log_failed.load(std::memory_order_relaxed) ? -1 : 0;
-    } catch (...) {
-        observation.store(Observation::Off, std::memory_order_release);
-        return -1;
-    }
+extern "C" int prologue_set_runtime_enabled(int enabled) noexcept try {
+    std::scoped_lock lock(directory_mutex);
+    runtime_directory.store(read_runtime_directory(), std::memory_order_release);
+    observation.store(enabled ? Observation::Structure : Observation::Off, std::memory_order_release);
+    return log_failed.load(std::memory_order_relaxed) ? -1 : 0;
+}
+catch (...) {
+    observation.store(Observation::Off, std::memory_order_release);
+    return -1;
 }
 
 extern "C" std::int64_t prologue_set_service_scope(std::int64_t scope) noexcept { return std::exchange(service_scope, scope); }
@@ -478,15 +407,12 @@ void * interposed_dlsym(void * handle, const char * name) noexcept {
     if (!name) return nullptr;
 
     // Torch-NPU resolves some SDK APIs through explicit handles; those calls must reach the same observer.
-    static const auto resolve = reinterpret_cast<decltype(&dlsym)>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
-    if (resolve == nullptr) {
-        return nullptr;
-    }
+    const auto resolve = native_dlsym();
+    if (resolve == nullptr) { return nullptr; }
     auto * native = resolve(handle, name);
-    const auto observed = std::string_view(name).starts_with("aclrt") || std::string_view(name).starts_with("halSq")
-                          || std::string_view(name) == "drvMemcpy" || std::string_view(name) == "halMemcpy";
-    if (native == nullptr || handle == RTLD_NEXT || !observed)
-        return native;
+    const auto observed = std::string_view(name).starts_with("aclrt") || std::string_view(name).starts_with("halSq") || std::string_view(name) == "drvMemcpy"
+                          || std::string_view(name) == "halMemcpy";
+    if (native == nullptr || handle == RTLD_NEXT || !observed) return native;
 
     const PreserveErrno preserve;
     auto * candidate = resolve(RTLD_DEFAULT, name);
@@ -502,150 +428,80 @@ void * interposed_dlsym(void * handle, const char * name) noexcept {
 }
 
 extern "C" aclError aclrtMemcpy(void * destination, std::size_t capacity, const void * source, std::size_t bytes, aclrtMemcpyKind direction) {
-    static const auto call = original<decltype(&aclrtMemcpy)>("aclrtMemcpy");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtMemcpy", nullptr, false, bytes, static_cast<int>(direction), nullptr, source, destination);
-    return observation.finish(call(destination, capacity, source, bytes, direction));
+    return observe_copy<&aclrtMemcpy>(__func__, destination, capacity, source, bytes, direction);
 }
 
 extern "C" aclError aclrtMemcpyAsync(void * destination, std::size_t capacity, const void * source, std::size_t bytes, aclrtMemcpyKind direction,
                                      aclrtStream stream) {
-    static const auto call = original<decltype(&aclrtMemcpyAsync)>("aclrtMemcpyAsync");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtMemcpyAsync", stream, true, bytes, static_cast<int>(direction), nullptr, source, destination);
-    return observation.finish(call(destination, capacity, source, bytes, direction, stream));
+    return observe_copy<&aclrtMemcpyAsync>(__func__, destination, capacity, source, bytes, direction, stream);
 }
 
 extern "C" DVresult drvMemcpy(DVdeviceptr destination, std::size_t capacity, DVdeviceptr source, std::size_t bytes) {
-    static const auto call = driver_original<decltype(&drvMemcpy)>("drvMemcpy");
-    if (!call) return DRV_ERROR_NOT_SUPPORT;
-    const DriverCall observation("drvMemcpy");
-    return observation.finish(call(destination, capacity, source, bytes),
-                              reinterpret_cast<const void *>(source), reinterpret_cast<const void *>(destination), bytes);
+    const auto finish = [=](const DriverCall & observation, drvError_t result) {
+        return observation.finish(result, reinterpret_cast<const void *>(source), reinterpret_cast<const void *>(destination), bytes);
+    };
+    return observe_driver<&drvMemcpy>(__func__, false, finish, destination, capacity, source, bytes);
 }
 
 extern "C" drvError_t halMemcpy(void * destination, std::size_t capacity, void * source, std::size_t bytes, memcpy_info * info) {
-    static const auto call = driver_original<decltype(&halMemcpy)>("halMemcpy");
-    if (!call) return DRV_ERROR_NOT_SUPPORT;
-    const DriverCall observation("halMemcpy");
-    return observation.finish(call(destination, capacity, source, bytes, info), source, destination, bytes);
+    const auto finish = [=](const DriverCall & observation, drvError_t result) { return observation.finish(result, source, destination, bytes); };
+    return observe_driver<&halMemcpy>(__func__, false, finish, destination, capacity, source, bytes, info);
 }
 
-extern "C" aclError aclrtSynchronizeStream(aclrtStream stream) {
-    static const auto call = original<decltype(&aclrtSynchronizeStream)>("aclrtSynchronizeStream");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtSynchronizeStream", stream, true);
-    return observation.finish(call(stream));
-}
+extern "C" aclError aclrtSynchronizeStream(aclrtStream stream) { return observe_runtime<&aclrtSynchronizeStream>(__func__, { .stream = stream }, stream); }
 
 extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, std::int32_t timeout) {
-    static const auto call = original<decltype(&aclrtSynchronizeStreamWithTimeout)>("aclrtSynchronizeStreamWithTimeout");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtSynchronizeStreamWithTimeout", stream, true);
-    return observation.finish(call(stream, timeout));
+    return observe_runtime<&aclrtSynchronizeStreamWithTimeout>(__func__, { .stream = stream }, stream, timeout);
 }
 
 extern "C" aclError aclrtSynchronizeDeviceWithTimeout(std::int32_t timeout) {
-    static const auto call = original<decltype(&aclrtSynchronizeDeviceWithTimeout)>("aclrtSynchronizeDeviceWithTimeout");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtSynchronizeDeviceWithTimeout");
-    return observation.finish(call(timeout));
+    return observe_runtime<&aclrtSynchronizeDeviceWithTimeout>(__func__, {}, timeout);
 }
 
-extern "C" aclError aclrtCreateEvent(aclrtEvent * event) {
-    static const auto call = original<decltype(&aclrtCreateEvent)>("aclrtCreateEvent");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtCreateEvent");
-    const auto result = call(event);
-    return observation.finish(result, result == ACL_SUCCESS && event ? *event : nullptr);
-}
-
-extern "C" aclError aclrtCreateEventWithFlag(aclrtEvent * event, std::uint32_t flag) {
-    static const auto call = original<decltype(&aclrtCreateEventWithFlag)>("aclrtCreateEventWithFlag");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtCreateEventWithFlag");
-    const auto result = call(event, flag);
-    return observation.finish(result, result == ACL_SUCCESS && event ? *event : nullptr);
-}
-
-extern "C" aclError aclrtCreateEventExWithFlag(aclrtEvent * event, std::uint32_t flag) {
-    static const auto call = original<decltype(&aclrtCreateEventExWithFlag)>("aclrtCreateEventExWithFlag");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtCreateEventExWithFlag");
-    const auto result = call(event, flag);
-    return observation.finish(result, result == ACL_SUCCESS && event ? *event : nullptr);
-}
-
-extern "C" aclError aclrtDestroyEvent(aclrtEvent event) {
-    static const auto call = original<decltype(&aclrtDestroyEvent)>("aclrtDestroyEvent");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtDestroyEvent", nullptr, false, 0, -1, event);
-    return observation.finish(call(event));
-}
+extern "C" aclError aclrtDestroyEvent(aclrtEvent event) { return observe_runtime<&aclrtDestroyEvent>(__func__, { .event = event }, event); }
 
 extern "C" aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
-    static const auto call = original<decltype(&aclrtRecordEvent)>("aclrtRecordEvent");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtRecordEvent", stream, true, 0, -1, event);
-    return observation.finish(call(event, stream));
+    return observe_runtime<&aclrtRecordEvent>(__func__, { .stream = stream, .event = event }, event, stream);
 }
 
 extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
-    static const auto call = original<decltype(&aclrtStreamWaitEvent)>("aclrtStreamWaitEvent");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtStreamWaitEvent", stream, true, 0, -1, event);
-    return observation.finish(call(stream, event));
+    return observe_runtime<&aclrtStreamWaitEvent>(__func__, { .stream = stream, .event = event }, stream, event);
 }
 
 extern "C" aclError aclrtStreamWaitEventWithTimeout(aclrtStream stream, aclrtEvent event, std::int32_t timeout) {
-    static const auto call = original<decltype(&aclrtStreamWaitEventWithTimeout)>("aclrtStreamWaitEventWithTimeout");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtStreamWaitEventWithTimeout", stream, true, 0, -1, event);
-    return observation.finish(call(stream, event, timeout));
+    return observe_runtime<&aclrtStreamWaitEventWithTimeout>(__func__, { .stream = stream, .event = event }, stream, event, timeout);
 }
 
-extern "C" aclError aclrtSynchronizeEvent(aclrtEvent event) {
-    static const auto call = original<decltype(&aclrtSynchronizeEvent)>("aclrtSynchronizeEvent");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtSynchronizeEvent", nullptr, false, 0, -1, event);
-    return observation.finish(call(event));
-}
+extern "C" aclError aclrtSynchronizeEvent(aclrtEvent event) { return observe_runtime<&aclrtSynchronizeEvent>(__func__, { .event = event }, event); }
 
 extern "C" aclError aclrtSynchronizeEventWithTimeout(aclrtEvent event, std::int32_t timeout) {
-    static const auto call = original<decltype(&aclrtSynchronizeEventWithTimeout)>("aclrtSynchronizeEventWithTimeout");
-    if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observation("aclrtSynchronizeEventWithTimeout", nullptr, false, 0, -1, event);
-    return observation.finish(call(event, timeout));
+    return observe_runtime<&aclrtSynchronizeEventWithTimeout>(__func__, { .event = event }, event, timeout);
 }
 
 extern "C" drvError_t halSqCqAllocate(std::uint32_t device, halSqCqInputInfo * input, halSqCqOutputInfo * output) {
-    static const auto call = driver_original<decltype(&halSqCqAllocate)>("halSqCqAllocate");
-    if (!call) return DRV_ERROR_NOT_SUPPORT;
+    const auto finish = [=](const DriverCall & observation, drvError_t result) {
+        if (result != DRV_ERROR_NONE || !input || !output || input->type != DRV_NORMAL_TYPE) return result;
 
-    // Queue identity is established during warmup; retain its lifecycle outside the observation window.
-    const DriverCall observation("halSqCqAllocate", true);
-    const auto result = call(device, input, output);
-    if (result != DRV_ERROR_NONE || !input || !output || input->type != DRV_NORMAL_TYPE) return result;
-
-    // The normal TS mailbox begins with StreamAllocInfo.streamId, not the physical SQ number.
-    return observation.finish(result, device, input->tsId, output->sqId, input->info[0]);
+        // The normal TS mailbox begins with StreamAllocInfo.streamId, not the physical SQ number.
+        return observation.finish(result, device, input->tsId, output->sqId, input->info[0]);
+    };
+    // Queue identity is established during warmup and retained outside the observation window.
+    return observe_driver<&halSqCqAllocate>(__func__, true, finish, device, input, output);
 }
 
 extern "C" drvError_t halSqCqFree(std::uint32_t device, halSqCqFreeInfo * input) {
-    static const auto call = driver_original<decltype(&halSqCqFree)>("halSqCqFree");
-    if (!call) return DRV_ERROR_NOT_SUPPORT;
-    const DriverCall observation("halSqCqFree", true);
-    const auto result = call(device, input);
-    if (result != DRV_ERROR_NONE || !input || input->type != DRV_NORMAL_TYPE) return result;
-    return observation.finish(result, device, input->tsId, input->sqId);
+    const auto finish = [=](const DriverCall & observation, drvError_t result) {
+        if (result != DRV_ERROR_NONE || !input || input->type != DRV_NORMAL_TYPE) return result;
+        return observation.finish(result, device, input->tsId, input->sqId);
+    };
+    return observe_driver<&halSqCqFree>(__func__, true, finish, device, input);
 }
 
 extern "C" drvError_t halSqTaskSend(std::uint32_t device, halTaskSendInfo * input) {
-    static const auto call = driver_original<decltype(&halSqTaskSend)>("halSqTaskSend");
-    if (!call) return DRV_ERROR_NOT_SUPPORT;
-    const DriverCall observation("halSqTaskSend");
     const auto tasks = input ? input->sqe_num : 0;
-    const auto result = call(device, input);
-    if (!input || input->type != DRV_NORMAL_TYPE) return result;
-    return observation.finish(result, device, input->tsId, input->sqId, 0, tasks);
+    const auto finish = [=](const DriverCall & observation, drvError_t result) {
+        if (!input || input->type != DRV_NORMAL_TYPE) return result;
+        return observation.finish(result, device, input->tsId, input->sqId, 0, tasks);
+    };
+    return observe_driver<&halSqTaskSend>(__func__, false, finish, device, input);
 }

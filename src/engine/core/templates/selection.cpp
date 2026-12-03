@@ -12,9 +12,7 @@
 
 namespace prologue {
 
-const TemplateSelection & TemplateSelections::get(std::size_t source) {
-    return indexes_.try_emplace(source, libraries_.at(source)).first->second;
-}
+const TemplateSelection & TemplateSelections::get(std::size_t source) { return indexes_.try_emplace(source, libraries_.at(source)).first->second; }
 
 namespace {
 
@@ -50,8 +48,9 @@ struct RejectedCall {
             else if (cause != other.cause) {
                 if (other.cause > cause) *this = std::move(other);
             }
-            else competing = frame->site != other.frame->site || body->implementation != other.body->implementation || arguments != other.arguments
-                          || (caller && other.caller && caller->contract != other.caller->contract);
+            else
+                competing = frame->site != other.frame->site || body->implementation != other.body->implementation || arguments != other.arguments
+                            || (caller && other.caller && caller->contract != other.caller->contract);
             return;
         }
         const auto common = std::ranges::mismatch(path, other.path);
@@ -103,13 +102,6 @@ bool locate(const TemplateFrame & frame, const TemplateFrame * wanted, std::stri
         if (locate(frame.children[child], wanted, address)) return true;
         address.resize(base);
     }
-    for (std::size_t variant = 0; variant < frame.alternatives.size(); ++variant) {
-        const auto & branch = frame.alternatives[variant].frame;
-        if (&branch == wanted) return true;
-        address += "/alternatives/" + std::to_string(variant) + "/frame";
-        if (locate(branch, wanted, address)) return true;
-        address.resize(base);
-    }
     return false;
 }
 
@@ -120,13 +112,11 @@ std::string binding_address(const TemplateLibrary & library, const TemplateFrame
     }
     throw std::logic_error("selected binding has no source call");
 }
-
 } // namespace
 
 class TemplateSelection::FrameSelection {
 public:
-    FrameSelection(const TemplateSelection & index, const std::map<std::string, StateBindings> & state_inputs)
-        : index_(index), state_inputs_(state_inputs) {}
+    FrameSelection(const TemplateSelection & index, const std::map<std::string, StateBindings> & state_inputs) : index_(index), state_inputs_(state_inputs) {}
 
     FrameChoice resolve(std::span<const Candidate> candidates, const Parameters & arguments, std::span<const BatchMember> members,
                         const TemplateCall * caller = nullptr) {
@@ -135,7 +125,7 @@ public:
         const auto & declaration = *index_.library_.definitions[first.definition];
         auto input = declaration.bind(arguments, first.constants);
         if (!input) {
-            result.rejection = RejectedCall{path_, &first, &declaration, caller, Rejection::Parameters, arguments, std::move(input.error())};
+            result.rejection = RejectedCall{ path_, &first, &declaration, caller, Rejection::Parameters, arguments, std::move(input.error()) };
             return result;
         }
         const auto & parameters = *input;
@@ -182,7 +172,6 @@ public:
                               source.state_input,
                               source.communication,
                               source.allocations,
-                              {},
                               candidate->cost_spec },
                 {},
                 {}
@@ -203,7 +192,7 @@ public:
                 path_.pop_back();
                 if (!selected.frame && !selected.ambiguity) {
                     chosen = std::move(selected);
-                    if (chosen.rejection) chosen.rejection->callers.push_back({identity, &source, parameters});
+                    if (chosen.rejection) chosen.rejection->callers.push_back({ identity, &source, parameters });
                     break;
                 }
                 if (selected.ambiguity) chosen.ambiguity = std::move(selected.ambiguity);
@@ -220,18 +209,6 @@ private:
     const std::map<std::string, StateBindings> & state_inputs_;
     std::vector<std::size_t> path_;
 };
-
-void TemplateSelection::validate_branches(const TemplateFrame & frame) const {
-    for (const auto & branch : frame.alternatives) {
-        const auto states = branch.frame.state_inputs();
-        const auto members = branch.input.members();
-        const auto chosen = FrameSelection(*this, states).resolve(families_[membership_.at(&frame)], branch.input.parameters, members);
-        if (!chosen.frame || !same_realization(*chosen.frame, branch.frame))
-            throw std::invalid_argument("measured local input must select its observed branch uniquely at " + frame.site);
-        validate_branches(branch.frame);
-    }
-    for (const auto & child : frame.children) validate_branches(child);
-}
 
 std::expected<TemplateEntry, TemplateGapInfo> TemplateSelection::select(std::string_view action, const CanonicalJson & condition, const Parameters & parameters,
                                                                         const std::map<std::string, StateBindings> & state_inputs,
@@ -296,5 +273,4 @@ std::expected<std::optional<TemplateMatch>, TemplateGapInfo> TemplateSelection::
     }
     return std::nullopt;
 }
-
 } // namespace prologue

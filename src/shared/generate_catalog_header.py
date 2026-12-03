@@ -52,6 +52,7 @@ def generate(source: Path, destination: Path) -> None:
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -61,6 +62,13 @@ namespace prologue {{
 inline constexpr int kPerformanceSchemaVersion = {catalog['schema_version']};
 
 {enums}
+
+constexpr std::optional<PrimitiveId> parse_primitive_id(std::string_view name) noexcept {{
+    for (std::size_t i = 0; i < kPrimitiveIdNames.size(); ++i) {{
+        if (kPrimitiveIdNames[i] == name) return static_cast<PrimitiveId>(i);
+    }}
+    return std::nullopt;
+}}
 
 struct PrimitiveSpec {{
     ShareTier tier;

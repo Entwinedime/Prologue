@@ -6,9 +6,9 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <utility>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/graph/state.hpp"
@@ -16,29 +16,27 @@
 
 namespace prologue {
 
-struct GraphPort {
+template <class Event> struct BoundaryPort {
     std::string name;
     Direction direction;
     PortUse use;
     Relation relation;
-    std::size_t event;
+    Event event;
     std::optional<TensorObservation> tensor;
-    std::optional<StreamWait<std::size_t>> wait{};
-    std::optional<std::size_t> rendezvous{};
+    std::optional<StreamWait<Event>> wait{};
+    std::optional<Event> rendezvous{};
     std::string signal{};
 };
 
-struct GraphKvAccess {
-    KvAccess value;
-    std::size_t start;
-    std::size_t finish;
+template <class Access, class Event> struct BoundedAccess {
+    Access value;
+    Event start;
+    Event finish;
 };
 
-struct GraphSlotAccess {
-    SlotAccess value;
-    std::size_t start;
-    std::size_t finish;
-};
+using GraphPort = BoundaryPort<std::size_t>;
+using GraphKvAccess = BoundedAccess<KvAccess, std::size_t>;
+using GraphSlotAccess = BoundedAccess<SlotAccess, std::size_t>;
 
 struct GraphScope {
     ScopeInfo info;
@@ -65,6 +63,7 @@ struct GraphWork {
     std::size_t start;
     std::size_t finish;
     std::shared_ptr<const TensorCopy> copy{};
+    std::vector<PrimitiveStepSpec> primitives{};
 };
 
 struct GraphEdge {
@@ -89,14 +88,6 @@ public:
     std::vector<GraphEvent> events;
     std::vector<GraphWork> work;
     std::vector<GraphEdge> edges;
-
-private:
-    using OrderedIntervals = std::set<std::pair<std::size_t, std::size_t>>;
-    void validate_resources() const;
-    void validate_events() const;
-    void validate_ports(OrderedIntervals & intervals) const;
-    void validate_state_access(OrderedIntervals & intervals) const;
-    void validate_edges(const OrderedIntervals & intervals) const;
 };
 
 } // namespace prologue

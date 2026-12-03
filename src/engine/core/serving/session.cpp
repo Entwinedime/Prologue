@@ -15,8 +15,7 @@
 
 namespace prologue {
 
-ServingSession::ServingSession(ServingControl & control, Timeline & timeline, ServiceTimes & times,
-                               std::map<std::string, ServingParticipant> participants)
+ServingSession::ServingSession(NativeController & control, Timeline & timeline, ServiceTimes & times, std::map<std::string, ServingParticipant> participants)
     : control_(control),
       timeline_(timeline),
       times_(times),
@@ -53,9 +52,7 @@ std::expected<ServingResult, ServingGap> ServingSession::run() {
             }
             auto & participant = participants_.at(action->task.group);
             const auto supplied = times_.action_input(*action);
-            const auto native_bindings = supplied ? supplied->bindings() : std::nullopt;
-            const auto & bindings = native_bindings ? *native_bindings : action->work.bindings;
-            const auto graph = participant.graphs.build(*action, bindings, times_.modeled() ? &origins : nullptr, mode);
+            const auto graph = participant.graphs.build(*action, action->work.bindings, times_.modeled() ? &origins : nullptr, mode);
 
             if (!graph) return std::unexpected(ServingGap(graph.error()));
 
@@ -72,8 +69,7 @@ std::expected<ServingResult, ServingGap> ServingSession::run() {
             for (const auto & port : root.ports) {
                 if (port.direction != Direction::Output) continue;
                 if (port.name == "caller.return") caller_returned = events.at(port.event);
-                if (port.use == PortUse::Data)
-                    values.emplace(port.name, StorageBinding{ port.tensor->storage, port.tensor->version });
+                if (port.use == PortUse::Data) values.emplace(port.name, StorageBinding{ port.tensor->storage, port.tensor->version });
             }
             ++actions[action->name];
             pending.emplace(returned, ReturnedAction{ std::move(*action), std::move(values), caller_returned });
@@ -122,5 +118,4 @@ std::expected<ServingResult, ServingGap> ServingSession::run() {
     return ServingResult{ timeline_.now_ns(),       std::move(actions),    event_count,       timeline_.work_count(), communication.payload_coverage(),
                           control_.request_count(), control_.free_pages(), std::move(outputs) };
 }
-
 } // namespace prologue

@@ -4,13 +4,9 @@
 #include <stdexcept>
 #include <utility>
 
-
 namespace prologue {
 
-PrefixIndex::PrefixIndex(std::int64_t page_size) : page_size_(static_cast<std::size_t>(page_size)) {
-    if (page_size <= 0) throw std::invalid_argument("prefix index requires a positive page size");
-    nodes_.try_emplace(0).first->second.references = 1;
-}
+PrefixIndex::PrefixIndex(std::int64_t page_size) : page_size_(static_cast<std::size_t>(page_size)) { nodes_.try_emplace(0).first->second.references = 1; }
 
 PrefixIndex::PageKey PrefixIndex::first_page(std::span<const std::int64_t> tokens) const {
     const auto page = tokens.first(page_size_);
@@ -103,7 +99,6 @@ std::vector<std::size_t> PrefixIndex::binding(std::size_t identity) const {
 
 PrefixInsertion PrefixIndex::insert(std::span<const std::int64_t> tokens, std::span<const std::size_t> pages) {
     tokens = tokens.first(tokens.size() / page_size_ * page_size_);
-    if (pages.size() != tokens.size() / page_size_) throw std::invalid_argument("cached content and page bindings have different lengths");
     auto matched = walk(tokens);
     const auto existing = matched.matched_tokens;
     const auto suffix = tokens.subspan(existing);
@@ -128,7 +123,6 @@ std::int64_t PrefixIndex::lock(std::size_t identity, bool acquire) {
     std::int64_t delta = 0;
     while (identity != 0) {
         auto & node = nodes_.at(identity);
-        if (!acquire && node.references == 0) throw std::invalid_argument("cached prefix released without a reference");
         if (node.references == (acquire ? 0 : 1)) {
             const auto tokens = static_cast<std::int64_t>(node.tokens.size());
             delta += acquire ? -tokens : tokens;
@@ -143,7 +137,6 @@ std::int64_t PrefixIndex::lock(std::size_t identity, bool acquire) {
 }
 
 std::vector<std::vector<std::size_t>> PrefixIndex::evict(std::int64_t tokens) {
-    if (tokens < 0) throw std::invalid_argument("prefix eviction demand must be nonnegative");
     std::vector<std::vector<std::size_t>> released;
     while (tokens > 0 && !leaves_.empty()) {
         const auto identity = leaves_.begin()->second;
@@ -165,5 +158,4 @@ std::vector<std::vector<std::size_t>> PrefixIndex::evict(std::int64_t tokens) {
 
 std::int64_t PrefixIndex::evictable_tokens() const { return evictable_tokens_; }
 std::int64_t PrefixIndex::protected_tokens() const { return protected_tokens_; }
-
 } // namespace prologue

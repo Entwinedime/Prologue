@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "core/serving/action_graphs.hpp"
-#include "core/serving/control.hpp"
+#include "core/serving/controller/native.hpp"
 #include "core/serving/execution/communication.hpp"
 #include "core/serving/execution/dependencies.hpp"
 
@@ -40,11 +40,11 @@ struct ServingResult {
 
 class ServingSession {
 public:
-    ServingSession(ServingControl & control, Timeline & timeline, ServiceTimes & times, std::map<std::string, ServingParticipant> participants);
+    ServingSession(NativeController & control, Timeline & timeline, ServiceTimes & times, std::map<std::string, ServingParticipant> participants);
     std::expected<ServingResult, ServingGap> run();
 
 private:
-    ServingControl & control_;
+    NativeController & control_;
     Timeline & timeline_;
     ServiceTimes & times_;
     std::map<std::string, ServingParticipant> participants_;

@@ -1,20 +1,18 @@
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cerrno>
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <exception>
-#include <sstream>
-#include <map>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -26,16 +24,13 @@
 #include <unistd.h>
 
 #include "fd.hpp"
-#include "runtime_timing.hpp"
-
-std::atomic_bool prologue::ascend::host_activity{ false };
 
 namespace {
 
 using prologue::ascend::UniqueFd;
-using prologue::ascend::write_retry;
+using prologue::ascend::write_all;
 
-[[noreturn]] void fail(const char * operation);
+[[noreturn]] void fail(const char * operation) { throw std::system_error(errno, std::generic_category(), operation); }
 
 std::uint64_t raw_ns() {
     timespec time{};
@@ -43,136 +38,73 @@ std::uint64_t raw_ns() {
     return static_cast<std::uint64_t>(time.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(time.tv_nsec);
 }
 
-[[noreturn]] void fail(const char * operation) {
-    throw std::system_error(errno, std::generic_category(), operation);
-}
-
-struct WorkerThread {
-    pid_t local;
-    std::uint32_t kernel;
-};
-
 struct TimedRecord {
     perf_event_header header;
-    std::uint32_t pid;
-    std::uint32_t tid;
     std::uint64_t time;
 };
 
-enum class TraceKind { SwitchOut, FutexEnter, FutexExit };
-
-struct TraceLayout {
-    std::uint32_t id;
-    std::uint32_t first;
-    std::uint32_t second;
-};
-
-struct WakeLayout {
-    std::uint32_t id;
-    std::uint32_t recipient;
-    std::uint32_t producer;
-    std::uint32_t flags;
-};
-
-struct TraceSample {
-    TraceKind kind;
-    std::uint64_t time;
-    std::uint64_t first;
-    std::uint64_t second;
-};
-
-struct TargetWake {
-    std::uint64_t time;
-    std::uint32_t producer;
-    unsigned flags;
-};
-
-using WakeRecords = std::map<std::uint32_t, std::vector<TargetWake>>;
-constexpr std::array<std::string_view, 3> trace_names{ "switch_out", "futex_enter", "futex_exit" };
-
-perf_event_attr event_options() {
-    perf_event_attr options{};
-    options.size = sizeof(options);
-    options.sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_TIME;
-    options.disabled = 1;
-    options.use_clockid = 1;
-    options.clockid = CLOCK_MONOTONIC_RAW;
-    return options;
-}
-
-perf_event_attr switch_options() {
-    auto options = event_options();
-    options.type = PERF_TYPE_SOFTWARE;
-    options.config = PERF_COUNT_SW_DUMMY;
-    options.sample_id_all = 1;
-    options.context_switch = 1;
-    return options;
-}
-
-perf_event_attr trace_options(std::uint32_t id) {
-    auto options = event_options();
-    options.type = PERF_TYPE_TRACEPOINT;
-    options.config = id;
-    options.sample_type |= PERF_SAMPLE_RAW;
-    options.sample_period = 1;
-    return options;
-}
-
-int open_event(perf_event_attr & options, pid_t thread, int cpu) {
-    const auto descriptor = static_cast<int>(syscall(SYS_perf_event_open, &options, thread, cpu, -1, PERF_FLAG_FD_CLOEXEC));
-    if (descriptor < 0) fail("open native scheduler observation");
-    return descriptor;
-}
-
-bool lost_record(const perf_event_header & header) {
-    return header.type == PERF_RECORD_LOST || header.type == PERF_RECORD_LOST_SAMPLES;
-}
-
-class PerfBuffer {
+class ThreadActivity {
 public:
-    PerfBuffer(perf_event_attr options, pid_t thread, int cpu, std::size_t data_pages, std::size_t notification_pages) {
-        const auto page_size = sysconf(_SC_PAGESIZE);
-        if (page_size < 0) fail("read native scheduler page size");
-        const auto page = static_cast<std::size_t>(page_size);
+    ThreadActivity(pid_t thread, std::size_t page) : thread_(thread), mapping_size_(page * 65) {
+        perf_event_attr options{};
+        options.size = sizeof(options);
+        options.type = PERF_TYPE_SOFTWARE;
+        options.config = PERF_COUNT_SW_DUMMY;
+        options.sample_type = PERF_SAMPLE_TIME;
+        options.disabled = options.use_clockid = options.sample_id_all = options.context_switch = 1;
+        options.clockid = CLOCK_MONOTONIC_RAW;
         options.watermark = 1;
-        options.wakeup_watermark = static_cast<std::uint32_t>(page * notification_pages);
-        fd_.reset(open_event(options, thread, cpu));
-        mapping_size_ = page * (data_pages + 1);
+        options.wakeup_watermark = static_cast<std::uint32_t>(page * 16);
+        fd_.reset(static_cast<int>(syscall(SYS_perf_event_open, &options, thread, -1, -1, PERF_FLAG_FD_CLOEXEC)));
+        if (fd_.get() < 0) fail("open native scheduler observation");
+
         const auto mapping = mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_.get(), 0);
         if (mapping == MAP_FAILED) fail("map native scheduler buffer");
         ring_ = static_cast<perf_event_mmap_page *>(mapping);
     }
 
-    PerfBuffer(const PerfBuffer &) = delete;
-    PerfBuffer & operator=(const PerfBuffer &) = delete;
-
-    ~PerfBuffer() {
-        munmap(ring_, mapping_size_);
-    }
+    ~ThreadActivity() { munmap(ring_, mapping_size_); }
 
     int descriptor() const { return fd_.get(); }
 
-    void enable() {
-        if (ioctl(fd_.get(), PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start native scheduler observation");
+    void start() {
+        control(PERF_EVENT_IOC_ENABLE, "start native scheduler observation");
+        begin_ = raw_ns();
     }
 
-    void disable() {
-        if (ioctl(fd_.get(), PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop native scheduler observation");
-    }
+    void disable() { control(PERF_EVENT_IOC_DISABLE, "stop native scheduler observation"); }
 
-    template <class Reader> void drain(Reader read_record) {
+    void drain() {
         auto head_ref = std::atomic_ref(ring_->data_head);
         static_assert(decltype(head_ref)::is_always_lock_free);
         const auto head = head_ref.load(std::memory_order_acquire);
         auto position = ring_->data_tail;
         while (position < head) {
             const auto header = read<perf_event_header>(position);
-            if (header.size < sizeof(header) || header.size > head - position)
+            if (header.size < sizeof(header) || header.size > head - position || (header.type == PERF_RECORD_SWITCH && header.size != sizeof(TimedRecord)))
                 throw std::runtime_error("native scheduler buffer has an incomplete record");
-            read_record(position, header);
+            lost_ |= header.type == PERF_RECORD_LOST || header.type == PERF_RECORD_LOST_SAMPLES;
+            if (header.type == PERF_RECORD_SWITCH) switches_.push_back(read<TimedRecord>(position));
             position += header.size;
         }
         std::atomic_ref(ring_->data_tail).store(head, std::memory_order_release);
+    }
+
+    std::string line(std::uint64_t end) {
+        drain();
+        auto output = "{\"thread\":" + std::to_string(thread_) + ",\"window_ns\":[" + std::to_string(begin_) + ',' + std::to_string(end)
+                      + "],\"lost\":" + (lost_ ? "true" : "false") + ",\"switches\":[";
+        for (const auto & event : switches_) {
+            if (output.back() != '[') output += ',';
+            output += '[' + std::to_string(event.time);
+            output += (event.header.misc & PERF_RECORD_MISC_SWITCH_OUT) ? ",false]" : ",true]";
+        }
+        return output + "]}\n";
+    }
+
+private:
+    void control(unsigned long request, const char * operation) {
+        if (ioctl(fd_.get(), request, 0) != 0) fail(operation);
     }
 
     template <class Record> Record read(std::uint64_t position) const {
@@ -185,299 +117,94 @@ public:
         return record;
     }
 
-private:
+    pid_t thread_;
     UniqueFd fd_;
     std::size_t mapping_size_;
     perf_event_mmap_page * ring_;
-};
-
-class RawSample {
-public:
-    RawSample(const PerfBuffer & buffer, std::uint64_t position, const perf_event_header & header)
-        : buffer_(buffer), position_(position) {
-        constexpr auto prefix = sizeof(TimedRecord) + sizeof(std::uint32_t);
-        if (header.size < prefix) throw std::runtime_error("scheduler tracepoint omits its RAW payload");
-        size_ = buffer_.read<std::uint32_t>(position + sizeof(TimedRecord));
-        if (size_ > header.size - prefix) throw std::runtime_error("scheduler tracepoint RAW payload exceeds its record");
-    }
-
-    std::uint64_t time() const { return buffer_.read<TimedRecord>(position_).time; }
-
-    template <class T> T field(std::uint32_t offset) const {
-        if (static_cast<std::uint64_t>(offset) + sizeof(T) > size_)
-            throw std::runtime_error("scheduler tracepoint layout exceeds its RAW payload");
-        return buffer_.read<T>(position_ + sizeof(TimedRecord) + sizeof(std::uint32_t) + offset);
-    }
-
-private:
-    const PerfBuffer & buffer_;
-    std::uint64_t position_;
-    std::uint32_t size_;
-};
-
-class ThreadActivity {
-public:
-    explicit ThreadActivity(WorkerThread thread) : thread_(thread), buffer_(switch_options(), thread.local, -1, 64, 16) {}
-
-    void attach(const TraceLayout * layouts) {
-        if (layouts == nullptr) return;
-        std::copy_n(layouts, layouts_.size(), layouts_.begin());
-        traces_.reserve(layouts_.size());
-        for (const auto & layout : layouts_) {
-            auto options = trace_options(layout.id);
-            const auto descriptor = open_event(options, thread_.local, -1);
-            traces_.emplace_back(descriptor);
-
-            // Both tracepoint and switch records use the same thread buffer and RAW clock.
-            if (ioctl(descriptor, PERF_EVENT_IOC_SET_OUTPUT, buffer_.descriptor()) != 0) fail("share worker thread switch buffer");
-        }
-    }
-
-    void start() {
-        buffer_.enable();
-        for (const auto & descriptor : traces_) {
-            if (ioctl(descriptor.get(), PERF_EVENT_IOC_ENABLE, 0) != 0) fail("start worker scheduler tracepoint observation");
-        }
-        begin_ = raw_ns();
-    }
-
-    void disable() {
-        for (const auto & descriptor : traces_) {
-            if (ioctl(descriptor.get(), PERF_EVENT_IOC_DISABLE, 0) != 0) fail("stop worker scheduler tracepoint observation");
-        }
-        buffer_.disable();
-    }
-
-    int descriptor() const { return buffer_.descriptor(); }
-    std::uint32_t kernel_thread() const { return thread_.kernel; }
-
-    void drain() {
-        buffer_.drain([this](auto position, const auto & header) {
-            if (lost_record(header)) lost_ = true;
-            if (header.type == PERF_RECORD_SWITCH) {
-                if (header.size != sizeof(TimedRecord)) throw std::runtime_error("unexpected worker switch record layout");
-                switches_.push_back(buffer_.read<TimedRecord>(position));
-            }
-            if (header.type == PERF_RECORD_SAMPLE) record_trace(RawSample(buffer_, position, header));
-        });
-    }
-
-    void publish(std::ostream & output, std::uint64_t end, const WakeRecords & wakes) {
-        drain();
-        output << "{\"thread\":" << thread_.local << ",\"window_ns\":[" << begin_ << ',' << end
-               << "],\"lost\":" << (lost_ ? "true" : "false") << ",\"switches\":[";
-        bool first = true;
-        for (const auto & event : switches_) {
-            if (!std::exchange(first, false)) output << ',';
-            const bool running = (event.header.misc & PERF_RECORD_MISC_SWITCH_OUT) == 0;
-            output << '[' << event.time << ',' << (running ? "true" : "false") << ']';
-        }
-        output << "],\"preemptions\":[";
-        first = true;
-        for (std::size_t index = 1; index < switches_.size(); ++index) {
-            const auto & out = switches_[index - 1];
-            const auto & in = switches_[index];
-            if (!(out.header.misc & PERF_RECORD_MISC_SWITCH_OUT_PREEMPT) || (in.header.misc & PERF_RECORD_MISC_SWITCH_OUT)) continue;
-            if (!std::exchange(first, false)) output << ',';
-            output << '[' << out.time << ',' << in.time << ']';
-        }
-        output << ']';
-        if (!traces_.empty()) publish_details(output, end, wakes.at(thread_.kernel));
-        output << "}\n";
-    }
-
-private:
-    void publish_details(std::ostream & output, std::uint64_t end, const std::vector<TargetWake> & wakes) const {
-        output << ",\"kernel_thread\":" << thread_.kernel << ",\"kernel_events\":[";
-        bool first = true;
-        for (const auto & item : kernel_) {
-            if (item.time < begin_ || end < item.time) continue;
-            if (!std::exchange(first, false)) output << ',';
-            output << "[\"" << trace_names[static_cast<std::size_t>(item.kind)] << "\"," << item.time << ',';
-            if (item.kind == TraceKind::FutexExit) output << static_cast<std::int64_t>(item.first);
-            else output << item.first << ',' << item.second;
-            output << ']';
-        }
-        output << "],\"target_wakes\":[";
-        first = true;
-        for (const auto & wake : wakes) {
-            if (wake.time < begin_ || end < wake.time) continue;
-            if (!std::exchange(first, false)) output << ',';
-            output << '[' << wake.time << ',' << wake.producer << ',' << wake.flags << ']';
-        }
-        output << ']';
-    }
-
-    void record_trace(const RawSample & sample) {
-        const auto layout = std::ranges::find(layouts_, sample.field<std::uint16_t>(0), &TraceLayout::id);
-        if (layout == layouts_.end()) throw std::runtime_error("unexpected worker tracepoint identity");
-        const auto kind = static_cast<TraceKind>(layout - layouts_.begin());
-        const auto first = kind == TraceKind::SwitchOut ? sample.field<std::uint32_t>(layout->first)
-                                                        : sample.field<std::uint64_t>(layout->first);
-        const auto second = kind == TraceKind::FutexExit ? 0 : sample.field<std::uint64_t>(layout->second);
-        kernel_.push_back({kind, sample.time(), first, second});
-    }
-
-    WorkerThread thread_;
-    PerfBuffer buffer_;
     std::uint64_t begin_{};
     bool lost_ = false;
     std::vector<TimedRecord> switches_;
-    std::array<TraceLayout, trace_names.size()> layouts_{};
-    std::vector<UniqueFd> traces_;
-    std::vector<TraceSample> kernel_;
-};
-
-class WakeActivity {
-public:
-
-    // Allow bursts on a producer CPU without delaying the reader's existing wake threshold.
-    WakeActivity(WakeLayout layout, int cpu, const std::string & filter)
-        : layout_(layout), buffer_(trace_options(layout.id), -1, cpu, 64, 4) {
-        if (ioctl(buffer_.descriptor(), PERF_EVENT_IOC_SET_FILTER, filter.c_str()) != 0) fail("filter observed wake recipients");
-    }
-
-    int descriptor() const { return buffer_.descriptor(); }
-    void start() { buffer_.enable(); }
-    void disable() { buffer_.disable(); }
-
-    void drain(WakeRecords & records) {
-        buffer_.drain([this, &records](auto position, const auto & header) {
-            if (lost_record(header)) throw std::runtime_error("lost targeted scheduler wake records");
-            if (header.type != PERF_RECORD_SAMPLE) return;
-            const RawSample sample(buffer_, position, header);
-            const auto recipient = sample.field<std::uint32_t>(layout_.recipient);
-            records.at(recipient).push_back({sample.time(), sample.field<std::uint32_t>(layout_.producer),
-                                            sample.field<std::uint8_t>(layout_.flags)});
-        });
-    }
-
-private:
-    WakeLayout layout_;
-    PerfBuffer buffer_;
 };
 
 class Activity {
 public:
-    Activity(const WorkerThread * threads, std::size_t count, const TraceLayout * layouts,
-             const WakeLayout * wake, const int * cpus, std::size_t cpu_count) {
-        for (std::size_t index = 0; index < count; ++index) {
+    explicit Activity(std::span<const pid_t> threads) {
+        const auto page = sysconf(_SC_PAGESIZE);
+        if (page < 0) fail("read native scheduler page size");
+        for (const auto thread : threads) {
             try {
-                auto thread = std::make_unique<ThreadActivity>(threads[index]);
-                thread->attach(layouts);
-                threads_.push_back(std::move(thread));
-            } catch (const std::system_error & error) {
+                threads_.emplace_back(thread, static_cast<std::size_t>(page));
+            }
+            catch (const std::system_error & error) {
                 if (error.code().value() != ESRCH) throw;
             }
         }
-        if (wake != nullptr) attach_wakes(*wake, cpus, cpu_count);
         reader_ = std::jthread([this](std::stop_token stop) { read(stop); });
-        for (const auto & buffer : wakes_) buffer->start();
-        for (const auto & thread : threads_) thread->start();
+        for (auto & thread : threads_) thread.start();
     }
 
     void stop(const char * path) {
         const auto end = raw_ns();
 
         // Keep draining ready rings until every producer is disabled.
-        for (const auto & wake : wakes_) wake->disable();
-        for (const auto & thread : threads_) thread->disable();
+        for (auto & thread : threads_) thread.disable();
         reader_.request_stop();
         reader_.join();
         if (failure_) std::rethrow_exception(failure_);
 
-        for (const auto & wake : wakes_) wake->drain(records_);
-        for (auto & [thread, records] : records_) std::ranges::sort(records, {}, &TargetWake::time);
-
         const UniqueFd output(open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
         if (output.get() < 0) fail("open CPU activity evidence");
-        for (const auto & thread : threads_) {
-            std::ostringstream line;
-            line.exceptions(std::ios::failbit | std::ios::badbit);
-            thread->publish(line, end, records_);
-            auto data = line.view();
-            while (!data.empty()) {
-                const auto written = write_retry(output.get(), data.data(), data.size());
-                if (written <= 0) fail("write CPU activity evidence");
-                data.remove_prefix(static_cast<std::size_t>(written));
-            }
-        }
+        for (auto & thread : threads_)
+            if (!write_all(output.get(), thread.line(end))) fail("write CPU activity evidence");
     }
 
 private:
-    void attach_wakes(WakeLayout wake, const int * cpus, std::size_t count) {
-        std::string filter;
-        for (const auto & thread : threads_) {
-            const auto recipient = thread->kernel_thread();
-            records_.try_emplace(recipient);
-            if (!filter.empty()) filter += " || ";
-            filter += "pid == " + std::to_string(recipient);
-        }
-        if (filter.empty() || count == 0) throw std::runtime_error("targeted wake observation has no worker threads or online CPUs");
-
-        // Wake tracepoints execute on the producer CPU, which can lie outside a worker's affinity.
-        for (std::size_t index = 0; index < count; ++index) wakes_.push_back(std::make_unique<WakeActivity>(wake, cpus[index], filter));
-    }
-
-    void read(std::stop_token stop) {
-        try {
-            std::vector<pollfd> descriptors;
-            for (const auto & thread : threads_) descriptors.push_back({ thread->descriptor(), POLLIN, 0 });
-            for (const auto & wake : wakes_) descriptors.push_back({ wake->descriptor(), POLLIN, 0 });
-            while (!stop.stop_requested()) {
-                const auto result = poll(descriptors.data(), descriptors.size(), 10);
-                if (result < 0 && errno != EINTR) fail("poll worker activity");
-                if (result <= 0) continue;
-                for (std::size_t index = 0; index < descriptors.size(); ++index) {
-                    if (descriptors[index].revents & POLLIN) {
-                        if (index < threads_.size()) threads_[index]->drain();
-                        else wakes_[index - threads_.size()]->drain(records_);
-                    }
-                    if (descriptors[index].revents & POLLHUP) descriptors[index].fd = -1;
-                }
+    void read(std::stop_token stop) try {
+        std::vector<pollfd> descriptors;
+        for (const auto & thread : threads_) descriptors.push_back({ thread.descriptor(), POLLIN, 0 });
+        while (!stop.stop_requested()) {
+            const auto result = poll(descriptors.data(), descriptors.size(), 10);
+            if (result < 0 && errno != EINTR) fail("poll worker activity");
+            if (result <= 0) continue;
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                if (descriptors[index].revents & POLLIN) threads_[index].drain();
+                if (descriptors[index].revents & POLLHUP) descriptors[index].fd = -1;
             }
-        } catch (...) {
-            failure_ = std::current_exception();
         }
     }
+    catch (...) {
+        failure_ = std::current_exception();
+    }
 
-    std::vector<std::unique_ptr<ThreadActivity>> threads_;
-    std::vector<std::unique_ptr<WakeActivity>> wakes_;
-    WakeRecords records_;
+    std::deque<ThreadActivity> threads_;
     std::exception_ptr failure_;
     std::jthread reader_;
 };
 
+template <class Result, class Operation> Result activity_call(Result failure, Operation operation) noexcept {
+    try {
+        return operation();
+    }
+    catch (const std::exception & error) {
+        std::fprintf(stderr, "prologue: %s\n", error.what());
+    }
+    catch (...) {
+    }
+    return failure;
+}
+
 } // namespace
 
-extern "C" void * prologue_thread_activity_start(const WorkerThread * threads, std::size_t count, const TraceLayout * layouts,
-                                                const WakeLayout * wake, const int * cpus, std::size_t cpu_count) noexcept {
-    if ((count && !threads) || ((layouts == nullptr) != (wake == nullptr)) || (wake && (!cpus || !cpu_count)))
-        return nullptr;
-    try {
-        auto activity = std::make_unique<Activity>(threads, count, layouts, wake, cpus, cpu_count);
-        prologue::ascend::host_activity.store(true, std::memory_order_relaxed);
-        return activity.release();
-    } catch (const std::exception & error) {
-        std::fprintf(stderr, "prologue: %s\n", error.what());
-        return nullptr;
-    } catch (...) {
-        return nullptr;
-    }
+extern "C" void * prologue_thread_activity_start(const pid_t * threads, std::size_t count) noexcept {
+    if (count && !threads) return nullptr;
+    return activity_call(static_cast<Activity *>(nullptr), [&] { return std::make_unique<Activity>(std::span(threads, count)).release(); });
 }
 
 extern "C" int prologue_thread_activity_stop(void * handle, const char * path) noexcept {
-    if (!handle) return -1;
     const std::unique_ptr<Activity> activity(static_cast<Activity *>(handle));
-    prologue::ascend::host_activity.store(false, std::memory_order_relaxed);
-    if (!path) return -1;
-    try {
+    if (!activity || !path) return -1;
+    return activity_call(-1, [&] {
         activity->stop(path);
         return 0;
-    } catch (const std::exception & error) {
-        std::fprintf(stderr, "prologue: %s\n", error.what());
-        return -1;
-    } catch (...) {
-        return -1;
-    }
+    });
 }

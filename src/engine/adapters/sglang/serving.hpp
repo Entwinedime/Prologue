@@ -42,7 +42,6 @@ struct ServedOutput {
 };
 
 std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, ServingTask task, ServiceCosts & costs, ControlPeer & peer,
-                                              ExecutionObserver * execution = nullptr, ResourceObserver * resources = nullptr,
-                                              ControlObserver * control = nullptr, GapCollector * collector = nullptr);
+                                              ExecutionObserver * execution = nullptr, ControlObserver * control = nullptr, GapCollector * collector = nullptr);
 
 } // namespace prologue::sglang

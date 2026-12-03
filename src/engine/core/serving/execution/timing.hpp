@@ -40,9 +40,6 @@ struct GraphTiming {
     std::vector<ServiceDuration> work_ns;
     std::vector<BoundaryCondition> boundaries;
 
-    // Snapshot model references in graph work order, allocated only for tracing.
-    std::vector<ModelBindings> model_bindings{};
-
     // Unknown work needs its own condition or a bound from an actual causal successor; neither supplies its service cost.
     static GraphTiming conditioned(const CoarseGraph & graph, std::vector<ServiceDuration> work_ns, std::vector<BoundaryCondition> boundaries);
 };

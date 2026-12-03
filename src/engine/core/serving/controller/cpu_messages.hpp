@@ -26,16 +26,10 @@ struct CpuProtocolSummary {
     std::string_view timing_basis;
 };
 
-struct CpuActor {
-    std::string instance;
-    Resource control;
-};
-
-// The broker owns numeric payloads and channel positions; this service owns their execution readiness.
 class CpuMessages {
 public:
     CpuMessages(Timeline & timeline, ServiceTimes & times, ControlObserver * observer);
-    void add_actor(const std::string & group, CpuActor actor);
+    void add_actor(const std::string & group, Resource control);
     void prime();
     std::expected<void, ExternalGapInfo> call(std::size_t call, const std::string & group, const CpuCall & message);
     void notify(std::size_t event);
@@ -84,7 +78,6 @@ private:
         std::optional<InputPosition> input;
     };
 
-
     void declare_ready(const CpuMessageKey & key, Endpoint & endpoint, std::size_t side);
     void publish_ready(const CpuMessageKey & key, Endpoint & endpoint, std::span<const std::size_t> prerequisites);
     std::expected<void, ExternalGapInfo> resolve(const CpuMessageKey & key, Message & message);
@@ -98,7 +91,7 @@ private:
     Timeline & timeline_;
     ServiceTimes & times_;
     ControlObserver * observer_;
-    std::map<std::string, CpuActor> actors_;
+    std::map<std::string, Resource> actors_;
     std::map<CpuMessageKey, Message> messages_;
     std::map<std::size_t, std::vector<Completion>> completions_;
     std::vector<std::pair<std::size_t, CpuMessageKey>> replies_;

@@ -16,6 +16,12 @@
 
 namespace prologue {
 
+template <class... Fs> struct Overloaded : Fs... {
+    using Fs::operator()...;
+};
+
+using PartitionValue = std::variant<std::string, std::int64_t, double, bool>;
+
 // Native policy reserves zero for unset timestamps; all virtual clock APIs share this origin.
 inline constexpr std::int64_t control_clock_epoch_ns = 1'000'000'000;
 

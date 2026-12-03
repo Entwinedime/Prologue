@@ -5,6 +5,4 @@ extern "C" drvError_t halSqCqAllocate(uint32_t, halSqCqInputInfo *, halSqCqOutpu
     return DRV_ERROR_NONE;
 }
 
-extern "C" drvError_t halSqTaskSend(uint32_t, halTaskSendInfo *) {
-    return DRV_ERROR_NONE;
-}
+extern "C" drvError_t halSqTaskSend(uint32_t, halTaskSendInfo *) { return DRV_ERROR_NONE; }

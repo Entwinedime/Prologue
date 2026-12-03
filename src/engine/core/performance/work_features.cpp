@@ -47,7 +47,6 @@ TransportIdentity transport_operand(const GraphScope & scope, NamedFeatures & ax
     }
     return identity;
 }
-
 } // namespace
 
 WorkFeatures::WorkFeatures(Parameters parameters) {
@@ -92,7 +91,8 @@ WorkFeatures::WorkFeatures(const GraphScope & scope, WorkKind kind) {
     phase = info.work->phase;
 
     // A local KV read gives the work an independent context-length and attention coordinate.
-    const bool reads_kv = kind != WorkKind::Host && std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
+    const bool reads_kv =
+        kind != WorkKind::Host && std::ranges::any_of(scope.kv_accesses, [](const auto & access) { return access.value.access == StateAccess::Read; });
     auto & members = axes["batch.members"];
     auto & tokens = axes["batch.query_tokens"];
     for (const auto & member : *batch) {
@@ -134,59 +134,156 @@ std::size_t WorkCoordinates::index(const GraphWork & work) {
 
 namespace {
 
-std::optional<WorkDescriptor> primitive_work(PrimitiveId primitive, const DomainContext & context, NamedFeatures axes, const DomainContext & local) {
+std::optional<ScopePartition> partition_for(PrimitiveId primitive, const DomainContext & context, const auto & local, const auto & declared) {
     ScopePartition partition;
     for (const auto key : kPrimitives[static_cast<std::size_t>(primitive)].partition_keys) {
-        if (const auto bound = local.attributes.find(key); bound != local.attributes.end()) partition.push_back(bound->second);
-        else if (const auto candidate = context.attributes.find(key); candidate != context.attributes.end()) partition.push_back(candidate->second);
+        if (const auto value = declared.find(key); value != declared.end()) partition.push_back(value->second);
+        else if (const auto bound = local.find(key); bound != local.end()) partition.push_back(bound->second);
+        else if (const auto fallback = context.attributes.find(key); fallback != context.attributes.end()) partition.push_back(fallback->second);
         else return {};
     }
-    return WorkDescriptor{ { PrimitiveStep{ primitive, std::move(partition), std::move(axes) } } };
+    return partition;
 }
 
-} // namespace
+std::optional<WorkDescriptor> primitive_work(PrimitiveId primitive, const DomainContext & context, NamedFeatures axes,
+                                             const decltype(DomainContext::attributes) & local) {
+    auto partition = partition_for(primitive, context, local, local);
+    if (!partition) return {};
+    return WorkDescriptor{ { PrimitiveStep{ primitive, std::move(*partition), std::move(axes) } } };
+}
 
-std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size_t work_index, const DomainContext & context) {
+std::int64_t batch_add(std::int64_t left, std::int64_t right) {
+    std::int64_t result;
+    if (__builtin_add_overflow(left, right, &result)) throw std::overflow_error("batch coordinate exceeds int64");
+    return result;
+}
 
-    const auto & work = graph.work[work_index];
-    const auto & scope = graph.scopes[work.scope];
-    if (work.kind == WorkKind::Transfer && work.copy && context.attributes.contains("hardware")) {
-        DomainContext local;
-        local.attributes.emplace("direction", work.copy->direction);
-        const auto primitive = work.copy->direction == "device_to_device" ? PrimitiveId::LocalD2d : PrimitiveId::HostTransfer;
-        return primitive_work(primitive,
+std::int64_t batch_mul(std::int64_t left, std::int64_t right) {
+    std::int64_t result;
+    if (__builtin_mul_overflow(left, right, &result)) throw std::overflow_error("batch coordinate exceeds int64");
+    return result;
+}
+
+void bind_batch(Parameters & env, std::span<const BatchMember> batch) {
+    if (batch.empty()) return;
+    env["batch.members"] = static_cast<std::int64_t>(batch.size());
+    std::int64_t query = 0, context = 0, max_query = 0, max_context = 0, pairs = 0;
+    for (const auto & member : batch) {
+        const auto q = member.new_tokens, c = member.context_tokens;
+        query = batch_add(query, q);
+        context = batch_add(context, c);
+        max_query = std::max(max_query, q);
+        max_context = std::max(max_context, c);
+        const auto triangle = q % 2 == 0 ? batch_mul(q / 2, batch_add(q, 1)) : batch_mul(q, q / 2 + 1);
+        pairs = batch_add(pairs, batch_add(batch_mul(q, c), triangle));
+    }
+    env["batch.query_tokens"] = query;
+    env["batch.context_tokens"] = context;
+    env["batch.max_query_tokens"] = max_query;
+    env["batch.max_context_tokens"] = max_context;
+    env["batch.attention_pairs"] = pairs;
+}
+
+const std::string * topology_link(const CommunicationGroup & group, const DomainContext & context) {
+    auto members = group.members;
+    std::ranges::sort(members);
+    const auto link = context.topology_links.find(members);
+    return link == context.topology_links.end() ? nullptr : &link->second;
+}
+
+std::optional<WorkDescriptor> describe_declared_primitives(const GraphWork & work, const GraphScope & scope, const DomainContext & context) {
+    auto env = scope.info.parameters;
+    decltype(DomainContext::attributes) local;
+    if (const auto & batch = scope.info.work) {
+        bind_batch(env, batch->admitted_members());
+        if (!batch->phase.empty()) local.emplace("phase", batch->phase);
+    }
+    if (scope.communication) {
+        local.emplace("group_size", static_cast<std::int64_t>(scope.communication->members.size()));
+        if (const auto * link = topology_link(*scope.communication, context)) {
+            local.emplace("topology_link", *link);
+            local.emplace("link_class", *link);
+        }
+    }
+
+    WorkDescriptor descriptor;
+    for (const auto & step : work.primitives) {
+        auto partition = partition_for(step.primitive, context, local, step.partition);
+        if (!partition) return {};
+        NamedFeatures features;
+        for (const auto & [axis, expression] : step.features) features.emplace(axis, static_cast<double>(expression.evaluate(env)));
+        descriptor.steps.push_back({ step.primitive, std::move(*partition), std::move(features) });
+    }
+    return descriptor;
+}
+
+std::optional<WorkDescriptor> describe_copy(const GraphWork & work, const GraphScope & scope, const DomainContext & context) {
+    const auto primitive = work.copy->direction == "device_to_device" ? PrimitiveId::LocalD2d : PrimitiveId::HostTransfer;
+    return primitive_work(primitive,
+                          context,
+                          {
+                              { "payload_bytes", static_cast<double>(work.copy->bytes(scope.info.parameters)) }
+    },
+                          { { "direction", work.copy->direction } });
+}
+
+const TensorObservation * communication_operand(const GraphScope & scope, Direction direction) {
+    const TensorObservation * operand = nullptr;
+    for (const auto & port : scope.ports) {
+        if (port.direction != direction || !port.tensor || (port.use != PortUse::Data && port.name != "input.layout")) continue;
+        if (operand && (operand->shape != port.tensor->shape || operand->dtype != port.tensor->dtype)) return nullptr;
+        operand = &*port.tensor;
+    }
+    return operand;
+}
+
+std::optional<double> payload_bytes(const TensorObservation & operand, std::string_view dtype, std::int64_t divisor = 1) {
+    const auto width = std::ranges::find(kDtypeBytes, dtype, &std::pair<std::string_view, int>::first);
+    if (width == std::ranges::end(kDtypeBytes)) return {};
+    std::int64_t bytes = width->second;
+    for (const auto extent : operand.shape) {
+        if (__builtin_mul_overflow(bytes, extent, &bytes)) throw std::overflow_error("communication operand byte count exceeds the supported range");
+    }
+    return static_cast<double>(bytes / divisor);
+}
+
+std::optional<WorkDescriptor> describe_communication(const GraphWork & work, const GraphScope & scope, const DomainContext & context) {
+    const auto & group = *scope.communication;
+    const auto size = static_cast<std::int64_t>(group.members.size());
+    if (size < 2) return {};
+    const auto backend = scope.info.bindings ? scope.info.bindings->collective_backend : CollectiveBackend::Unknown;
+    const auto p2p = size == 2
+                     && (backend == CollectiveBackend::P2p || group.operation == "transfer" || group.operation == "p2p_transfer" || group.operation == "send"
+                         || group.operation == "recv");
+    if (!p2p && work.kind != WorkKind::Collective) return {};
+
+    const auto * operand = communication_operand(scope, Direction::Input);
+    if (!operand && p2p) operand = communication_operand(scope, Direction::Output);
+    if (!operand) return {};
+    auto dtype = std::string_view(operand->dtype);
+    if (dtype.starts_with("torch.")) dtype.remove_prefix(6);
+    decltype(DomainContext::attributes) local{
+        { "dtype", std::string(dtype) }
+    };
+
+    const auto * link = topology_link(group, context);
+    if (p2p) {
+        if (link) local.emplace("link_class", *link);
+        const auto bytes = payload_bytes(*operand, dtype);
+        if (!bytes) return {};
+        return primitive_work(PrimitiveId::P2pTransfer,
                               context,
                               {
-                                  { "payload_bytes", static_cast<double>(work.copy->bytes(scope.info.parameters)) }
+                                  { "payload_bytes", *bytes }
         },
                               local);
     }
-    if (work.kind != WorkKind::Collective || !scope.communication || !context.attributes.contains("hardware")) return {};
-    const auto & group = *scope.communication;
-    if (group.members.size() < 2) return {};
-    DomainContext local;
-    auto members = group.members;
-    std::ranges::sort(members);
-    if (const auto link = context.topology_links.find(members); link != context.topology_links.end()) local.attributes.emplace("topology_link", link->second);
-    else if (!context.attributes.contains("topology_link")) return {};
-    local.attributes.emplace("group_size", static_cast<std::int64_t>(group.members.size()));
 
-    if (scope.info.bindings->local_implementation.empty()) return {};
-    const auto & backend = scope.info.bindings->local_backend;
-    const TensorObservation * operand = nullptr;
-    for (const auto & port : scope.ports) {
-        if (port.direction != Direction::Input || !port.tensor || (port.use != PortUse::Data && port.name != "input.layout")) continue;
-        if (operand && (operand->shape != port.tensor->shape || operand->dtype != port.tensor->dtype)) return {};
-        operand = &*port.tensor;
-    }
-    if (!operand) return {};
-    const auto dtype = std::string_view(operand->dtype);
-    const auto normalized = dtype.starts_with("torch.") ? dtype.substr(6) : dtype;
-    local.attributes.emplace("dtype", std::string(normalized));
-
-    if (group.operation == "all_to_all" && backend == "hccl_a2a" && group.peer_rows) {
-        local.attributes.emplace("backend", backend);
-        local.attributes.emplace("observation_scope", std::string("rank_local"));
+    if (link) local.emplace("topology_link", *link);
+    local.emplace("group_size", size);
+    if (group.operation == "all_to_all" && backend == CollectiveBackend::HcclAllToAll && group.peer_rows) {
+        local.emplace("backend", std::string("hccl_a2a"));
+        local.emplace("observation_scope", std::string("rank_local"));
         double total = 0, send = 0, receive = 0, own = 0;
         for (std::size_t peer = 0; peer < group.members.size(); ++peer) {
             const auto sent = static_cast<double>(group.peer_rows->send[peer]);
@@ -210,26 +307,30 @@ std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size
                               local);
     }
 
-    if (backend != "sglang.srt.distributed.device_communicators.npu_communicator.NpuCommunicator") return {};
-    const auto width = std::ranges::find(kDtypeBytes, normalized, &std::pair<std::string_view, int>::first);
-    if (width == std::ranges::end(kDtypeBytes)) return {};
+    if (backend != CollectiveBackend::Hccl) return {};
     for (std::size_t i = 0; i < std::size(kPrimitives); ++i) {
         const auto & spec = kPrimitives[i];
         if (spec.byte_source != "input" || spec.operation != group.operation) continue;
-        const auto primitive = static_cast<PrimitiveId>(i);
-        std::int64_t bytes = width->second;
-        for (const auto extent : operand->shape) {
-            if (__builtin_mul_overflow(bytes, extent, &bytes)) throw std::overflow_error("collective operand byte count exceeds the supported range");
-        }
-        if (spec.divide_by_group) bytes /= static_cast<std::int64_t>(group.members.size());
-        return primitive_work(primitive,
+        const auto bytes = payload_bytes(*operand, dtype, spec.divide_by_group ? size : 1);
+        if (!bytes) return {};
+        return primitive_work(static_cast<PrimitiveId>(i),
                               context,
                               {
-                                  { std::string(spec.regime_axis), static_cast<double>(bytes) }
+                                  { std::string(spec.regime_axis), *bytes }
         },
                               local);
     }
     return {};
 }
+} // namespace
 
+std::optional<WorkDescriptor> describe_work(const CoarseGraph & graph, std::size_t work_index, const DomainContext & context) {
+    const auto & work = graph.work[work_index];
+    const auto & scope = graph.scopes[work.scope];
+    if (!work.primitives.empty()) return describe_declared_primitives(work, scope, context);
+    if (!context.attributes.contains("hardware")) return {};
+    if (work.kind == WorkKind::Transfer && work.copy) return describe_copy(work, scope, context);
+    if ((work.kind == WorkKind::Collective || work.kind == WorkKind::Communication) && scope.communication) return describe_communication(work, scope, context);
+    return {};
+}
 } // namespace prologue

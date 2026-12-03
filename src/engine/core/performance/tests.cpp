@@ -91,6 +91,7 @@ void serial_composition() {
         { std::string("test"), std::string("bf16"), std::string("a") },
         {}
     };
+
     const PrimitiveStep beta{
         PrimitiveId::Swiglu,
         { std::string("test"), std::string("bf16"), std::string("b") },
@@ -155,7 +156,12 @@ void external_work_kind() {
     CostLibrary::Domain domain;
     domain.external.emplace(CostLibrary::Domain::ExternalSite{ CanonicalJson{ "local_copy" }, WorkKind::Transfer }, 0);
     domain.models.emplace(CostLibrary::Domain::Site{ 0, 0, "", {} }, ModelRef{ 0 });
-    const CostLibrary library({}, { { { PrimitiveId::ConfigResidual, {} }, ConstantModel{ 12, {} } } }, {}, { { "test", domain } });
+    const CostLibrary library(
+        {
+    },
+        { { { PrimitiveId::ConfigResidual, {} }, ConstantModel{ 12, {} } } },
+        {},
+        { { "test", domain } });
     const WorkCosts costs(library, "test", { "interval" });
     WorkFeatures features;
     features.transport = CanonicalJson{ "local_copy" };
@@ -181,7 +187,7 @@ void physical_geometry() {
     });
     auto & scope = graph.scopes.emplace_back();
     scope.info.bindings = read_scope_bindings(Json{
-        { "local_implementation", { { "backend", "sglang.srt.distributed.device_communicators.npu_communicator.NpuCommunicator" } } }
+        { "local_implementation", { { "backend", "hccl" } } }
     });
     scope.info.work = read_scope_work(Json::object());
     scope.ports.push_back({
@@ -200,6 +206,7 @@ void physical_geometry() {
     DomainContext context;
     context.attributes.emplace("hardware", std::string("test"));
     context.topology_links.emplace(group.members, "cross_numa");
+
     auto descriptor = describe_work(graph, 0, context);
     require(descriptor->steps[0].features.at("input_shard_bytes") == 64 * mib, "TP8 64 MiB input shard makes 512 MiB output");
     group.operation = "reduce_scatter";
@@ -230,6 +237,85 @@ void physical_geometry() {
     require(descriptor->steps[0].features.at("payload_bytes") == 64 * mib, "D2D uses one payload");
     const auto recorded = feature_document(WorkFeatures(*copy, scope, graph.resources.front()));
     require(recorded["axes"]["transfer.bytes"].is_number_integer(), "copy acquisition retains integral payload bytes");
+}
+
+void declared_primitives() {
+    CoarseGraph graph;
+    auto & scope = graph.scopes.emplace_back();
+    scope.info.parameters = {
+        { "width", 8 }
+    };
+    scope.info.work = read_scope_work(Json::parse(R"({
+        "phase":"decode","members":[{"id":"first","context_tokens":5,"new_tokens":2},{"id":"second","context_tokens":9,"new_tokens":1}]
+    })"));
+    auto & work = graph.work.emplace_back(GraphWork{ 0, 0, WorkKind::Device, 0, 1 });
+    DomainContext context;
+    for (std::size_t i = 0; i < kPrimitiveIdNames.size(); ++i) {
+        auto & step = work.primitives.emplace_back(PrimitiveStepSpec{ *parse_primitive_id(kPrimitiveIdNames[i]) });
+        for (auto key : kPrimitives[i].partition_keys)
+            if (key != "phase") context.attributes.emplace(key, std::string(key));
+        step.features.emplace("width", Expression("width"));
+    }
+
+    auto & attention = work.primitives[static_cast<std::size_t>(PrimitiveId::PagedAttention)];
+    attention.features.emplace("attention_pairs", Expression("batch.attention_pairs"));
+    attention.features.emplace("query_tokens", Expression("batch.query_tokens"));
+    attention.features.emplace("max_context_tokens", Expression("batch.max_context_tokens"));
+    work.primitives.front().partition.emplace("hardware", std::string("explicit"));
+
+    const auto descriptor = describe_work(graph, 0, context).value();
+    require(descriptor.steps.size() == 18, "all catalog primitives retain their serial order");
+    require(std::get<std::string>(descriptor.steps.front().partition.front()) == "explicit", "declared partition has priority");
+    const auto & step = descriptor.steps[static_cast<std::size_t>(PrimitiveId::PagedAttention)];
+    require(step.features.at("attention_pairs") == 23 && step.features.at("query_tokens") == 3 && step.features.at("max_context_tokens") == 9,
+            "attention geometry comes from the admitted batch");
+    require(std::ranges::find(step.partition, PartitionValue(std::string("decode"))) != step.partition.end(), "batch phase supplies the partition");
+    context.attributes.erase("dtype");
+    require(!describe_work(graph, 0, context), "missing partition yields no declared estimate");
+}
+
+void native_p2p() {
+    CoarseGraph graph;
+    auto & scope = graph.scopes.emplace_back();
+    scope.info.bindings = read_scope_bindings(Json{
+        { "local_implementation", { { "backend", "p2p" } } }
+    });
+    auto & group = scope.communication.emplace();
+    group.members = { 5, 3 };
+    group.operation = "send";
+    auto & port = scope.ports.emplace_back(GraphPort{
+        "payload",
+        Direction::Input,
+        PortUse::Data,
+        Relation::Data,
+        0,
+        TensorObservation{ "x", "x", 0, "torch.bfloat16", { 8, 4 }, {} }
+    });
+
+    auto & work = graph.work.emplace_back(GraphWork{ 0, 0, WorkKind::Communication, 0, 1 });
+    DomainContext context{
+        { { "hardware", std::string("test") }, { "link_class", std::string("fallback") } },
+        { { { 3, 5 }, "direct" } }
+    };
+    auto step = describe_work(graph, 0, context)->steps.front();
+    require(step.primitive == PrimitiveId::P2pTransfer && step.features.at("payload_bytes") == 64, "send charges one normalized payload");
+    require(step.partition == ScopePartition{ std::string("test"), std::string("direct"), std::string("bfloat16") }, "sorted members select topology");
+
+    port.direction = Direction::Output;
+    group.operation = "recv";
+    work.kind = WorkKind::Collective;
+    context.topology_links.clear();
+    step = describe_work(graph, 0, context)->steps.front();
+    require(step.features.at("payload_bytes") == 64 && std::get<std::string>(step.partition[1]) == "fallback", "receive reads its output and fallback link");
+
+    port.tensor->shape = { std::numeric_limits<std::int64_t>::max(), 4 };
+    try {
+        static_cast<void>(describe_work(graph, 0, context));
+    }
+    catch (const std::overflow_error &) {
+        return;
+    }
+    throw std::runtime_error("oversized P2P payload accepted");
 }
 
 void external_and_numeric_input() {
@@ -267,7 +353,6 @@ void external_and_numeric_input() {
     }
     throw std::runtime_error("external point accepted contradictory transport");
 }
-
 } // namespace
 
 int main() {
@@ -277,6 +362,8 @@ int main() {
         collect_descriptor_gaps();
         external_work_kind();
         physical_geometry();
+        declared_primitives();
+        native_p2p();
         external_and_numeric_input();
     }
     catch (const std::exception & error) {

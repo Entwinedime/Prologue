@@ -138,11 +138,9 @@ private:
     ExtrapolationPolicy policy_;
     ModelEvaluation result_;
 };
-
 } // namespace
 
 std::expected<ModelEvaluation, ModelGap> evaluate_model(const ServiceModel & model, const FeatureVector & features, ExtrapolationPolicy policy) {
     return Evaluation(features, policy).run(model);
 }
-
 } // namespace prologue

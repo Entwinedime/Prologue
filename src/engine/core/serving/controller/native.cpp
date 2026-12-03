@@ -1,7 +1,6 @@
 #include "core/serving/controller/native.hpp"
 #include "core/contracts/serving.hpp"
 
-
 #include <algorithm>
 #include <map>
 #include <set>
@@ -15,12 +14,11 @@
 namespace prologue {
 
 NativeController::NativeController(std::vector<Request> requests, std::span<const NativeInstance> instances, ControlPeer & peer, CanonicalJson prefixes,
-                                   Timeline & timeline, ServiceTimes & times, ResourceObserver * observer, ControlObserver * control_observer)
+                                   Timeline & timeline, ServiceTimes & times, ControlObserver * control_observer)
     : requests_(std::move(requests)),
       peer_(peer),
       timeline_(timeline),
       times_(times),
-      observer_(observer),
       control_observer_(control_observer),
       cpu_(timeline, times, control_observer) {
     PeerConfigure configuration{ {}, requests_, std::move(prefixes), control_observer_ != nullptr };
@@ -37,14 +35,9 @@ NativeController::NativeController(std::vector<Request> requests, std::span<cons
             groups_.emplace(participant.group, Participant{ participant.resources, participant.graphs, participant.dependencies });
             completed_.try_emplace(participant.group);
             instances_.emplace(participant.group, instance.id);
-            cpu_.add_actor(participant.group, { instance.id, participant.control });
+            cpu_.add_actor(participant.group, participant.control);
             bindings.groups.emplace_back(participant.group, participant.rank);
         }
-    }
-    if (auto * observed = times_.conditions()) {
-        std::vector<std::string> names;
-        for (const auto & [name, _] : groups_) names.push_back(name);
-        observed->bind(names);
     }
 
     if (control_observer_) control_observer_->initialized(configuration_record(configuration), requests_record(requests_), control_clock_epoch_ns);
@@ -110,7 +103,6 @@ PeerMessage NativeController::receive_call() {
     auto message = peer_.receive();
     if (const auto * failure = std::get_if<PeerFailure>(&message)) throw std::runtime_error(failure->error);
     if (const auto * call = std::get_if<PeerCall>(&message)) peer_waiting_ = call->waiting;
-    if (std::holds_alternative<PeerResetDone>(message)) throw std::invalid_argument("unexpected native reset acknowledgement");
     return message;
 }
 
@@ -162,7 +154,6 @@ std::expected<std::optional<ServingAction>, ServingGap> NativeController::plan(s
             auto action = handle_message(std::move(*call), now_ns);
             if (!action || *action) return action;
         }
-        else throw std::invalid_argument("unexpected native ready frame during serving");
     }
     return std::nullopt;
 }
@@ -266,16 +257,11 @@ void NativeController::receive_input(std::size_t identity, const std::string & n
     }
 }
 
-void NativeController::declare_notification(std::size_t identity, const std::string & name, const DeclareNotice & message) {
-    const auto & input = inputs_.at(instances_.at(name));
+void NativeController::declare_notification(std::size_t identity, const DeclareNotice & message) {
     const auto request = message.request;
-    if (!input.delivery.delivered().contains(request)) throw std::invalid_argument("notification owner was not delivered to this instance");
-    if (std::ranges::all_of(completed_, [&](const auto & entry) { return entry.second.contains(request); }))
-        throw std::invalid_argument("notification belongs to an already completed request");
 
     const auto event = notification_event(message.key, request);
     auto & notice = notices_.at(event);
-    if (notice.call) throw std::invalid_argument("notification declared twice: " + message.key.name);
     std::set<std::size_t> prerequisites;
     for (const auto & dependency : message.after) prerequisites.insert(notification_event(dependency, request));
     notice.call = identity;
@@ -287,108 +273,108 @@ void NativeController::declare_notification(std::size_t identity, const std::str
 std::expected<std::optional<ServingAction>, ServingGap> NativeController::handle_message(PeerCall call, std::int64_t now_ns) {
     const auto & name = call.group;
     const auto identity = call.id;
-    return std::visit(
-        [&](auto & message) -> std::expected<std::optional<ServingAction>, ServingGap> {
-            using T = std::decay_t<decltype(message)>;
-            if constexpr (std::is_same_v<T, CpuCall>) {
-                auto result = cpu_call(identity, name, message);
-                if (!result) return std::unexpected(ServingGap(std::move(result.error())));
-            }
-            else if constexpr (std::is_same_v<T, ReadInput>) { receive_input(identity, name, message, now_ns); }
-            else if constexpr (std::is_same_v<T, WakeActors>) {
-                for (const auto & group : message.groups) inputs_.at(instances_.at(group)).woken = true;
-            }
-            else if constexpr (std::is_same_v<T, DeclareNotice>) { declare_notification(identity, name, message); }
-            else if constexpr (std::is_same_v<T, ActionValues>) {
-                if (!control_observer_ || !timeline_.completed(message.boundary))
-                    throw std::invalid_argument("value observation requires a completed boundary");
-                control_observer_->observed_values(name, message.boundary, message.values, now_ns);
-                reply(identity, {});
-            }
-            else if constexpr (std::is_same_v<T, ReadResult>) {
-                const auto boundary = read_boundary(name, message.boundary);
-                if (control_observer_) control_observer_->queried(name, boundary, message.result, message.clocks, now_ns);
-                pending_reads_.at(name).reply = identity;
-                release_reads();
-            }
-            else if constexpr (std::is_same_v<T, CheckCompletion>) {
-                const auto boundary = read_boundary(name, message.boundary);
-                const auto producer = completion_event(message.signal);
-                if (!producer) throw std::invalid_argument("native completion reference has no live producer: " + message.signal);
-                const auto event = *producer;
-                const bool completed = timeline_.completed(event);
-                if (completed) {
-                    timeline_.observe(event, boundary);
-                    groups_.at(name).dependencies.observe_completion(event);
-                }
-                else observed_[event].insert(instances_.at(name));
-                if (control_observer_) control_observer_->completion_read(name, boundary, message.signal, event, completed, now_ns);
-                reply(identity, completed);
-            }
-            else if constexpr (std::is_same_v<T, ObserveCompletion>) {
-                const auto boundary = read_boundary(name, message.boundary);
-                timeline_.observe(message.event, boundary);
-                groups_.at(name).dependencies.observe_completion(message.event);
-                reply(identity, {});
-            }
-            else if constexpr (std::is_same_v<T, DescribeAction>) {
-                auto layouts = groups_.at(name).graphs.outputs(message.action, message.condition, message.parameters);
-                if (!layouts) return std::unexpected(ServingGap(std::move(layouts.error())));
-                reply(identity, std::move(*layouts));
-            }
-            else if constexpr (std::is_same_v<T, ActorStopped>) {
-                if (completed_.at(name).size() != requests_.size()) throw std::invalid_argument("native participant stopped with unfinished requests");
-                stopped_.insert(name);
-            }
-            else if constexpr (std::is_same_v<T, ActorIdle>) { reach_idle(name, identity, message.waiting); }
-            else if constexpr (std::is_same_v<T, ServingAction>) {
-                if (pending_reads_.contains(name)) throw std::invalid_argument("native action precedes its read result: " + name);
-                idle_.erase(name);
-                message.task.sequence = next_action_++;
-                running_calls_.emplace(message.task, identity);
-                return std::optional(std::move(message));
-            }
-            else if constexpr (std::is_same_v<T, RequestClock>) { reply(identity, timeline_.now_ns()); }
-            else if constexpr (std::is_same_v<T, NativeProtocol>) {
-                if (control_observer_) control_observer_->native_protocol(name, message.record, timeline_.now_ns());
-                reply(identity, {});
-            }
-            else if constexpr (std::is_same_v<T, ResourceCall>) { reply(identity, resource_call(name, message)); }
-            return std::nullopt;
-        },
-        call.payload);
+    using Plan = std::expected<std::optional<ServingAction>, ServingGap>;
+    return std::visit(Overloaded{
+                          [&](CpuCall & message) -> Plan {
+                              auto result = cpu_call(identity, name, message);
+                              if (!result) return std::unexpected(ServingGap(std::move(result.error())));
+                              return std::nullopt;
+                          },
+                          [&](ReadInput & message) -> Plan {
+                              receive_input(identity, name, message, now_ns);
+                              return std::nullopt;
+                          },
+                          [&](WakeActors & message) -> Plan {
+                              for (const auto & group : message.groups) inputs_.at(instances_.at(group)).woken = true;
+                              return std::nullopt;
+                          },
+                          [&](DeclareNotice & message) -> Plan {
+                              declare_notification(identity, message);
+                              return std::nullopt;
+                          },
+                          [&](ActionValues & message) -> Plan {
+                              control_observer_->observed_values(name, message.boundary, message.values, now_ns);
+                              reply(identity, {});
+                              return std::nullopt;
+                          },
+
+                          [&](ReadResult & message) -> Plan {
+                              const auto boundary = pending_reads_.at(name).boundary;
+                              if (control_observer_) control_observer_->queried(name, boundary, message.result, message.clocks, now_ns);
+                              pending_reads_.at(name).reply = identity;
+                              release_reads();
+                              return std::nullopt;
+                          },
+                          [&](CheckCompletion & message) -> Plan {
+                              const auto boundary = pending_reads_.at(name).boundary;
+                              const auto producer = completion_event(message.signal);
+                              if (!producer) throw std::invalid_argument("native completion reference has no live producer: " + message.signal);
+                              const auto event = *producer;
+                              const bool completed = timeline_.completed(event);
+                              if (completed) {
+                                  timeline_.observe(event, boundary);
+                                  groups_.at(name).dependencies.observe_completion(event);
+                              }
+                              else observed_[event].insert(instances_.at(name));
+                              reply(identity, completed);
+                              return std::nullopt;
+                          },
+                          [&](ObserveCompletion & message) -> Plan {
+                              const auto boundary = pending_reads_.at(name).boundary;
+                              timeline_.observe(message.event, boundary);
+                              groups_.at(name).dependencies.observe_completion(message.event);
+                              reply(identity, {});
+                              return std::nullopt;
+                          },
+
+                          [&](DescribeAction & message) -> Plan {
+                              auto layouts = groups_.at(name).graphs.outputs(message.action, message.condition, message.parameters);
+                              if (!layouts) return std::unexpected(ServingGap(std::move(layouts.error())));
+                              reply(identity, std::move(*layouts));
+                              return std::nullopt;
+                          },
+                          [&](const ActorStopped &) -> Plan {
+                              stopped_.insert(name);
+                              return std::nullopt;
+                          },
+                          [&](ActorIdle & message) -> Plan {
+                              reach_idle(name, identity, message.waiting);
+                              return std::nullopt;
+                          },
+                          [&](ServingAction & message) -> Plan {
+                              idle_.erase(name);
+                              message.task.sequence = next_action_++;
+                              running_calls_.emplace(message.task, identity);
+                              return std::optional(std::move(message));
+                          },
+                          [&](const RequestClock &) -> Plan {
+                              reply(identity, timeline_.now_ns());
+                              return std::nullopt;
+                          },
+
+                          [&](NativeProtocol & message) -> Plan {
+                              if (control_observer_) control_observer_->native_protocol(name, message.record, timeline_.now_ns());
+                              reply(identity, {});
+                              return std::nullopt;
+                          },
+                          [&](ResourceCall & message) -> Plan {
+                              reply(identity, resource_call(name, message));
+                              return std::nullopt;
+                          },
+                      },
+                      call.payload);
 }
 
 ResourceReply NativeController::resource_call(const std::string & group, const ResourceCall & message) {
     auto & participant = groups_.at(group);
     auto & input = inputs_.at(instances_.at(group));
-    const auto delivered = [&](std::size_t id) {
-        if (!input.delivery.delivered().contains(id)) throw std::invalid_argument("resource request was not delivered to this instance");
-    };
-    std::visit(
-        [&](const auto & request) {
-            using T = std::decay_t<decltype(request)>;
-            if constexpr (std::is_same_v<T, BindSlot> || std::is_same_v<T, BindPrefix> || std::is_same_v<T, ReleaseRequest>) delivered(request.request);
-            else if constexpr (std::is_same_v<T, AllocateSlots>) {
-                for (const auto & demand : request.demands) delivered(demand.request);
-            }
-        },
-        message.request);
     auto result = participant.resources.apply(message.request);
 
     // Another participant may write this pool before its owner's next action; do not defer invalidation to that action.
     const auto changes = participant.resources.take_changes();
     participant.dependencies.invalidate(changes, timeline_);
     if (changes.capacity_increased) input.woken = true;
-    if (observer_) observer_->applied(group, message.record, resource_record(result), changes, timeline_.now_ns());
     return result;
-}
-
-std::size_t NativeController::read_boundary(const std::string & group, std::size_t boundary) const {
-    const auto & read = pending_reads_.at(group);
-    if (boundary != read.boundary || timeline_.now_ns() != read.time_ns)
-        throw std::invalid_argument("nonblocking native read left its actual return boundary: " + group);
-    return read.boundary;
 }
 
 std::optional<std::size_t> NativeController::completion_event(const std::string & signal) const {
@@ -437,12 +423,8 @@ std::expected<void, ExternalGapInfo> NativeController::resolve_notifications() {
 }
 
 std::size_t NativeController::notification_event(const NotificationKey & identity, std::size_t request) {
-    if (!groups_.contains(identity.group)) throw std::invalid_argument("notification refers to an unknown participant");
     const auto found = notification_ids_.find(identity);
-    if (found != notification_ids_.end()) {
-        if (notices_.at(found->second).request != request) throw std::invalid_argument("notification changes its request owner");
-        return found->second;
-    }
+    if (found != notification_ids_.end()) { return found->second; }
 
     // Receivers may declare their dependencies before the asynchronous producers have submitted work.
     const auto event = timeline_.defer();
@@ -459,7 +441,6 @@ void NativeController::release_notifications(std::size_t request) {
     std::erase_if(notices_, [&](const auto & entry) {
         const auto & [event, notice] = entry;
         if (notice.request != request) return false;
-        if (!timeline_.completed(event)) throw std::invalid_argument("native request completed with a pending notification");
         notification_ids_.erase(notice.identity);
         return true;
     });
@@ -484,7 +465,6 @@ bool NativeController::notify(std::size_t event) {
     const auto notification = notices_.find(event);
     if (notification != notices_.end()) {
         const auto & notice = notification->second;
-        if (control_observer_) control_observer_->notification_ready(notification_record(notice.identity), event, notice.prerequisites, timeline_.now_ns());
         reply(*notice.call, NoticeEvent{ event });
         released = true;
     }
@@ -521,11 +501,10 @@ void NativeController::finish(const ServingAction & action, std::size_t returned
     auto & input = inputs_.at(instances_.at(action.task.group));
     for (const auto & output : action.outputs) {
         const auto request = output.request;
-        if (!input.delivery.delivered().contains(request)) throw std::invalid_argument("native action published an undelivered request");
 
         // Publishing a final token can precede native resource cleanup and the result call's return.
         if (!output.emits_output && output.finished) {
-            if (!completed.insert(request).second) throw std::invalid_argument("native action completed a request twice");
+            completed.insert(request);
             input.woken = true;
             release_notifications(request);
         }
@@ -537,7 +516,7 @@ void NativeController::finish(const ServingAction & action, std::size_t returned
     // Identity is available at CPU return; actual data readiness remains in the execution graph.
     ActionReturned returned{ completed_ns, values, {}, {} };
     if (action.name == "query") {
-        pending_reads_.emplace(action.task.group, PendingRead{ returned_event, completed_ns, caller_returned_event, {} });
+        pending_reads_.emplace(action.task.group, PendingRead{ returned_event, caller_returned_event, {} });
         returned.read_boundary = returned_event;
     }
     if (control_observer_) returned.observation = returned_event;
@@ -567,4 +546,32 @@ std::size_t NativeController::request_count() const { return requests_.size(); }
 const Request & NativeController::request(std::size_t identity) const { return requests_.at(identity); }
 CpuProtocolSummary NativeController::cpu_summary() const { return cpu_.summary(); }
 
+RequestDelivery::RequestDelivery(std::span<const Request> requests, std::optional<std::vector<IngressRound>> ingress) : observed_(ingress.has_value()) {
+    if (ingress) rounds_ = std::move(*ingress);
+    else {
+        for (std::size_t index = 0; index < requests.size(); ++index) rounds_.push_back({ requests[index].arrival_ns, { index } });
+    }
+}
+
+std::optional<std::int64_t> RequestDelivery::next_ns() const { return next_ == rounds_.size() ? std::nullopt : std::optional{ rounds_[next_].time_ns }; }
+
+bool RequestDelivery::ready(std::int64_t now_ns) const {
+    const auto next = next_ns();
+    return next && *next <= now_ns;
+}
+
+std::vector<std::size_t> RequestDelivery::take(std::int64_t now_ns) {
+    std::vector<std::size_t> result;
+    while (ready(now_ns)) {
+        const auto & requests = rounds_[next_++].requests;
+        result.insert(result.end(), requests.begin(), requests.end());
+        delivered_.insert(requests.begin(), requests.end());
+
+        // Declared arrivals accumulate while busy; an observed poll retains its actual receive cohort.
+        if (observed_) break;
+    }
+    return result;
+}
+
+const std::set<std::size_t> & RequestDelivery::delivered() const { return delivered_; }
 } // namespace prologue

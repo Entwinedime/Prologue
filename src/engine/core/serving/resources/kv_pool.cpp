@@ -5,7 +5,6 @@
 #include <stdexcept>
 #include <utility>
 
-
 namespace prologue {
 
 KvPool::KvPool(std::size_t request_count, const ServingSettings & settings)
@@ -30,8 +29,6 @@ PrefixIndex & KvPool::prefixes() { return prefixes_; }
 const PrefixIndex & KvPool::prefixes() const { return prefixes_; }
 
 void KvPool::declare_resources(std::size_t slots, PageReuse reuse) {
-    if (slots < static_cast<std::size_t>(request_capacity_) || reuse_)
-        throw std::invalid_argument("resources must be declared once and cover running requests");
     free_slots_.resize(slots);
     capacity_.slots = slots;
     std::iota(free_slots_.begin(), free_slots_.end(), std::size_t{ 0 });
@@ -42,14 +39,9 @@ void KvPool::bind_prefix(std::size_t request, std::size_t node, std::int64_t tok
     auto & resident = residences_.at(request);
     auto pages = prefixes_.binding(node);
     const auto cached_tokens = static_cast<std::int64_t>(pages.size()) * page_size_;
-    if (tokens < cached_tokens || (resident.allocated_tokens != 0 && tokens != resident.allocated_tokens))
-        throw std::invalid_argument("prefix binding differs from the live request extent");
 
     // A partial tail belongs to the request; only whole cached pages replace its existing bindings.
-    if (tokens > cached_tokens) {
-        if (tokens > resident.allocated_tokens) throw std::invalid_argument("prefix binding has no allocated tail");
-        pages.insert(pages.end(), resident.pages.begin() + static_cast<std::ptrdiff_t>(pages.size()), resident.pages.end());
-    }
+    if (tokens > cached_tokens) { pages.insert(pages.end(), resident.pages.begin() + static_cast<std::ptrdiff_t>(pages.size()), resident.pages.end()); }
     resident.pages = std::move(pages);
     resident.allocated_tokens = tokens;
 }
@@ -82,11 +74,9 @@ KvAllocation KvPool::plan(std::span<const KvDemand> demands) const {
 
         // Check the complete demand before selecting identities or changing either free list.
         std::int64_t end;
-        if (tokens < 0 || __builtin_add_overflow(resident.allocated_tokens, tokens, &end))
-            throw std::invalid_argument("invalid KV allocation token extent");
+        if (tokens < 0 || __builtin_add_overflow(resident.allocated_tokens, tokens, &end)) throw std::invalid_argument("invalid KV allocation token extent");
         const auto pages = pages_for(end) - static_cast<std::int64_t>(resident.pages.size());
-        if (pages < 0) throw std::invalid_argument("KV allocation cannot shrink resident pages");
-        if (pages > static_cast<std::int64_t>(free_pages_.size()) - allocation.allocated_pages)
+        if (pages < 0 || pages > static_cast<std::int64_t>(free_pages_.size()) - allocation.allocated_pages)
             throw std::invalid_argument("allocation exceeds available KV pages");
         member.new_pages.resize(static_cast<std::size_t>(pages));
         allocation.allocated_pages += pages;
@@ -97,7 +87,6 @@ KvAllocation KvPool::plan(std::span<const KvDemand> demands) const {
 
 std::vector<KvPageRange> KvPool::ranges(std::size_t request, std::int64_t begin, std::int64_t end) const {
     const auto & resident = residence(request);
-    if (begin < 0 || end < begin || end > resident.allocated_tokens) throw std::invalid_argument("KV access is outside the request's allocated token range");
 
     // Prefix bindings already share physical pages; preserve sub-page boundaries instead of widening the access.
     std::vector<KvPageRange> result;
@@ -152,5 +141,4 @@ bool KvPool::return_pages(std::span<const std::size_t> pages) {
     if (!deferred) ordered_pages_ += static_cast<std::int64_t>(pages.size());
     return destination_empty;
 }
-
 } // namespace prologue

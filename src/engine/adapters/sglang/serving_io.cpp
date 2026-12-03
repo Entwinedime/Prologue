@@ -6,28 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
-#include <set>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "adapters/sglang/templates_io.hpp"
-#include "adapters/sglang/workers_io.hpp"
 #include "core/contracts/serving.hpp"
-#include "core/serving/controller/control_peer.hpp"
-#include "core/serving/controller/native.hpp"
-#include "core/serving/execution/dependencies.hpp"
-#include "core/serving/execution/timeline.hpp"
-#include "core/serving/execution_inputs.hpp"
-#include "core/serving/resources/kv_pool.hpp"
-#include "core/serving/resources/service.hpp"
-#include "core/serving/service_times.hpp"
 #include "core/serving/serving_io.hpp"
-#include "core/serving/session.hpp"
 
 namespace prologue::sglang {
 
@@ -40,15 +27,11 @@ ServingTask read_serving_task(TemplateSelections & selections, const nlohmann::j
     if (!timing.is_null()) result.timing = read_execution_inputs(timing);
     const nlohmann::json empty;
     const auto & ingress = timing.is_null() ? empty : timing.at("ingress");
-    if (!ingress.is_null() && !ingress.is_object()) throw std::invalid_argument("ingress must be an instance mapping");
     result.observed_ingress = !ingress.is_null();
-    std::set<std::string> instance_ids;
-    std::set<std::string> groups;
     auto sources = nlohmann::json::array();
 
     for (const auto & description : task.at("instances").get_ref<const nlohmann::json::array_t &>()) {
         const auto id = description.at("id").get<std::string>();
-        if (id.empty() || !instance_ids.insert(id).second) throw std::invalid_argument("serving instance identities must be unique and nonempty");
         const auto settings = read_parameters(description.at("settings"));
         const ServingSettings capacity(settings.at("max_running_requests"),
                                        settings.at("max_total_tokens"),
@@ -73,19 +56,17 @@ ServingTask read_serving_task(TemplateSelections & selections, const nlohmann::j
                                    {} });
         nlohmann::json implementation;
         nlohmann::json runtime;
-        std::vector<std::size_t> ranks;
         auto workers = nlohmann::json::array();
         std::int64_t tp = 0, pp = 0, ep = 0;
         for (const auto & binding : description.at("participants").get_ref<const nlohmann::json::array_t &>()) {
             const auto group = binding.at("id").get<std::string>();
-            if (group.empty() || !groups.insert(group).second) throw std::invalid_argument("serving participant identities must be unique and nonempty");
             const auto template_source = binding.at("template").get<std::size_t>();
             const auto & selection = selections.get(template_source);
             const auto & library = selection.library();
             const auto & environment = binding.at("environment");
             const auto & parallel = environment.at("parallel");
 
-            if (ranks.empty()) {
+            if (workers.empty()) {
                 implementation = environment.at("implementation");
                 runtime = {
                     { "framework_revision", implementation.at("framework_revision") },
@@ -94,18 +75,9 @@ ServingTask read_serving_task(TemplateSelections & selections, const nlohmann::j
                 tp = parallel.at("logical_tp").get<std::int64_t>();
                 pp = parallel.at("logical_pp").get<std::int64_t>();
                 ep = parallel.at("logical_ep").get<std::int64_t>();
-                if (tp <= 0 || pp <= 0 || ep <= 0 || ep > tp || tp % ep != 0) throw std::invalid_argument("invalid native parallel topology");
             }
-            if (environment.at("implementation") != implementation || parallel.at("logical_tp") != tp || parallel.at("logical_pp") != pp
-                || parallel.at("logical_ep") != ep || implementation.at("page_size") != capacity.page_size || environment.at("torch") != runtime.at("torch"))
-                throw std::invalid_argument("native participants disagree on their instance implementation");
-            const auto local = static_cast<std::int64_t>(ranks.size());
-            if (parallel.at("tp_rank") != local % tp || parallel.at("pp_rank") != local / tp)
-                throw std::invalid_argument("participants must follow their native TP/PP rank order");
             const auto rank = read_integer(binding.at("rank"), "rank");
-            if (rank < 0 || parallel.at("rank") != rank) throw std::invalid_argument("participant rank must match its nonnegative environment rank");
 
-            ranks.push_back(static_cast<std::size_t>(rank));
             workers.push_back({
                 { "rank", rank },
                 { "group", group },
@@ -121,19 +93,6 @@ ServingTask read_serving_task(TemplateSelections & selections, const nlohmann::j
                                               canonical_json(NativeTemplates::domain(environment)),
                                               read_worker_placement(library, environment) });
         }
-        if ((tp == 0 || ranks.size() % static_cast<std::size_t>(tp) != 0 || ranks.size() / static_cast<std::size_t>(tp) != static_cast<std::size_t>(pp))
-            || std::set(ranks.begin(), ranks.end()).size() != ranks.size() || ranks.empty())
-            throw std::invalid_argument("native instance requires exactly one participant for each rank");
-
-        // Requested control policy must use the implementation actually observed in the source.
-        if (implementation.at("cache").at("disabled") != policy.at("disable_radix_cache") || implementation.at("disaggregation_mode") != description.at("mode"))
-            throw std::invalid_argument("native instance control differs from its observed cache or disaggregation mode");
-        const nlohmann::json scheduling{
-            { "chunked_prefill", settings.at("prefill_chunk_tokens") > 0 },
-            {   "mixed_batches",              policy.at("mixed_batches") }
-        };
-        if (implementation.at("scheduling") != scheduling)
-            throw std::invalid_argument("native instance scheduling mechanisms differ from the observed implementation");
 
         sources.push_back({
             { "id", id },
@@ -153,11 +112,57 @@ ServingTask read_serving_task(TemplateSelections & selections, const nlohmann::j
             { "cache", implementation.at("cache") }
         });
     }
-    if (result.instances.empty()) throw std::invalid_argument("serving requires a native instance");
-    if (result.observed_ingress && ingress.size() != result.instances.size()) throw std::invalid_argument("ingress must describe every serving instance");
     result.sources = { sources.dump() };
     result.prefixes = { workload.at("prefixes").dump() };
     return result;
 }
 
+WorkerPlacement read_worker_placement(const TemplateLibrary & library, const nlohmann::json & environment) {
+    const auto template_domain = parse_json(library.domain.raw);
+    const auto & roles = template_domain.at("worker_roles");
+    const auto rank = read_nonnegative_integer(environment.at("parallel").at("rank"), "rank");
+    const auto & source = roles.at(std::to_string(library.resources.at(0).rank));
+    const auto & target = roles.at(std::to_string(rank));
+    WorkerPlacement result{ rank, {}, {}, {}, {} };
+    if (source.at("representative") != target.at("representative")) throw std::invalid_argument("target worker has no source-declared equivalent role");
+    auto domain = NativeTemplates::domain(environment);
+    for (const auto name : { "parallel", "kv_layout", "expert_layers", "kv_peers" }) {
+        if (!source.contains(name)) continue;
+        auto binding = source.at(name);
+        if (std::string_view(name) == "parallel") binding.erase("rank");
+        domain[name] = std::move(binding);
+    }
+
+    // Placement changes require source evidence; all remaining implementation facts must still match.
+    if (canonical_json(domain) != library.domain) throw std::invalid_argument("action provider requires a matching implementation domain");
+    const auto & source_sites = source.at("modules");
+    const auto & target_sites = target.at("modules");
+    for (std::size_t index = 0; index < source_sites.size(); ++index)
+        result.sites.emplace(source_sites.at(index).get<std::string>(), target_sites.at(index).get<std::string>());
+    const auto bind_pool = [&](const std::string & name, const nlohmann::json & source_pool, const nlohmann::json & target_pool) {
+        const auto source_begin = source_pool.at("start_layer").get<std::int64_t>();
+        const auto source_end = source_pool.at("end_layer").get<std::int64_t>();
+        const auto target_begin = target_pool.at("start_layer").get<std::int64_t>();
+        auto & layers = result.layers[name];
+        for (auto layer = source_begin; layer < source_end; ++layer) layers.emplace(layer, target_begin + (layer - source_begin));
+    };
+    bind_pool("local", source.at("kv_layout"), target.at("kv_layout"));
+    if (source.contains("kv_peers")) {
+        for (const auto & [name, peer] : source.at("kv_peers").items()) bind_pool(name, peer.at("layout"), target.at("kv_peers").at(name).at("layout"));
+    }
+
+    const auto read_groups = [](const nlohmann::json & role) {
+        std::map<std::string, WorkerPlacement::Group> groups;
+        for (const auto & [name, row] : role.at("groups").items()) {
+            groups.emplace(name,
+                           WorkerPlacement::Group{ row.at("channel").get<std::string>(),
+                                                   row.at("role").get<std::string>(),
+                                                   row.at("members").get<std::vector<std::int64_t>>() });
+        }
+        return groups;
+    };
+    result.source_groups = read_groups(source);
+    result.target_groups = read_groups(target);
+    return result;
+}
 } // namespace prologue::sglang

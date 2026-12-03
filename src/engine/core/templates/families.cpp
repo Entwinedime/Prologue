@@ -1,6 +1,5 @@
 #include "core/templates/selection.hpp"
 
-
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -55,7 +54,6 @@ public:
         for (const auto & [site, callers] : sites_) {
             if (callers.size() > 1) share_observed_bodies(callers);
         }
-        library_.validate_replacement_schedules(replacements_);
         for (auto & family : index_.families_) {
             for (auto & candidate : family)
                 candidate.cost_spec = scope_cost_spec(*library_.definitions[candidate.definition], *candidate.guard, candidate.bindings->constants);
@@ -115,14 +113,9 @@ private:
                     || library_.local_contract(replacement, position) != contract)
                     throw std::invalid_argument("local implementation changes the recipient contract");
                 family.push_back({ &frame, implementation->definition, &implementation->guard });
-                if (implementation->definition != frame.definition) replacements_[&frame].insert(implementation->definition);
             }
         }
         index_.membership_.emplace(&frame, found->second);
-        for (const auto & branch : frame.alternatives) {
-            if (!caller || add(entry, branch.frame, space, caller, position) != found->second)
-                throw std::invalid_argument("measured branch changes its caller-visible bindings at " + frame.site);
-        }
         return found->second;
     }
 
@@ -169,7 +162,6 @@ private:
                     for (const auto & [body, variant] : alternatives) {
                         if (body == shared) continue;
                         index_.families_[family].push_back({ recipient, variant->definition, &variant->guard });
-                        if (variant->definition != recipient->definition) replacements_[recipient].insert(variant->definition);
                     }
                 }
             }
@@ -210,9 +202,7 @@ private:
     std::map<LocalContract, std::vector<const LocalImplementation *>> implementations_;
     std::map<std::tuple<std::string, CanonicalJson, std::string, Site, bool>, Callers> sites_;
     std::map<std::size_t, BindingContract> binding_contracts_;
-    std::map<const TemplateFrame *, std::set<std::size_t>> replacements_;
 };
 
 TemplateSelection::TemplateSelection(const TemplateLibrary & library) : library_(library) { FamilyIndex(*this).build(); }
-
 } // namespace prologue

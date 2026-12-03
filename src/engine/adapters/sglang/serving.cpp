@@ -11,24 +11,21 @@ namespace {
 
 struct Participant {
     Participant(const TemplateSelection & selection, CanonicalJson environment, WorkerPlacement placement, std::vector<Resource> execution_resources,
-                const std::string & group, const std::string & instance, const ServingSettings & capacity, std::span<const Request> requests,
-                ResourceObserver * observer)
+                const std::string & group, const std::string & instance, const ServingSettings & capacity, std::span<const Request> requests)
         : pool(requests.size(), capacity),
           resources(pool),
           graphs(selection, std::move(environment), std::move(placement), std::move(execution_resources), group, instance),
-          dependencies(pool, resources, requests, observer) {}
+          dependencies(pool, resources, requests) {}
 
     KvPool pool;
     ResourceService resources;
     NativeActionGraphs graphs;
     GraphDependencies dependencies;
 };
-
 } // namespace
 
 std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, ServingTask task, ServiceCosts & costs, ControlPeer & peer,
-                                              ExecutionObserver * execution_observer, ResourceObserver * resource_observer, ControlObserver * control_observer,
-                                              GapCollector * collector) {
+                                              ExecutionObserver * execution_observer, ControlObserver * control_observer, GapCollector * collector) {
     if (task.given && collector) throw std::invalid_argument("--collect-gaps cannot use given_work_ns");
     if (task.given.has_value() + task.timing.has_value() + costs.available() != 1) throw std::invalid_argument("expected exactly one serving timing source");
     std::optional<ExecutionInputs> inputs;
@@ -56,6 +53,7 @@ std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, S
                 local[index].identity = group + "/resource/" + std::to_string(index);
                 local[index].rank = worker.rank;
             }
+
             const auto is_control = [](const auto & resource) { return resource.kind == ResourceKind::Thread && resource.role == "control"; };
             if (std::ranges::count_if(local, is_control) != 1)
                 throw std::invalid_argument("native CPU services require one declared control thread per participant");
@@ -70,8 +68,7 @@ std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, S
                                                                              group,
                                                                              config.id,
                                                                              config.capacity,
-                                                                             task.requests,
-                                                                             resource_observer))
+                                                                             task.requests))
                                       .first->second;
             instance.participants.push_back(
                 { group, static_cast<std::size_t>(worker.rank), std::move(control), participant.resources, participant.graphs, participant.dependencies });
@@ -81,10 +78,9 @@ std::expected<ServedOutput, ServingGap> serve(TemplateSelections & selections, S
     }
     peer.send(PeerSource{ std::move(task.sources) });
     Timeline timeline(std::move(resources), execution_observer);
-    NativeController control(std::move(task.requests), instances, peer, std::move(task.prefixes), timeline, times, resource_observer, control_observer);
+    NativeController control(std::move(task.requests), instances, peer, std::move(task.prefixes), timeline, times, control_observer);
     auto result = ServingSession(control, timeline, times, std::move(execution)).run();
     if (!result) return std::unexpected(std::move(result.error()));
     return ServedOutput{ std::move(*result), times.finish(), control.cpu_summary(), task.observed_ingress };
 }
-
 } // namespace prologue::sglang
