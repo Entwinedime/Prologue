@@ -959,6 +959,49 @@ assert not {"torch", "torch_npu"} & sys.modules.keys()
             ],
         )
 
+    def test_load_profiler_config_resets_sdk_singleton_between_cuts(self) -> None:
+        import sys
+        import types
+
+        from prologue.integrations.platforms.ascend.runtime.export import load_profiler_config
+
+        class FakeSingleton:
+            def __init__(self, cls: type) -> None:
+                self._cls = cls
+                self._instance: dict[type, object] = {}
+
+            def __call__(self) -> object:
+                if self._cls not in self._instance:
+                    self._instance[self._cls] = self._cls()
+                return self._instance[self._cls]
+
+        @FakeSingleton
+        class FakeProfilerConfig:
+            def __init__(self) -> None:
+                self._is_load = False
+                self.loaded_path: str | None = None
+
+            def load_info(self, path: str) -> None:
+                if self._is_load:
+                    return
+                self.loaded_path = path
+                self._is_load = True
+
+        config_mod = types.ModuleType("torch_npu.profiler.analysis._profiler_config")
+        config_mod.ProfilerConfig = FakeProfilerConfig  # type: ignore[attr-defined]
+        stubs = {
+            "torch_npu": types.ModuleType("torch_npu"),
+            "torch_npu.profiler": types.ModuleType("torch_npu.profiler"),
+            "torch_npu.profiler.analysis": types.ModuleType("torch_npu.profiler.analysis"),
+            "torch_npu.profiler.analysis._profiler_config": config_mod,
+        }
+        with patch.dict(sys.modules, stubs):
+            first = load_profiler_config(Path("/tmp/cut-0"))
+            second = load_profiler_config(Path("/tmp/cut-1"))
+            self.assertIsNot(first, second)
+            self.assertEqual(first.loaded_path, "/tmp/cut-0")
+            self.assertEqual(second.loaded_path, "/tmp/cut-1")
+
 
 def roundtrip_facts(samples: dict[str, JsonObject]) -> JsonObject:
     environment = {

@@ -390,17 +390,24 @@ class LocalSchedulerBatch(LocalRule):
 
     @staticmethod
     def priming(
-        phase: str, members: list[JsonObject], separate: list[JsonObject], rows: list[JsonObject],
+        phase: str,
+        members: list[JsonObject],
+        separate: list[JsonObject],
+        rows: list[JsonObject],
+        max_prefill_tokens: int,
+        page_size: int,
     ) -> list[JsonObject]:
-        arrivals = defaultdict(list)
+        arrivals: dict[tuple[int, bool], list[str]] = defaultdict(list)
+        prompts: dict[str, int] = {}
         right = {member["id"] for member in separate}
         for member, row in zip(members, rows, strict=True):
+            prompt = sum(count for _, count in row["prompt"])
+            prompts[member["id"]] = prompt
             if phase in {"admission", "selection", "scheduler"}:
                 produced = member["generated_tokens"]
                 if phase == "admission" and (produced or member["committed_tokens"]):
                     raise EvidenceGap("unbound_batch_progress", required="cold_waiting_queue")
             else:
-                prompt = sum(count for _, count in row["prompt"])
                 produced = 0 if phase == "prefill" else member["context_tokens"] - prompt + 1
                 if (member["phase"] != phase or (phase == "decode" and (member["new_tokens"] != 1 or produced < 1))
                         or (phase == "prefill" and (member["context_tokens"], member["new_tokens"]) != (0, prompt))):
@@ -411,10 +418,28 @@ class LocalSchedulerBatch(LocalRule):
             if produced:
                 arrivals[produced, member["id"] in right].append(member["id"])
 
-        # Prefill advances only its entrants. Decode advances all active members in this non-mixed scheduler.
+        # Prefill advances only its entrants; decode advances all active members in this non-mixed scheduler.
+        # Split each cohort along PrefillAdder's single-step budget so prepare_cohort() always prefills in one step.
         cohorts = sorted(arrivals, key=lambda entry: (-entry[0], entry[1]))
-        return [{"admit": arrivals[current], "decode_steps": current[0] - following[0]}
-                for current, following in pairwise([*cohorts, (1, False)])]
+        plan: list[JsonObject] = []
+        for current, following in pairwise([*cohorts, (1, False)]):
+            sub_batches: list[list[str]] = []
+            batch: list[str] = []
+            remaining = max_prefill_tokens
+            for member_id in arrivals[current]:
+                batch.append(member_id)
+                remaining -= -(-prompts[member_id] // page_size) * page_size
+                if remaining <= 0:
+                    sub_batches.append(batch)
+                    batch = []
+                    remaining = max_prefill_tokens
+            if batch:
+                sub_batches.append(batch)
+
+            decode_steps = current[0] - following[0]
+            for index, admit in enumerate(sub_batches):
+                plan.append({"admit": admit, "decode_steps": decode_steps if index == len(sub_batches) - 1 else 0})
+        return plan
 
     @classmethod
     def cut_spec(cls, action: JsonObject, deployment: JsonObject) -> tuple[JsonObject, NativeConfiguration]:
@@ -425,13 +450,23 @@ class LocalSchedulerBatch(LocalRule):
         phase, members = cut
         configuration = NativeConfiguration(inputs["configuration"])
         values, rows = configuration.values, inputs["requests"]
+        stateful = bool(values["prefix_cache"] or values["prefill_chunk_tokens"] or values["mixed_batches"])
         replay = queues.get("replay") if queues is not None else None
-        if replay is None and (values["prefix_cache"] or values["prefill_chunk_tokens"] or values["mixed_batches"]):
+        if replay is None and stateful:
             raise EvidenceGap("requires_native_replay", required="scheduler_preparation_replay")
 
-        prefix = [] if replay is not None else cls.priming(phase, members, separate, rows)
+        prefix: list[JsonObject] = []
+        use_replay = replay is not None
+        if not stateful and (model or not use_replay):
+            try:
+                prefix = cls.priming(phase, members, separate, rows, values["max_prefill_tokens"], values["page_size"])
+                use_replay = False
+            except EvidenceGap:
+                if not use_replay:
+                    raise
+
         batch: JsonObject = {"cut": "model" if model else "host", "phase": phase, "requests": rows, "priming": prefix}
-        if replay is not None:
+        if use_replay:
             batch["replay"] = {**replay, "prior_requests": inputs["prior_requests"]}
         if phase == "scheduler":
             batch["waiting"] = [m["id"] for m in queues["waiting"]]

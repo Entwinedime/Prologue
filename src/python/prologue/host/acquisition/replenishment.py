@@ -16,7 +16,13 @@ from prologue.host.libraries.increment import LocalLibraryIncrement, ResidualMea
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.libraries.store import LibraryStore
 from prologue.host.performance.catalog import load_catalog
-from prologue.host.performance.requirements import CostRequirements, MeasuredWork, WorkPoint, plan_tiered_gaps
+from prologue.host.performance.requirements import (
+    CostRequirements,
+    MeasuredWork,
+    WorkPoint,
+    plan_tiered_gaps,
+    select_residual_frontier,
+)
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
 from prologue.host.runtime.limits import AllowanceExhausted
 
@@ -284,7 +290,7 @@ class Replenishment:
 
                 query_id = content_id(query)
                 answers[query_id] = detail
-                if receipt["status"] not in {"allowance_exhausted", "qualified", "incomplete"}:
+                if detail["status"] not in {"allowance_exhausted", "qualified"}:
                     self.failed[query_id] = detail
 
             self._prune_covered(work_points, release, published, answers)
@@ -357,10 +363,26 @@ class Replenishment:
                 return current
 
         residuals = {content_id(gap.query): gap.query for gap in plan.residuals}
-        if residuals:
-            current, concurrent = self.residual_wave(residuals, current, answers)
+        while residuals:
+            frontier, deferred = select_residual_frontier(residuals, answers)
+            if not frontier:
+                break
+
+            before = current.identity
+            current, concurrent = self.residual_wave(frontier, current, answers)
             if concurrent:
                 return current
+            if current.identity != before:
+                break
+
+            exhausted = next(
+                (answers[key] for key in frontier if answers[key]["status"] == "allowance_exhausted"),
+                None,
+            )
+            if exhausted is not None:
+                for key in deferred:
+                    answers.setdefault(key, exhausted)
+                break
 
         latest = self.store.open()
         if latest.identity != release.identity:

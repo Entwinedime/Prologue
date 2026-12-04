@@ -27,7 +27,7 @@ from prologue.host.libraries.store import LibraryStore
 from prologue.host.performance import CostRequirements, ShareTier, load_catalog, merge_fitted_costs, plan_tiered_gaps
 from prologue.host.performance.catalog import service_ns
 from prologue.host.performance.fitting import cost_asset
-from prologue.host.performance.requirements import unpack_gap_report
+from prologue.host.performance.requirements import select_residual_frontier, unpack_gap_report
 from prologue.host.performance.solver import fit_service, measurements, predict
 from prologue.host.workflow.exploration import ExplorationTask
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
@@ -138,6 +138,39 @@ class GapPlanningTests(unittest.TestCase):
             loaded = load_catalog_document(custom)
             self.assertEqual(loaded, cached)
             self.assertIsNot(loaded, cached)
+
+    def test_select_residual_frontier_picks_multi_axis_extrema_and_unseen_work(self) -> None:
+        bounds = {"batch.query_tokens": [64.0, 256.0], "batch.members": [4.0, 4.0]}
+
+        def residual(key: str, tokens: float, members: float, inv_id: str, *, unseen: bool = False) -> tuple[str, dict]:
+            row: dict = {
+                "status": "unseen_work" if unseen else "outside_sample_ranges",
+                "failure": {"primitive": "host_interval"} if unseen else {"primitive": "host_interval", "model_ref": 7},
+                "sample_bounds": {} if unseen else bounds,
+                "features": {"phase": "prefill", "axes": {"batch.query_tokens": tokens, "batch.members": members}},
+                "invocation": {"id": inv_id},
+            }
+            return key, row
+
+        residuals = dict(
+            [
+                residual("unseen", 128.0, 2.0, "inv-unseen", unseen=True),
+                residual("interior", 512.0, 3.0, "inv-mid"),
+                residual("high-tok", 4119.0, 3.0, "inv-hi"),
+                residual("low-mem", 320.0, 1.0, "inv-lo"),
+                residual("both-ext", 4119.0, 1.0, "inv-both"),
+            ]
+        )
+
+        # Shared invocation covering both (query_tokens, high) and (members, low) minimizes cuts; interior is deferred.
+        selected, deferred = select_residual_frontier(residuals)
+        self.assertEqual(set(selected), {"unseen", "both-ext"})
+        self.assertEqual(set(deferred), {"interior", "high-tok", "low-mem"})
+
+        # Excluding a failed extreme promotes the remaining extrema cleanly without pinning the frontier.
+        promoted, still_deferred = select_residual_frontier(residuals, excluded={"both-ext"})
+        self.assertEqual(set(promoted), {"unseen", "high-tok", "low-mem"})
+        self.assertEqual(still_deferred, ("interior",))
 
 
 class PrimitiveInversionTests(unittest.TestCase):
@@ -673,6 +706,174 @@ class ReplenishmentAndBudgetTests(unittest.TestCase):
                 published = entry.advance(targets, release)
                 self.assertIsNotNone(published)
                 self.assertEqual(calls, [0])
+
+    def test_advance_promotes_fallback_residual_extrema_and_handles_exhaustion(self) -> None:
+        bounds = {"batch.query_tokens": [64.0, 256.0], "batch.members": [4.0, 4.0]}
+
+        def residual_row(label: str, tokens: float, members: float) -> dict:
+            return {
+                "status": "outside_sample_ranges",
+                "domain": DOMAIN,
+                "definition": {"work": [{"kind": "host"}]},
+                "interval": 0,
+                "work": "host",
+                "features": {"phase": "prefill", "axes": {"batch.query_tokens": tokens, "batch.members": members}},
+                "failure": {"primitive": "host_interval", "model_ref": 7, "reason": "out_of_support"},
+                "sample_bounds": bounds,
+                "invocation": {"id": label},
+            }
+
+        rows = [
+            residual_row("both-ext", 4119.0, 1.0),
+            residual_row("high-tok", 4119.0, 3.0),
+            residual_row("low-mem", 320.0, 1.0),
+            residual_row("interior", 512.0, 3.0),
+        ]
+
+        class SingleSessionRules:
+            def session_key(self, row: dict, placement: dict) -> tuple[str, str]:
+                return "residual", "shared"
+
+        with (
+            TemporaryDirectory() as temp,
+            patch("prologue.host.acquisition.replenishment.DockerImage.id", return_value="id"),
+        ):
+            root = Path(temp)
+            deployment = root / "deployment.json"
+            write_json(deployment, {})
+            write_json(root / "gaps.json", report(rows, 1))
+
+            # First extreme fails without publishing -> advance() loops and promotes fallback extrema.
+            release = LibraryRelease(root / "store-promote")
+            task = SimpleNamespace(
+                root=root / "task-promote", release=release, runtime={"modeling_image": ""}, binary=root
+            )
+            write_json(task.root / "gaps.json", report(rows, 1))
+            products = LocalProducts(task.root)
+            waves: list[list[str]] = []
+
+            def measure_promote(folder: Path, demand: dict, base: LibraryRelease) -> tuple[dict, LibraryRelease, bool]:
+                labels = sorted(q["invocation"]["id"] for q in demand["queries"])
+                waves.append(labels)
+                if labels == ["both-ext"]:
+                    return {"status": "native_failed"}, base, False
+                published = entry.store.publish(
+                    products.increment(len(waves), [], residual=True, question=demand["queries"][0]), expected=base
+                )
+                return (
+                    {"status": "qualified", "answers": [{"status": "qualified"} for _ in demand["queries"]]},
+                    published,
+                    False,
+                )
+
+            entry = Replenishment(task, allowances(deployment), lambda *args: SingleSessionRules(), None)
+            entry.open()
+            targets = [{"status": "cost_gap", "evidence": "gaps.json"}]
+            with patch.object(entry, "measure", side_effect=measure_promote):
+                updated = entry.advance(targets, release)
+            self.assertIsNotNone(updated)
+            self.assertEqual(waves, [["both-ext"], ["high-tok", "low-mem"]])
+
+            # Allowance exhaustion stops promotion and backfills deferred keys cleanly without KeyError.
+            release_ex = LibraryRelease(root / "store-exhaust")
+            task_ex = SimpleNamespace(
+                root=root / "task-exhaust", release=release_ex, runtime={"modeling_image": ""}, binary=root
+            )
+            write_json(task_ex.root / "gaps.json", report(rows, 1))
+            exhaust_waves: list[list[str]] = []
+
+            def measure_exhaust(folder: Path, demand: dict, base: LibraryRelease) -> tuple[dict, LibraryRelease, bool]:
+                exhaust_waves.append([q["invocation"]["id"] for q in demand["queries"]])
+                return {"status": "allowance_exhausted", "detail": "budget exhausted"}, base, False
+
+            entry_ex = Replenishment(task_ex, allowances(deployment), lambda *args: SingleSessionRules(), None)
+            entry_ex.open()
+            targets_ex = [{"status": "cost_gap", "evidence": "gaps.json"}]
+            with patch.object(entry_ex, "measure", side_effect=measure_exhaust):
+                self.assertIsNone(entry_ex.advance(targets_ex, release_ex))
+            self.assertEqual(exhaust_waves, [["both-ext"]])
+            self.assertEqual(targets_ex[0]["acquisition"]["status"], "unresolved")
+            self.assertEqual(
+                {item["status"] for item in targets_ex[0]["acquisition"]["gaps"]},
+                {"allowance_exhausted"},
+            )
+
+    def test_incomplete_residual_receipt_records_untriggered_query_for_next_advance(self) -> None:
+        bounds = {"batch.query_tokens": [64.0, 256.0], "batch.members": [4.0, 4.0]}
+
+        def residual_row(label: str, tokens: float, members: float) -> dict:
+            return {
+                "status": "outside_sample_ranges",
+                "domain": DOMAIN,
+                "definition": {"work": [{"kind": "host"}]},
+                "interval": 0,
+                "work": "host",
+                "features": {"phase": "prefill", "axes": {"batch.query_tokens": tokens, "batch.members": members}},
+                "failure": {"primitive": "host_interval", "model_ref": 9, "reason": "out_of_support"},
+                "sample_bounds": bounds,
+                "invocation": {"id": label},
+            }
+
+        high_tok = residual_row("high-tok", 4119.0, 3.0)
+        low_mem = residual_row("low-mem", 320.0, 1.0)
+        fallback_mem = residual_row("fallback-mem", 320.0, 2.0)
+
+        class SharedRules:
+            def session_key(self, row: dict, placement: dict) -> tuple[str, str]:
+                return "residual", "shared"
+
+        with (
+            TemporaryDirectory() as temp,
+            patch("prologue.host.acquisition.replenishment.DockerImage.id", return_value="id"),
+        ):
+            root = Path(temp)
+            deployment = root / "deployment.json"
+            write_json(deployment, {})
+            release = LibraryRelease(root / "store")
+            task = SimpleNamespace(root=root, release=release, runtime={"modeling_image": ""}, binary=root)
+            products = LocalProducts(root)
+            measured_waves: list[list[str]] = []
+
+            def measure(folder: Path, demand: dict, base: LibraryRelease) -> tuple[dict, LibraryRelease, bool]:
+                labels = [q["invocation"]["id"] for q in demand["queries"]]
+                measured_waves.append(sorted(labels))
+                if "high-tok" in labels:
+                    answers = [
+                        {"status": "qualified"} if q["invocation"]["id"] == "high-tok" else {"status": "untriggered"}
+                        for q in demand["queries"]
+                    ]
+                    published = entry.store.publish(
+                        products.increment(len(measured_waves), [], residual=True, question=high_tok), expected=base
+                    )
+                    return {"status": "incomplete", "answers": answers}, published, False
+
+                published = entry.store.publish(
+                    products.increment(len(measured_waves), [], residual=True, question=demand["queries"][0]),
+                    expected=base,
+                )
+                return (
+                    {"status": "qualified", "answers": [{"status": "qualified"} for _ in demand["queries"]]},
+                    published,
+                    False,
+                )
+
+            entry = Replenishment(task, allowances(deployment), lambda *args: SharedRules(), None)
+            entry.open()
+
+            # Round 1: high-tok qualifies while low-mem is untriggered in an "incomplete" receipt.
+            write_json(root / "gaps-r1.json", report([high_tok, low_mem, fallback_mem], 1))
+            with patch.object(entry, "measure", side_effect=measure):
+                r1 = entry.advance([{"status": "cost_gap", "evidence": "gaps-r1.json"}], release)
+                self.assertIsNotNone(r1)
+                self.assertIn(content_id(low_mem), entry.failed)
+                self.assertNotIn(content_id(high_tok), entry.failed)
+
+                # Round 2: low-mem stays excluded via self.failed so fallback-mem is promoted instead of re-pinning.
+                write_json(root / "gaps-r2.json", report([low_mem, fallback_mem], 1))
+                r2 = entry.advance([{"status": "cost_gap", "evidence": "gaps-r2.json"}], r1)
+                self.assertIsNotNone(r2)
+
+            self.assertEqual(measured_waves, [["high-tok", "low-mem"], ["fallback-mem"]])
 
 
 class HostCliAndWorkflowTests(unittest.TestCase):

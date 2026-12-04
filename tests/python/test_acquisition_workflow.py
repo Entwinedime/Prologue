@@ -600,6 +600,140 @@ class AcquisitionWorkflowTests(unittest.TestCase):
             ],
         )
 
+    def test_stateless_model_cut_prefers_priming_while_host_and_stateful_keep_replay(self) -> None:
+        from prologue.integrations.frameworks.sglang.acquisition.local_recipes import LocalSchedulerBatch
+
+        deployment = {"physical_devices": [0, 1]}
+        base_config = {
+            "tp": 2,
+            "pp": 1,
+            "page_size": 16,
+            "attention_backend": "ascend",
+            "max_running_requests": 4,
+            "max_total_tokens": 8192,
+            "max_prefill_tokens": 512,
+            "prefill_chunk_tokens": 0,
+            "mixed_batches": False,
+            "prefix_cache": False,
+        }
+        domain = {
+            "parallel": {"tp_rank": 0, "pp_rank": 0, "ep_rank": 0},
+            "worker_roles": {"0": {"parallel": {"rank": 0}}, "1": {"parallel": {"rank": 1}}},
+            "implementation": {
+                "cache": {"disabled": True},
+                "scheduling": {"chunked_prefill": False, "mixed_batches": False},
+            },
+        }
+        replay = {"steps": 163, "admissions": [["r1", 0], ["r9", 163]]}
+        members = [{"id": "r9", "phase": "prefill", "context_tokens": 0, "new_tokens": 4119}]
+        req_row = {"id": "r9", "prompt": [[0, 4119]], "next_token": 0, "output_tokens": 16}
+
+        model_action = {
+            "action": "run_batch",
+            "domain": domain,
+            "condition": {"phase": "prefill"},
+            "members": members,
+            "preparation": {"replay": replay},
+            "native_inputs": {"configuration": base_config, "requests": [req_row], "prior_requests": []},
+        }
+        batch, _ = LocalSchedulerBatch.cut_spec(model_action, deployment)
+        self.assertEqual(batch["cut"], "model")
+        self.assertNotIn("replay", batch)
+        self.assertEqual(batch["priming"], [])
+
+        # Stateful configs (prefix_cache=True) must keep native replay even on model cuts.
+        stateful_action = {
+            **model_action,
+            "native_inputs": {
+                **model_action["native_inputs"],
+                "configuration": {**base_config, "prefix_cache": True},
+            },
+        }
+        stateful_batch, _ = LocalSchedulerBatch.cut_spec(stateful_action, deployment)
+        self.assertIn("replay", stateful_batch)
+        self.assertEqual(stateful_batch["replay"]["steps"], 163)
+
+        # Host cuts keep replay so scheduler state (e.g. new_token_ratio) stays faithful.
+        host_action = {**model_action, "action": "segment", "condition": {"owner": "result", "phase": "prefill"}}
+        host_batch, _ = LocalSchedulerBatch.cut_spec(host_action, deployment)
+        self.assertEqual(host_batch["cut"], "host")
+        self.assertIn("replay", host_batch)
+
+    def test_stateless_decode_priming_splits_multi_step_prefill_cohorts(self) -> None:
+        deployment = {"physical_devices": [0, 1]}
+        config = {
+            "tp": 2,
+            "pp": 1,
+            "page_size": 16,
+            "attention_backend": "ascend",
+            "max_running_requests": 4,
+            "max_total_tokens": 8192,
+            "max_prefill_tokens": 512,
+            "prefill_chunk_tokens": 0,
+            "mixed_batches": False,
+            "prefix_cache": False,
+        }
+        domain = _dense_domain(0)
+
+        def decode_action(specs: list[tuple[str, int, int]]) -> dict:
+            members = [
+                {"id": rid, "phase": "decode", "context_tokens": prompt + produced - 1, "new_tokens": 1}
+                for rid, prompt, produced in specs
+            ]
+            rows = [
+                {"id": rid, "prompt": [[101, prompt]], "next_token": 201, "output_tokens": produced + 4}
+                for rid, prompt, produced in specs
+            ]
+            return {
+                "action": "run_batch",
+                "domain": domain,
+                "condition": {"phase": "decode"},
+                "members": members,
+                "preparation": {"replay": {"steps": 120, "admissions": []}},
+                "native_inputs": {"configuration": config, "requests": rows, "prior_requests": []},
+            }
+
+        # p11-var-queue Wave 1: 96 + 160 + 256 == 512 closes step 1, forcing 384 into step 2 with decode_steps=4.
+        wave1, _ = LocalSchedulerBatch.cut_spec(
+            decode_action([("r1", 96, 5), ("r2", 160, 5), ("r3", 256, 5), ("r4", 384, 5)]),
+            deployment,
+        )
+        self.assertNotIn("replay", wave1)
+        self.assertEqual(
+            wave1["priming"],
+            [
+                {"admit": ["r1", "r2", "r3"], "decode_steps": 0},
+                {"admit": ["r4"], "decode_steps": 4},
+            ],
+        )
+
+        # Unaligned 500-token prompt rounds up to 512 paged tokens, splitting [500, 20] even at produced == 1.
+        boundary, _ = LocalSchedulerBatch.cut_spec(
+            decode_action([("u1", 500, 1), ("u2", 20, 1)]),
+            deployment,
+        )
+        self.assertEqual(
+            boundary["priming"],
+            [
+                {"admit": ["u1"], "decode_steps": 0},
+                {"admit": ["u2"], "decode_steps": 0},
+            ],
+        )
+
+        # Mixed cohorts: PrefillAdder deducts after admitting each req, so [300, 300] (304+304 > 512) share step 1.
+        mixed, _ = LocalSchedulerBatch.cut_spec(
+            decode_action([("a1", 300, 10), ("a2", 300, 10), ("a3", 300, 10), ("b1", 128, 4)]),
+            deployment,
+        )
+        self.assertEqual(
+            mixed["priming"],
+            [
+                {"admit": ["a1", "a2"], "decode_steps": 0},
+                {"admit": ["a3"], "decode_steps": 6},
+                {"admit": ["b1"], "decode_steps": 3},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

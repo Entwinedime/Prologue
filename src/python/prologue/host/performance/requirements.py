@@ -2,12 +2,12 @@
 
 import json
 from collections import ChainMap, Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeAlias, TypeVar
 
 from prologue.common.cost import WorkCatalog, cost_features, cost_identity
 from prologue.common.io import read_json, write_json
@@ -150,6 +150,66 @@ def plan_tiered_gaps(reports: Mapping[str, Wire], catalog: PerformanceCatalog) -
 
     return TieredGapPlan(
         tuple(primitives[key] for key in sorted(primitives)), tuple(residuals.values()), tuple(unplanned.values())
+    )
+
+
+FrontierSlot: TypeAlias = tuple[tuple[int, str], str, str]
+
+
+def select_residual_frontier(
+    residuals: Mapping[str, Wire],
+    excluded: Collection[str] = (),
+) -> tuple[dict[str, Wire], tuple[str, ...]]:
+    """Select unseen residual partitions and multi-axis support-box extrema, deferring interior points."""
+    active = {key: query for key, query in residuals.items() if key not in excluded}
+    slots: dict[FrontierSlot, tuple[float, dict[str, str]]] = {}
+    selected: set[str] = set()
+
+    for query_key, query in active.items():
+        failure = query.get("failure", {})
+        bounds = query.get("sample_bounds") or {}
+        if query.get("status") != "outside_sample_ranges" or "model_ref" not in failure or not bounds:
+            selected.add(query_key)
+            continue
+
+        axes = query["features"]["axes"]
+        violated = [
+            (axis, "low" if axes[axis] < lo else "high", axes[axis])
+            for axis, (lo, hi) in bounds.items()
+            if axis in axes and (axes[axis] < lo or axes[axis] > hi)
+        ]
+        if not violated:
+            selected.add(query_key)
+            continue
+
+        # Include cost_identity(bounds) to distinguish PiecewiseAffineModel segment support boxes.
+        group = (failure["model_ref"], cost_identity(bounds))
+        invocation = cost_identity(query["invocation"]) if "invocation" in query else query_key
+        for axis, side, value in violated:
+            slot = (group, axis, side)
+            current = slots.get(slot)
+            if current is None or (side == "low" and value < current[0]) or (side == "high" and value > current[0]):
+                slots[slot] = (value, {invocation: query_key})
+            elif value == current[0]:
+                previous = current[1].get(invocation)
+                if previous is None or query_key < previous:
+                    current[1][invocation] = query_key
+
+    uncovered = set(slots)
+    while uncovered:
+        by_invocation: dict[str, list[FrontierSlot]] = defaultdict(list)
+        for slot in uncovered:
+            for invocation in slots[slot][1]:
+                by_invocation[invocation].append(slot)
+
+        winner = min(by_invocation, key=lambda invocation: (-len(by_invocation[invocation]), invocation))
+        for slot in by_invocation[winner]:
+            selected.add(slots[slot][1][winner])
+            uncovered.remove(slot)
+
+    return (
+        {key: query for key, query in active.items() if key in selected},
+        tuple(key for key in active if key not in selected),
     )
 
 

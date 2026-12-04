@@ -10,11 +10,23 @@ from decimal import Decimal
 from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from prologue.common.io import read_json
 
 from ..clock import AscendClock
 from ..trace_store import DeviceTaskIntervals, read_ascend_clock
+
+
+def load_profiler_config(profile: Path) -> Any:
+    from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
+
+    # torch_npu caches ProfilerConfig as a process-wide Singleton with an _is_load guard;
+    # multi-cut in-process exports must reset it so each profile reads its own clock offset.
+    ProfilerConfig._instance.clear()
+    config = ProfilerConfig()
+    config.load_info(str(profile))
+    return config
 
 
 class AscendExport:
@@ -52,11 +64,9 @@ class AscendExport:
 
     @classmethod
     def write_trace(cls, profile: Path, output: Path) -> None:
-        from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
         from torch_npu.profiler.analysis.prof_parse._cann_file_parser import CANNDataEnum, CANNFileParser
 
-        config = ProfilerConfig()
-        config.load_info(str(profile))
+        config = load_profiler_config(profile)
         rows = cls.framework_rows(profile, config.activities)
 
         # Keep the SDK arrays verbatim so readers can select evidence without a second JSON encode.

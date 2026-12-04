@@ -19,6 +19,8 @@ from prologue.common.io import read_jsonl, write_json
 from prologue.common.timing import DeviceClockSample
 from prologue.integrations.platforms.ascend.clock import HostClockCalibration, HostClockSample
 
+from .export import load_profiler_config
+
 
 @cache
 def npu_api() -> Any:
@@ -224,13 +226,11 @@ def pair_queue_marks(marks: Iterable[QueueMark]) -> tuple[dict[int, QueueInterva
 
 
 def decode_queue_marks(profile: Path) -> tuple[bool, list[QueueMark]]:
-    from torch_npu.profiler.analysis._profiler_config import ProfilerConfig
     from torch_npu.profiler.analysis.prof_bean._op_mark_bean import OpMarkEnum
     from torch_npu.profiler.analysis.prof_common_func._file_tag import FileTag
     from torch_npu.profiler.analysis.prof_parse._fwk_file_parser import FwkFileParser
 
-    configuration = ProfilerConfig()
-    configuration.load_info(str(profile))
+    configuration = load_profiler_config(profile)
     marks = [
         QueueMark(bean.tid, bean.corr_id, bean.origin_name, bean._constant_data[OpMarkEnum.TIME_NS.value],
                   bean.is_enqueue, bean.is_enqueue_start or bean.is_dequeue_start)
