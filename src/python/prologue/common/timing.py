@@ -1,12 +1,43 @@
 """Calibrate device timestamps and measure occupied host intervals."""
 
+import gc
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from fractions import Fraction
 from itertools import pairwise
 from math import ceil, floor
-from typing import TypedDict
+from typing import Self, TypedDict
+
+
+class GcIsolation:
+    """Disable cyclic GC across a live observation window and restore its prior state on exit."""
+
+    def __init__(self) -> None:
+        self._active = False
+        self._was_enabled = False
+
+    def enter(self) -> None:
+        if self._active:
+            return
+        self._was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        self._active = True
+
+    def exit(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        if self._was_enabled:
+            gc.enable()
+
+    def __enter__(self) -> Self:
+        self.enter()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.exit()
 
 
 class DeviceClockSample(TypedDict):

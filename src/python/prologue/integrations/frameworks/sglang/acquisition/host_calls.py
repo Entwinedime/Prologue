@@ -29,7 +29,7 @@ class NativeHostCalls:
 
         for scope in scopes[1:]:
             identity, parent = scope["id"], scope["parent"]
-            if parent not in self.calls or "service" in scope:
+            if parent not in self.calls or "service" in scope or scope.get("device_only"):
                 continue
 
             self.calls[identity] = self.identity(scope)

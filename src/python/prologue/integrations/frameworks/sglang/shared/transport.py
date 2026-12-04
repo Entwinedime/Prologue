@@ -155,8 +155,10 @@ class HostReads:
 
     def invoke(self, original: Callable[..., Any], tensor: Any, *args: Any, **kwargs: Any) -> Any:
         calls = self.calls
+        if not calls._frame_depth or not calls.enabled:
+            return original(tensor, *args, **kwargs)
         frame = calls.current.get()
-        if not calls.enabled or frame is None:
+        if frame is None:
             return original(tensor, *args, **kwargs)
 
         for name, (value, shape) in frame.host_inputs.items():
@@ -210,8 +212,10 @@ class MetadataCollectives:
         **kwargs: Any,
     ) -> Any:
         calls = self.calls
+        if not calls._frame_depth or not calls.enabled:
+            return original(*args, **kwargs)
         parent = calls.current.get()
-        if not calls.enabled or parent is None:
+        if parent is None:
             return original(*args, **kwargs)
 
         import torch.distributed as distributed

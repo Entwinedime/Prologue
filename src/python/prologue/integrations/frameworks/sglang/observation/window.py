@@ -8,6 +8,7 @@ from typing import Any
 
 from prologue.common.capture import JsonObject, ProfileWindow
 from prologue.common.io import read_json, write_json
+from prologue.common.timing import GcIsolation
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.shared.batches import RequestSubmissions
@@ -116,6 +117,7 @@ class NativeProfiles:
         self.observation = observation
         self.windows_by_round = None
         self.round = 0
+        self._gc = GcIsolation()
         from prologue.integrations.runtimes.pytorch.capture import CpuProtocol
 
         capture = observation.capture
@@ -170,26 +172,42 @@ class NativeProfiles:
                 # facts together.
                 owner.kv_pools = self.protocol_root / "kv-pools"
 
-        if owner.selected:
-            result = original(manager, request)
-        else:
-            if request.req_type == ProfileReqType.STOP_PROFILE:
-                import torch.distributed as distributed
+        if request.req_type == ProfileReqType.START_PROFILE:
+            self._gc.enter()
 
-                # Non-exporting participants still join the native profiler's stop consensus.
-                distributed.barrier(manager.dp_tp_cpu_group)
+        try:
+            if owner.selected:
+                result = original(manager, request)
+            else:
+                if request.req_type == ProfileReqType.STOP_PROFILE:
+                    import torch.distributed as distributed
 
-            result = resolve(SYMBOLS.profile_req_output)(success=True, message="Worker has no assigned observation")
+                    # Non-exporting participants still join the native profiler's stop consensus.
+                    distributed.barrier(manager.dp_tp_cpu_group)
 
-        if request.req_type == ProfileReqType.START_PROFILE and result.success:
-            self.protocol.begin()
-            owner.window.prepared_phase = "profiler"
-        elif request.req_type == ProfileReqType.STOP_PROFILE and result.success:
-            # Protocol facts cover every participant, including workers represented by another device profile.
-            write_json(
-                self.protocol_root / f"rank-{owner.parallel['rank']}.json", self.protocol.document(), replace=False
-            )
-            self.round += 1
+                result = resolve(SYMBOLS.profile_req_output)(success=True, message="Worker has no assigned observation")
+        except BaseException:
+            self._gc.exit()
+            raise
+
+        if request.req_type == ProfileReqType.START_PROFILE:
+            if result.success:
+                self.protocol.begin()
+                owner.window.prepared_phase = "profiler"
+            else:
+                self._gc.exit()
+        elif request.req_type == ProfileReqType.STOP_PROFILE:
+            try:
+                if result.success:
+                    # Protocol facts cover every participant, including workers represented by another device profile.
+                    write_json(
+                        self.protocol_root / f"rank-{owner.parallel['rank']}.json",
+                        self.protocol.document(),
+                        replace=False,
+                    )
+                    self.round += 1
+            finally:
+                self._gc.exit()
 
         return result
 

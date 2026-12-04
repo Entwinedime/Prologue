@@ -102,7 +102,7 @@ class ObservedPorts:
         for scope, raw in enumerate(self.graph.raw["scopes"]):
             if scope == 0:
                 continue
-            host = self.graph.host[scope]
+            host = self.graph.host.get(scope) if raw.get("device_only", False) else self.graph.host[scope]
             ports = self.graph.scopes[scope]["ports"]
             boundaries = (
                 ("call.enter", host, "begin"),

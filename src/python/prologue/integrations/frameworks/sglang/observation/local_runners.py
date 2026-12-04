@@ -11,6 +11,7 @@ from array import array
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from time import monotonic_ns
 from typing import Any
@@ -20,6 +21,7 @@ import zmq
 
 from prologue.common.capture import JsonObject
 from prologue.common.io import read_json, write_json
+from prologue.common.timing import GcIsolation
 
 # isort: split
 from prologue.integrations.frameworks.sglang.abi.hooks import HookSpec, HookTable
@@ -122,15 +124,18 @@ class SchedulerBatchObservation(NativeModelObservation):
             self.modules.attention = None
 
     @contextmanager
-    def recording(self) -> Iterator[None]:
+    def recording(self, *, barrier: Callable[[], None] | None = None) -> Iterator[None]:
         runtime = self.capture.runtime
         runtime.synchronize()
-        with scoped_profile(self.output, self.parallel["rank"]), runtime.window():
-            self.active = True
-            try:
-                yield
-            finally:
-                self.active = False
+        with GcIsolation(), scoped_profile(self.output, self.parallel["rank"]):
+            if barrier is not None:
+                barrier()
+            with runtime.window():
+                self.active = True
+                try:
+                    yield
+                finally:
+                    self.active = False
         runtime.synchronize()
 
     def export(self) -> None:
@@ -174,13 +179,16 @@ class SchedulerBatchHostTiming:
         self.calls.reset()
 
     @contextmanager
-    def recording(self) -> Iterator[None]:
-        self.calls.start(self.scheduler, self.rank, self.output)
-        self.calls.enabled = True
-        try:
-            yield
-        finally:
-            self.calls.enabled = False
+    def recording(self, *, barrier: Callable[[], None] | None = None) -> Iterator[None]:
+        with GcIsolation():
+            self.calls.start(self.scheduler, self.rank, self.output)
+            if barrier is not None:
+                barrier()
+            self.calls.enabled = True
+            try:
+                yield
+            finally:
+                self.calls.enabled = False
 
     def export(self) -> None:
         write_json(
@@ -191,16 +199,25 @@ class SchedulerBatchHostTiming:
 class SchedulerBatch:
     def __init__(
         self, scheduler: Any, observer: SchedulerBatchObservation | SchedulerBatchHostTiming, *, cut_kind: str,
-        observed: bool,
+        observed: bool, barrier: Callable[[], None] | None = None,
     ) -> None:
         self.scheduler, self.observer = scheduler, observer
         self.aliases = observer.aliases
         self.cut_kind = cut_kind
         self.model_cut = cut_kind == "model"
         self.episode_cut = cut_kind == "episode"
-        self.record = observer.recording if observed else nullcontext
+        self._barrier = barrier
+        self.record = (
+            partial(observer.recording, barrier=barrier) if observed
+            else (self._unobserved_record if barrier is not None else nullcontext)
+        )
         self.publishes = scheduler.ipc_channels.send_to_detokenizer.socket is not None
         self.preparation = None
+
+    @contextmanager
+    def _unobserved_record(self) -> Iterator[None]:
+        self._barrier()
+        yield
 
     def receive(self, receiver: zmq.Socket | None) -> list[JsonObject]:
         if not self.publishes:
@@ -728,19 +745,20 @@ class SchedulerRunner(LocalProbe):
             if "peer_ranks" in self.batch and self.staged:
                 raise ValueError("peer service requires simultaneous observation on distinct physical devices")
 
+        barrier = partial(distributed.barrier, group=get_world_group().cpu_group) if world > 1 else None
         for window in NativeProfiles.windows(self.output, observed, self.staged, 1):
             selected = rank in window.observed
-            if world > 1:
-                distributed.barrier(group=get_world_group().cpu_group)
+            if barrier is not None:
+                barrier()
 
-            cut = SchedulerBatch(scheduler, observer, cut_kind=cut_kind, observed=selected)
+            cut = SchedulerBatch(scheduler, observer, cut_kind=cut_kind, observed=selected, barrier=barrier)
             boundary = cut.observe(ports, self.batch, warm_cost=host_timing)
             if selected:
                 observer.export()
                 write_json(directory / "boundary.json", boundary)
 
-            if world > 1:
-                distributed.barrier(group=get_world_group().cpu_group)
+            if barrier is not None:
+                barrier()
         return observed, cut
 
     def _record_batches(
@@ -778,15 +796,18 @@ class SchedulerRunner(LocalProbe):
                     elif "rank" in batch_spec:
                         cut_observed = [batch_spec["rank"]]
 
+                barrier = partial(distributed.barrier, group=get_world_group().cpu_group) if world > 1 else None
                 for window in NativeProfiles.windows(self.output, cut_observed, self.staged, 1):
                     selected = rank in window.observed
-                    if world > 1:
-                        distributed.barrier(group=get_world_group().cpu_group)
+                    if barrier is not None:
+                        barrier()
 
                     if selected:
                         observer.reset(cut_dir)
 
-                    cut = SchedulerBatch(scheduler, observer, cut_kind=batch_spec["cut"], observed=selected)
+                    cut = SchedulerBatch(
+                        scheduler, observer, cut_kind=batch_spec["cut"], observed=selected, barrier=barrier,
+                    )
                     boundary = cut.observe(
                         ports, batch_spec, warm_cost=host_timing, receiver=receiver, drain_free=initial_free,
                     )
@@ -807,8 +828,8 @@ class SchedulerRunner(LocalProbe):
                         cut_paths[name] = f"cuts/{name}"
                         observed_any = True
 
-                    if world > 1:
-                        distributed.barrier(group=get_world_group().cpu_group)
+                    if barrier is not None:
+                        barrier()
 
         return observed_any, cut_paths
 
@@ -1135,7 +1156,7 @@ class PrebuiltRunner(LocalProbe):
         owner.aliases = aliases
         cuts = FlowScopes(owner)
 
-        with scoped_profile(self.output, self.rank), markers.window():
+        with GcIsolation(), scoped_profile(self.output, self.rank), markers.window():
             self.prepare(cuts, batches)
 
         self.finish_device()
@@ -1151,13 +1172,14 @@ class PrebuiltRunner(LocalProbe):
         cuts = NativeHostSamples(aliases, description, profile)
         cuts.rank = self.rank
         cuts.profile = profile(self.output)
-        cuts.profile.start()
-        cuts.enabled = True
-        try:
-            self.prepare(cuts, batches)
-        finally:
-            cuts.enabled = False
-            host = cuts.document()
+        with GcIsolation():
+            cuts.profile.start()
+            cuts.enabled = True
+            try:
+                self.prepare(cuts, batches)
+            finally:
+                cuts.enabled = False
+                host = cuts.document()
 
         self.finish_device()
         write_json(self.output / "host.json", host | {"rank": self.rank, "environment": environment})

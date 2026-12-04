@@ -45,7 +45,7 @@ struct TimedRecord {
 
 class ThreadActivity {
 public:
-    ThreadActivity(pid_t thread, std::size_t page) : thread_(thread), mapping_size_(page * 65) {
+    ThreadActivity(pid_t thread, std::size_t page) : thread_(thread), mapping_size_(page * 257) {
         perf_event_attr options{};
         options.size = sizeof(options);
         options.type = PERF_TYPE_SOFTWARE;
@@ -54,13 +54,14 @@ public:
         options.disabled = options.use_clockid = options.sample_id_all = options.context_switch = 1;
         options.clockid = CLOCK_MONOTONIC_RAW;
         options.watermark = 1;
-        options.wakeup_watermark = static_cast<std::uint32_t>(page * 16);
+        options.wakeup_watermark = static_cast<std::uint32_t>(page * 128);
         fd_.reset(static_cast<int>(syscall(SYS_perf_event_open, &options, thread, -1, -1, PERF_FLAG_FD_CLOEXEC)));
         if (fd_.get() < 0) fail("open native scheduler observation");
 
         const auto mapping = mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_.get(), 0);
         if (mapping == MAP_FAILED) fail("map native scheduler buffer");
         ring_ = static_cast<perf_event_mmap_page *>(mapping);
+        switches_.reserve(4'096);
     }
 
     ~ThreadActivity() { munmap(ring_, mapping_size_); }
@@ -163,7 +164,7 @@ private:
         std::vector<pollfd> descriptors;
         for (const auto & thread : threads_) descriptors.push_back({ thread.descriptor(), POLLIN, 0 });
         while (!stop.stop_requested()) {
-            const auto result = poll(descriptors.data(), descriptors.size(), 10);
+            const auto result = poll(descriptors.data(), descriptors.size(), 100);
             if (result < 0 && errno != EINTR) fail("poll worker activity");
             if (result <= 0) continue;
             for (std::size_t index = 0; index < descriptors.size(); ++index) {

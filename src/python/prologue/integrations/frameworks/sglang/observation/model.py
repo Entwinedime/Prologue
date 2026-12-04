@@ -48,6 +48,10 @@ class ModelScopes:
         ("torch_npu.npu_fused_infer_attention_score", "fia"),
         ("torch_npu.npu_fused_infer_attention_score_v2", "fia"),
     )
+    # Pure-async NPU primitive leaves annotate the device stream without splitting host billing scopes.
+    device_only_primitives: frozenset[str] = frozenset({
+        "dense_gemm", "rmsnorm", "add_rmsnorm", "swiglu", "rope", "kv_cache_write",
+    })
 
     @staticmethod
     def install_batch_hooks(observer: NativeModelObservation) -> None:
@@ -172,7 +176,10 @@ class ModelScopes:
     def leaf(
         self, step: primitives.PrimitiveStep, original: Callable[..., Any], *args: Any, **kwargs: Any,
     ) -> Any:
-        with self.observation.call(step["primitive"], original, device=True, primitives=[step]):
+        role = step["primitive"]
+        with self.observation.call(
+            role, original, device=True, device_only=role in self.device_only_primitives, primitives=[step],
+        ):
             return original(*args, **kwargs)
 
     @staticmethod
@@ -194,11 +201,21 @@ class ModelScopes:
                 and not hasattr(lm_head, "apply_lora"))
 
     @staticmethod
-    def attention_supported(layer: Any, backend: str, kwargs: dict[str, Any]) -> bool:
-        return (not layer.is_cross_attention and getattr(layer, "alibi_slopes", None) is None
-                and layer.qk_head_dim == layer.v_head_dim and layer.tp_k_head_num == layer.tp_v_head_num
-                and kwargs.get("query_rope") is None
-                and (backend != "fia" or kwargs.get("input_layout") == "TND"))
+    def attention_layer_supported(layer: Any) -> bool:
+        return (
+            not layer.is_cross_attention
+            and getattr(layer, "alibi_slopes", None) is None
+            and layer.qk_head_dim == layer.v_head_dim
+            and layer.tp_k_head_num == layer.tp_v_head_num
+        )
+
+    @staticmethod
+    def attention_call_supported(backend: str, kwargs: dict[str, Any]) -> bool:
+        return kwargs.get("query_rope") is None and (backend != "fia" or kwargs.get("input_layout") == "TND")
+
+    @classmethod
+    def attention_supported(cls, layer: Any, backend: str, kwargs: dict[str, Any]) -> bool:
+        return cls.attention_layer_supported(layer) and cls.attention_call_supported(backend, kwargs)
 
     def gemm(
         self, weight: "torch.Tensor", tensor: "torch.Tensor", rows: ShapeRule | None,

@@ -82,8 +82,10 @@ prologue-cli predict run --input target.json --libraries fixed-release \
 | `prologue_performance_tests` | 模型求值与缺口 |
 | `prologue_templates_tests` | 模板编译、连接及实例化 |
 | `prologue_serving_tests` | serving 的资源与时间线 |
-| `runtime_timing_test` | 原生计时合同 |
-| `native_calls_test` | Ascend 底层队列与生命周期钩子（提供 `PROLOGUE_ASCEND_INCLUDE_DIR` 时启用，支持在探针镜像内独立配置 `tests/probes`） |
+| `runtime_timing_test` | 原生计时合同、非对称 `membarrier` 同步与缓冲区预留 |
+| `native_calls_test` | Ascend 底层队列与生命周期钩子、计时模式事件过滤（提供 `PROLOGUE_ASCEND_INCLUDE_DIR` 时启用，支持在探针镜像内独立配置 `tests/probes`） |
+
+改动任何观测钩子、C++ 探针或 `dumper.patch` 时，除通过下方 CPU 隔离测试与镜像字节一致校验外，须在真机复跑分层消融门禁（验证 `--host-timing` 稳态解码原始膨胀 `< 10%`、`lost == false`、`unpaired == 0` 且无多卡启动偏斜）。
 
 ```bash
 ruff check --target-version py311 --no-cache src example tests

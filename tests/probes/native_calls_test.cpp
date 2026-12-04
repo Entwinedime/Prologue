@@ -10,10 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include <acl/acl_rt.h>
 #include <driver/ascend_hal.h>
 #include <unistd.h>
 
 extern "C" int prologue_set_runtime_enabled(int enabled) noexcept;
+extern "C" int prologue_runtime_timing_start() noexcept;
+extern "C" int prologue_runtime_timing_stop(const char * path, const char * mark_path) noexcept;
 
 namespace {
 
@@ -115,6 +118,47 @@ void run() {
     allocate();
     send();
     require(std::filesystem::is_empty(lightweight), "explicit Off must suppress later lifecycle discovery");
+
+    // Verify timing mode skips aclrtRecordEvent / aclrtDestroyEvent while still recording synchronizations and driver sends.
+    const auto timing_rt = directory / "timing-rt.jsonl";
+    const auto timing_qm = directory / "timing-qm.jsonl";
+    require(prologue_runtime_timing_start() == 0, "cannot start timing window");
+    require(aclrtRecordEvent(nullptr, nullptr) == ACL_SUCCESS, "aclrtRecordEvent failed in timing mode");
+    require(aclrtDestroyEvent(nullptr) == ACL_SUCCESS, "aclrtDestroyEvent failed in timing mode");
+    require(aclrtSynchronizeStream(nullptr) == ACL_SUCCESS, "aclrtSynchronizeStream failed in timing mode");
+    send();
+    require(prologue_runtime_timing_stop(timing_rt.c_str(), timing_qm.c_str()) == 0, "cannot stop timing window");
+    const auto timing_rows = read_lines(timing_rt);
+    require(timing_rows.size() == 2, "timing mode must record only synchronize and task send, skipping event lifecycle APIs");
+    require(timing_rows[0].find("\"api\":\"aclrtSynchronizeStream\"") != std::string::npos, "missing aclrtSynchronizeStream timing row");
+    require(timing_rows[1].find("\"api\":\"halSqTaskSend\"") != std::string::npos, "missing halSqTaskSend timing row");
+    for (const auto & row : timing_rows) {
+        require(row.find("aclrtRecordEvent") == std::string::npos && row.find("aclrtDestroyEvent") == std::string::npos,
+                "event record/destroy must be omitted in timing mode");
+        const auto before_pos = row.find("\"before_raw_ns\":");
+        const auto begin_pos = row.find(",\"begin_raw_ns\":");
+        const auto end_pos = row.find(",\"end_raw_ns\":");
+        require(before_pos != std::string::npos && begin_pos != std::string::npos && end_pos != std::string::npos, "timing row missing timestamps");
+        const auto before_val = row.substr(before_pos + 16, begin_pos - (before_pos + 16));
+        const auto begin_val = row.substr(begin_pos + 16, end_pos - (begin_pos + 16));
+        require(before_val == begin_val, "non-structural timing calls must merge before_raw_ns and begin_raw_ns");
+    }
+
+    // Verify structural mode still records aclrtRecordEvent and aclrtDestroyEvent.
+    const auto struct_events = directory / "struct-events";
+    std::filesystem::create_directories(struct_events);
+    require(setenv(variable, struct_events.c_str(), 1) == 0 && prologue_set_runtime_enabled(1) == 0, "cannot enable structural mode for event APIs");
+    require(aclrtRecordEvent(nullptr, nullptr) == ACL_SUCCESS, "aclrtRecordEvent failed in structural mode");
+    require(aclrtDestroyEvent(nullptr) == ACL_SUCCESS, "aclrtDestroyEvent failed in structural mode");
+    require(prologue_set_runtime_enabled(0) == 0, "cannot disable structural mode");
+    const auto struct_rows = read_lines(struct_events / log_name);
+    bool saw_record = false;
+    bool saw_destroy = false;
+    for (const auto & row : struct_rows) {
+        saw_record |= row.find("\"api\":\"aclrtRecordEvent\"") != std::string::npos;
+        saw_destroy |= row.find("\"api\":\"aclrtDestroyEvent\"") != std::string::npos;
+    }
+    require(saw_record && saw_destroy, "structural mode must still record aclrtRecordEvent and aclrtDestroyEvent");
 }
 
 } // namespace

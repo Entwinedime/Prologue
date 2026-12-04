@@ -267,7 +267,6 @@ class DriverCall {
 public:
     explicit DriverCall(const char * name, bool lifecycle = false) noexcept : sample_(name, !lifecycle), record_(name, lifecycle) {
         if (record_) record_.start();
-        sample_.enter();
     }
 
     drvError_t finish(drvError_t result, std::uint32_t device, std::uint32_t system, std::uint32_t queue, std::uint32_t stream = 0,
@@ -317,11 +316,8 @@ struct RuntimeOperands {
 
 class RuntimeCall {
 public:
-    RuntimeCall(const char * name, RuntimeOperands operands) noexcept : sample_(name), record_(name), operands_(operands) {
-        if (!record_) {
-            sample_.enter();
-            return;
-        }
+    RuntimeCall(const char * name, RuntimeOperands operands, bool timing = true) noexcept : sample_(name, timing), record_(name), operands_(operands) {
+        if (!record_) return;
 
         const PreserveErrno preserve;
         static const auto get_device = original<decltype(&aclrtGetDevice)>("aclrtGetDevice");
@@ -376,10 +372,13 @@ private:
     aclError stream_status_ = -1;
 };
 
-template <auto Hook, class... Args> aclError observe_runtime(const char * name, RuntimeOperands operands, Args... args) noexcept {
+template <auto Hook, bool Timing = true, class... Args> aclError observe_runtime(const char * name, RuntimeOperands operands, Args... args) noexcept {
     static const auto call = original<decltype(Hook)>(name);
     if (!call) return ACL_ERROR_FAILURE;
-    const RuntimeCall observed(name, operands);
+    if constexpr (!Timing) {
+        if (observation.load(std::memory_order_acquire) != Observation::Structure) return call(args...);
+    }
+    const RuntimeCall observed(name, operands, Timing);
     return observed.finish(call(args...));
 }
 
@@ -526,10 +525,10 @@ extern "C" aclError aclrtSynchronizeDeviceWithTimeout(std::int32_t timeout) {
     return observe_runtime<&aclrtSynchronizeDeviceWithTimeout>(__func__, {}, timeout);
 }
 
-extern "C" aclError aclrtDestroyEvent(aclrtEvent event) { return observe_runtime<&aclrtDestroyEvent>(__func__, { .event = event }, event); }
+extern "C" aclError aclrtDestroyEvent(aclrtEvent event) { return observe_runtime<&aclrtDestroyEvent, false>(__func__, { .event = event }, event); }
 
 extern "C" aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
-    return observe_runtime<&aclrtRecordEvent>(__func__, { .stream = stream, .event = event }, event, stream);
+    return observe_runtime<&aclrtRecordEvent, false>(__func__, { .stream = stream, .event = event }, event, stream);
 }
 
 extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {

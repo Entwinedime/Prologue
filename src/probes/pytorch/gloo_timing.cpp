@@ -35,10 +35,12 @@ struct Posting {
 std::atomic_bool observing = false;
 std::atomic_bool failed = false;
 std::mutex mutex;
-std::uint64_t next_ticket = 1;
+std::atomic<std::uint64_t> next_ticket{ 1 };
 std::unordered_map<const void *, std::uint64_t> pending;
 std::unordered_map<std::uint64_t, Endpoint> endpoints;
 thread_local Posting posting;
+
+constexpr std::size_t kInitialMapCapacity = 1'024;
 
 std::uint64_t timestamp() {
     timespec now{};
@@ -66,7 +68,8 @@ template <typename Function> Function native(const char * symbol) {
 }
 
 void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) noexcept try {
-    if (!posting.ticket) return;
+    if (!posting.ticket || !observing.load(std::memory_order_relaxed)) return;
+    const auto now = timestamp();
 
     const std::scoped_lock lock(mutex);
     if (!observing.load(std::memory_order_relaxed)) return;
@@ -86,7 +89,7 @@ void track(const void * buffer, bool receiving, int peer, std::uint64_t slot) no
     endpoints.emplace(posting.ticket,
                       Endpoint{
                           receiving,
-                          { timestamp(), 0, 0, slot, peer, 0 }
+                          { now, 0, 0, slot, peer, 0 }
     });
 }
 catch (...) {
@@ -144,8 +147,10 @@ extern "C" int prologue_gloo_begin_window() noexcept {
         const std::scoped_lock lock(mutex);
         pending.clear();
         endpoints.clear();
+        pending.reserve(kInitialMapCapacity);
+        endpoints.reserve(kInitialMapCapacity);
         failed.store(false, std::memory_order_relaxed);
-        observing.store(true, std::memory_order_relaxed);
+        observing.store(true, std::memory_order_release);
         return 0;
     }
     catch (...) {
@@ -154,15 +159,13 @@ extern "C" int prologue_gloo_begin_window() noexcept {
 }
 
 extern "C" std::uint64_t prologue_gloo_begin_post(int receiving) noexcept {
-    try {
-        const std::scoped_lock lock(mutex);
-        posting = observing.load(std::memory_order_relaxed) ? Posting{ next_ticket++, receiving != 0, nullptr } : Posting{};
-        return posting.ticket;
-    }
-    catch (...) {
-        failed.store(true, std::memory_order_relaxed);
+    if (!observing.load(std::memory_order_acquire)) {
+        posting = {};
         return 0;
     }
+    const auto ticket = next_ticket.fetch_add(1, std::memory_order_relaxed);
+    posting = Posting{ ticket, receiving != 0, nullptr };
+    return ticket;
 }
 
 extern "C" void prologue_gloo_end_post() noexcept { posting = {}; }

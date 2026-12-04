@@ -100,6 +100,7 @@ class CallSegments:
         self.current = ContextVar("native_call_segments", default=None)
         self.reading = ContextVar("native_state_read", default=None)
         self.communicating = ContextVar("native_cpu_protocol", default=None)
+        self._frame_depth = 0
 
     @property
     def protocol_enabled(self) -> bool:
@@ -320,6 +321,7 @@ class CallSegments:
                 device_tail=device_tail,
             )
             previous = self.current.set(frame)
+            self._frame_depth += 1
 
         try:
             with self.enclosing(frame):
@@ -333,6 +335,7 @@ class CallSegments:
                     self.suspend(frame, "call.return")
         finally:
             with self.auxiliary():
+                self._frame_depth -= 1
                 self.current.reset(previous)
 
         # Resume only after a successful child return; a failing call cannot publish another successful segment.

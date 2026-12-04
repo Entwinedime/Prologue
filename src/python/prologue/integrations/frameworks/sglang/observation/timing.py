@@ -1,7 +1,7 @@
 """Observe host-only services, requests and completed token publications."""
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, update_wrapper
 from inspect import Signature, signature
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from prologue.common.capture import JsonObject
 from prologue.common.io import write_json
+from prologue.common.timing import GcIsolation
 from prologue.integrations.frameworks.sglang.abi.hooks import HookTable
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS, resolve
 from prologue.integrations.frameworks.sglang.observation import primitives
@@ -41,27 +42,57 @@ if TYPE_CHECKING:
     import torch.distributed as distributed
 
 
+class _AuxiliaryInterval:
+    __slots__ = ("_owner", "_begin")
+
+    def __init__(self, owner: "NativeHostSamples") -> None:
+        self._owner = owner
+        self._begin = 0
+
+    def __enter__(self) -> None:
+        if self._owner.enabled:
+            self._begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+
+    def __exit__(self, *_: object) -> None:
+        begin = self._begin
+        if begin:
+            owner = self._owner
+            tid = owner._thread_id or get_native_id()
+            owner.auxiliary_intervals.append((tid, begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)))
+
+
 class NativeHostSamples(ServingCuts):
+    _window_scope: JsonObject = {
+        "id": 0, "parent": None, "role": "window", "site": "", "implementation": "", "work": {}, "bindings": {},
+    }
+
     def __init__(self, aliases: dict[str, str], description: JsonObject, host_profile: type[AscendHostProfile]) -> None:
         super().__init__(aliases, description["mode"])
         self.rank_offset = description["rank_offset"]
         self.ep_size = description["ep_size"]
         self.enabled = False
         self.request_state = RequestStateCalls(observe=False)
-        self.parent = ContextVar("timed_host_scope", default=0)
-        self.scopes = [
-            {"id": 0, "parent": None, "role": "window", "site": "", "implementation": "", "work": {}, "bindings": {}}
-        ]
-        self.auxiliary_intervals = []
+        self.parent: ContextVar[int] = ContextVar("timed_host_scope", default=0)
+        self._parent_id = 0
+        self._sync_parent = description["pp_size"] > 1
+        self._thread_id = 0
+        self._records: list[tuple[Any, ...] | None] = []
+        self._local_submissions: dict[int, list[JsonObject]] = {}
+        self._site_cache: dict[Callable[..., Any], tuple[str, str]] = {}
+        self.auxiliary_intervals: list[tuple[int, int, int]] = []
         self.host_profile = host_profile
         self.profile = None
         self.dtype_bytes = primitives.dtype_bytes()
         self.batch_phase: str | None = None
-        self.batch_dimensions: dict[str, int] = {}
         self.attention_layer: Any = None
-        self.pre_collective_leaf: ExitStack | None = None
-        self.leaf_end: int | None = None
-        self.communications = DeviceCollectiveCuts(self, self.record_auxiliary)
+        self._supported_attention: dict[int, bool] = {}
+        self._open_leaf: tuple[int, int, str, str, int, int, int, Any] | None = None
+        self.communications = DeviceCollectiveCuts(
+            self,
+            self.record_auxiliary,
+            observe_all_reduce=self.observe_all_reduce,
+            single_thread=not self._sync_parent,
+        )
         self.state_transfer = NativeKvScopes(self) if self.mode != "null" else None
         self.protocol = None
         self.pipeline = None
@@ -73,21 +104,96 @@ class NativeHostSamples(ServingCuts):
             )
             self.pipeline = HostPipelineScopes(self)
 
+    @property
+    def scopes(self) -> list[JsonObject]:
+        return self._materialize_scopes()
+
+    def _materialize_scopes(self) -> list[JsonObject]:
+        scopes: list[JsonObject] = [dict(self._window_scope)]
+        local_submissions = self._local_submissions
+        for scope_id, entry in enumerate(self._records, start=1):
+            if entry is None:
+                continue
+            parent_id, role, site, implementation, tid, begin, end, extra = entry
+            scope: JsonObject = {
+                "id": scope_id, "parent": parent_id, "role": role, "site": site,
+                "implementation": implementation, "work": {}, "bindings": {}, "thread": tid,
+                "raw_interval": [begin, end],
+            }
+            if extra is not None:
+                if isinstance(extra, tuple):
+                    scope["parameters"] = {f"extent_{axis}": size for axis, size in enumerate(extra)}
+                else:
+                    if work := extra.get("work"):
+                        scope["work"] = work
+                    if bindings := extra.get("bindings"):
+                        scope["bindings"] = bindings
+                    for key in ("parameters", "dimensions", "group", "direct_native_call", "slot_operands",
+                                "raw_interval"):
+                        if key in extra:
+                            scope[key] = extra[key]
+            if scope_id in local_submissions:
+                scope["local_submissions"] = local_submissions[scope_id]
+            scopes.append(scope)
+        return scopes
+
+    def _site_info(self, original: Callable[..., Any]) -> tuple[str, str]:
+        info = self._site_cache.get(original)
+        if info is None:
+            info = original.__qualname__, native_implementation(original)
+            self._site_cache[original] = info
+        return info
+
     def reset(self) -> None:
-        self.scopes[:] = [
-            {"id": 0, "parent": None, "role": "window", "site": "", "implementation": "", "work": {}, "bindings": {}}
-        ]
+        self._records.clear()
+        self._local_submissions.clear()
         self.auxiliary_intervals.clear()
+        self._parent_id = 0
+        self._thread_id = 0
         self.profile = None
         self.batch_phase = None
-        self.batch_dimensions.clear()
         self.attention_layer = None
-        self.pre_collective_leaf = None
-        self.leaf_end = None
+        self._supported_attention.clear()
+        self._open_leaf = None
+
+    def _current_parent(self) -> int:
+        return self.parent.get() if self._sync_parent else self._parent_id
+
+    def _timed_call(
+        self, role: str, site: str, implementation: str, enter_ns: int, extra: Any,
+        original: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        records = self._records
+        scope_id = len(records) + 1
+        records.append(None)
+
+        if self._sync_parent:
+            prev = self.parent.get()
+            token = self.parent.set(scope_id)
+        else:
+            prev = self._parent_id
+            self._parent_id = scope_id
+            token = None
+
+        tid = self._thread_id or get_native_id()
+        begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        try:
+            return original(*args) if kwargs is None else original(*args, **kwargs)
+        finally:
+            end = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+            records[scope_id - 1] = (prev, role, site, implementation, tid, begin, end, extra)
+            if token is not None:
+                self.parent.reset(token)
+            else:
+                self._parent_id = prev
+            aux = self.auxiliary_intervals
+            aux.append((tid, enter_ns, begin))
+            aux.append((tid, end, clock_gettime_ns(CLOCK_MONOTONIC_RAW)))
 
     def start(self, scheduler: Any, rank: int, directory: Path) -> None:
         self.scheduler = scheduler
         self.rank = rank
+        self._thread_id = 0 if self._sync_parent else get_native_id()
         self.groups = ParallelGroups()
         self.collective_groups = self.groups.document(self.rank_offset)
         self.profile = self.host_profile(directory)
@@ -111,78 +217,111 @@ class NativeHostSamples(ServingCuts):
         bindings: JsonObject | None = None, dimensions: dict[str, int] | None = None, entered: int | None = None,
     ) -> Iterator[JsonObject]:
         observed_begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if entered is None else entered
-        occurrence = {
-            "id": len(self.scopes), "parent": self.parent.get(), "role": role, "site": site,
-            "implementation": implementation, "work": {} if work is None else dict(work),
-            "bindings": {} if bindings is None else dict(bindings), "thread": get_native_id(),
+        extra: JsonObject = {
+            "work": {} if work is None else dict(work),
+            "bindings": {} if bindings is None else dict(bindings),
         }
-
         if condition is not None:
-            occurrence["bindings"]["condition"] = condition
+            extra["bindings"]["condition"] = condition
         if parameters is not None:
-            occurrence["parameters"] = parameters
-
+            extra["parameters"] = parameters
         if dimensions is not None:
-            occurrence["dimensions"] = dimensions
-        self.scopes.append(occurrence)
-        previous = self.parent.set(occurrence["id"])
+            extra["dimensions"] = dimensions
+
+        records = self._records
+        scope_id = len(records) + 1
+        records.append(None)
+
+        if self._sync_parent:
+            prev = self.parent.get()
+            token = self.parent.set(scope_id)
+        else:
+            prev = self._parent_id
+            self._parent_id = scope_id
+            token = None
+
+        tid = self._thread_id or get_native_id()
         begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
 
         try:
-            yield occurrence
+            yield extra
         finally:
-            end = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if self.leaf_end is None else self.leaf_end
-            self.leaf_end = None
-            occurrence.setdefault("raw_interval", [begin, end])
-            self.parent.reset(previous)
-            self.record_auxiliary(observed_begin, occurrence)
+            interval = extra.get("raw_interval")
+            if interval is not None:
+                native_begin, native_end = interval
+            else:
+                native_begin, native_end = begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+            records[scope_id - 1] = (prev, role, site, implementation, tid, native_begin, native_end, extra)
+            if token is not None:
+                self.parent.reset(token)
+            else:
+                self._parent_id = prev
+            aux = self.auxiliary_intervals
+            aux.append((tid, observed_begin, native_begin))
+            aux.append((tid, native_end, clock_gettime_ns(CLOCK_MONOTONIC_RAW)))
 
-    def record_auxiliary(self, entered: int, occurrence: JsonObject | None = None) -> None:
-        if occurrence is None:
-            self.auxiliary_intervals.append([get_native_id(), entered, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
-            return
-        native_begin, native_end = occurrence["raw_interval"]
-        thread = occurrence["thread"]
-        self.auxiliary_intervals.append([thread, entered, native_begin])
-        self.auxiliary_intervals.append([thread, native_end, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
+    def record_auxiliary(self, entered: int) -> None:
+        tid = self._thread_id or get_native_id()
+        self.auxiliary_intervals.append((tid, entered, clock_gettime_ns(CLOCK_MONOTONIC_RAW)))
 
     def native_call(
         self, role: str, original: Callable[..., Any], *, implementation: str | None = None, **facts: Any,
     ) -> AbstractContextManager[JsonObject]:
-        implementation = implementation or native_implementation(original)
-        return self.scope(role, original.__qualname__, implementation, **facts)
+        site, default_impl = self._site_info(original)
+        return self.scope(role, site, implementation or default_impl, **facts)
 
     @property
     def collective_at_root(self) -> bool:
-        return self.parent.get() == 0
+        return self._current_parent() == 0
 
     @contextmanager
     def local_exchange(
         self, operation: str, source: "torch.Tensor", _outputs: Sequence["torch.Tensor"],
     ) -> Iterator[None]:
-        owner = self.parent.get()
+        owner = self._current_parent()
         if self.enabled and owner:
             stamp = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
             with self.auxiliary():
-                self.scopes[owner].setdefault("local_submissions", []).append({
+                self._local_submissions.setdefault(owner, []).append({
                     "operation": operation, "dtype": str(source.dtype), "bytes": source.numel() * source.element_size(),
-                    "thread": get_native_id(), "submitted_raw_ns": stamp,
+                    "thread": self._thread_id or get_native_id(), "submitted_raw_ns": stamp,
                 })
         yield
 
-    def close_pre_collective_leaf(self, closed_at: int | None = None) -> None:
-        leaf = self.pre_collective_leaf
-        if leaf is not None:
-            self.pre_collective_leaf = None
-            self.leaf_end = closed_at
-            leaf.close()
+    def _close_open_leaf(self, closed_at: int) -> None:
+        leaf = self._open_leaf
+        if leaf is None:
+            return
+        self._open_leaf = None
+        leaf_id, prev, site, implementation, tid, entered, begin, token = leaf
+        self._records[leaf_id - 1] = (prev, "embedding.local", site, implementation, tid, begin, closed_at, None)
+        if token is not None:
+            self.parent.reset(token)
+        else:
+            self._parent_id = prev
+        aux = self.auxiliary_intervals
+        aux.append((tid, entered, begin))
+        aux.append((tid, closed_at, clock_gettime_ns(CLOCK_MONOTONIC_RAW)))
+
+    def observe_all_reduce(
+        self, original: Callable[..., Any], group: Any, tensor: "torch.Tensor", entered: int,
+    ) -> Any:
+        if self._open_leaf is not None:
+            self._close_open_leaf(entered)
+            entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+
+        site, implementation = self._site_info(original)
+        extra: tuple[int, ...] | None = None if self.collective_at_root else tuple(tensor.shape)
+        return self._timed_call(
+            "communication", site, implementation, entered, extra, original, (group, tensor),
+        )
 
     def observe_exchange(
         self, original: Callable[..., Any], role: str, group: "distributed.ProcessGroup", root_rank: int | None,
         operand: CollectiveOperand | None, run: Callable[[], Any], *, entered: int | None = None,
     ) -> Any:
-        if self.pre_collective_leaf is not None:
-            self.close_pre_collective_leaf(entered)
+        if self._open_leaf is not None:
+            self._close_open_leaf(clock_gettime_ns(CLOCK_MONOTONIC_RAW) if entered is None else entered)
             entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
 
         work, parameters, bindings = None, None, None
@@ -202,8 +341,12 @@ class NativeHostSamples(ServingCuts):
     def observe_expert_exchange(self, original: Callable[..., Any], dispatcher: Any, *args: Any, **kwargs: Any) -> Any:
         if not self.enabled:
             return original(dispatcher, *args, **kwargs)
-        with self.native_call("communication", original) as scope:
-            return self.timed_call(scope, original, dispatcher, *args, **kwargs)
+
+        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        site, implementation = self._site_info(original)
+        return self._timed_call(
+            "communication", site, implementation, enter_ns, None, original, (dispatcher, *args), kwargs,
+        )
 
     def collective(self, original: Callable[..., Any], boundary: ActionCall, arguments: dict[str, Any]) -> Any:
         role = boundary.condition["collective"]["group"]
@@ -280,14 +423,7 @@ class NativeHostSamples(ServingCuts):
         return result
 
     def attach_model(self, model: Any) -> None:
-        LogitsProcessor = resolve(SYMBOLS.logits_processor)
-
         modules = dict(model.named_modules())
-        for module in modules.values():
-            if isinstance(module, LogitsProcessor):
-                original = module._compute_lm_head
-                module._compute_lm_head = update_wrapper(partial(self.logits, original), original)
-
         for site, role in ModelScopes.selected(modules).items():
             self.attach(site, role, modules[site])
 
@@ -295,179 +431,138 @@ class NativeHostSamples(ServingCuts):
         original = getattr(module, method)
         identity = type(module) if method == "forward" else original
         implementation = f"{identity.__module__}.{identity.__qualname__}"
-        body = signature(original) if role == "model_body" else None
-        wrapped = partial(self.module, role, site, implementation, body, module, original)
+
+        if role in {"layer", "experts", "expert_compute"}:
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                if not self.enabled:
+                    return original(*args, **kwargs)
+                enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+                return self._timed_call(role, site, implementation, enter_ns, None, original, args, kwargs)
+
+        elif role == "attention":
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                if not self.enabled:
+                    return original(*args, **kwargs)
+
+                enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+                previous_attention = self.attention_layer
+                self.attention_layer = module
+                try:
+                    return self._timed_call("attention", site, implementation, enter_ns, None, original, args, kwargs)
+                finally:
+                    self.attention_layer = previous_attention
+
+        elif role == "embedding":
+            leaf_site = original.__qualname__
+            leaf_impl = type(module).__qualname__
+
+            def run_local(*args: Any, **kwargs: Any) -> Any:
+                return self._run_embedding_local(leaf_site, leaf_impl, original, *args, **kwargs)
+
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                if not self.enabled:
+                    return original(*args, **kwargs)
+
+                enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+                weight = getattr(module, "weight", None)
+                split_local = (
+                    module.tp_size != 1
+                    and weight is not None
+                    and str(weight.dtype).removeprefix("torch.") in self.dtype_bytes
+                )
+                target = run_local if split_local else original
+                return self._timed_call("embedding", site, implementation, enter_ns, None, target, args, kwargs)
+
+        else:
+            body_signature = signature(original) if role == "model_body" else None
+            wrapped = partial(self._body_module, role, site, implementation, body_signature, original)
+
         setattr(module, method, update_wrapper(wrapped, original))
+
+    def _run_embedding_local(
+        self, site: str, implementation: str, original: Callable[..., Any], *args: Any, **kwargs: Any,
+    ) -> Any:
+        entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        records = self._records
+        leaf_id = len(records) + 1
+        records.append(None)
+
+        if self._sync_parent:
+            prev = self.parent.get()
+            token = self.parent.set(leaf_id)
+        else:
+            prev = self._parent_id
+            self._parent_id = leaf_id
+            token = None
+
+        tid = self._thread_id or get_native_id()
+        begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        self._open_leaf = (leaf_id, prev, site, implementation, tid, entered, begin, token)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            if self._open_leaf is not None:
+                self._close_open_leaf(clock_gettime_ns(CLOCK_MONOTONIC_RAW))
 
     def observe_expert_layers(self, experts: dict[str, Any]) -> None:
         for site, module in experts.items():
             self.attach(site, "experts", module)
             self.attach(module.run_moe_core.__qualname__, "expert_compute", module, "run_moe_core")
 
-    def timed_embedding(
-        self, module: Any, scope: JsonObject, original: Callable[..., Any], *args: Any, **kwargs: Any,
-    ) -> Any:
-        weight = getattr(module, "weight", None)
-        if module.tp_size == 1 or weight is None or str(weight.dtype).removeprefix("torch.") not in self.dtype_bytes:
-            return self.timed_call(scope, original, *args, **kwargs)
-
-        begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        leaf = self.scope("embedding.local", original.__qualname__, type(module).__qualname__, entered=begin)
-        with ExitStack() as boundary:
-            boundary.enter_context(leaf)
-            self.pre_collective_leaf = boundary
-            try:
-                result = original(*args, **kwargs)
-            finally:
-                self.pre_collective_leaf = None
-
-        scope["raw_interval"] = [begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)]
-        return result
-
-    def module(
-        self, role: str, site: str, implementation: str, body_signature: Signature | None, module_obj: Any,
+    def _body_module(
+        self, role: str, site: str, implementation: str, body_signature: Signature | None,
         original: Callable[..., Any], *args: Any, **kwargs: Any,
     ) -> Any:
         if not self.enabled:
             return original(*args, **kwargs)
 
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        dimensions = None
-        previous_dimensions = self.batch_dimensions
+        extra: JsonObject | None = None
         if body_signature is not None:
             # Read the tensors passed to the model after the native backend has applied padding.
             arguments = ModelScopes.bound_arguments(body_signature, args, kwargs)
-            dimensions = ModelScopes.model_dimensions(arguments)
-            self.batch_dimensions = previous_dimensions | dimensions
-        elif role == "experts":
-            tokens = previous_dimensions["model_tokens"] // module_obj.moe_ep_size
-            self.batch_dimensions = previous_dimensions | {"expert_input_tokens": tokens}
-        elif role == "expert_compute":
-            received = int(args[0].hidden_states.shape[0])
-            self.batch_dimensions = previous_dimensions | {"expert_received_tokens": received}
+            extra = {"dimensions": ModelScopes.model_dimensions(arguments)}
 
-        try:
-            with self.scope(role, site, implementation, dimensions=dimensions, entered=enter_ns) as scope:
-                if role == "embedding":
-                    return self.timed_embedding(module_obj, scope, original, *args, **kwargs)
-                if role != "attention":
-                    return self.timed_call(scope, original, *args, **kwargs)
-
-                previous_attention = self.attention_layer
-                self.attention_layer = module_obj
-                try:
-                    return self.timed_call(scope, original, *args, **kwargs)
-                finally:
-                    self.attention_layer = previous_attention
-        finally:
-            self.batch_dimensions = previous_dimensions
+        return self._timed_call(role, site, implementation, enter_ns, extra, original, args, kwargs)
 
     def install_leaves(self) -> None:
+        # Pure-async NPU primitive leaves are device-only; host timing hooks only paged_attention kernels.
         hooks: dict[str, Callable[..., Any]] = {
-            f"{SYMBOLS.unquantized_linear_method}.apply": self.linear,
-            f"{SYMBOLS.rms_norm}.forward_npu": self.norm,
-            f"{SYMBOLS.silu_and_mul}.forward_npu": partial(self.dtype_leaf, "swiglu", 1),
-            f"{SYMBOLS.rotary_embedding}.forward_npu": partial(self.dtype_leaf, "rope", 2),
-            SYMBOLS.split_qkv_rmsnorm_rope: partial(self.dtype_leaf, "rope", 0),
-            f"{SYMBOLS.mha_pool}.set_kv_buffer": self.kv_write,
+            kernel: self._attention_kernel_hook(backend) for kernel, backend in ModelScopes.attention_kernels
         }
-        for kernel, backend in ModelScopes.attention_kernels:
-            hooks[kernel] = partial(self.attention_kernel, backend)
+        HookTable.group(hooks).install()
 
-        HookTable.group({target: self.selected_leaf(callback) for target, callback in hooks.items()}).install()
-
-    def selected_leaf(self, callback: Callable[..., Any]) -> Callable[..., Any]:
+    def _attention_kernel_hook(self, backend: str) -> Callable[..., Any]:
         def invoke(original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            if self.enabled and self.parent.get():
-                return callback(original, *args, **kwargs)
-            return original(*args, **kwargs)
+            if not self.enabled or not self._current_parent():
+                return original(*args, **kwargs)
+
+            enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+            layer = self.attention_layer
+            if layer is None or self.batch_phase not in {"prefill", "decode"}:
+                self.record_auxiliary(enter_ns)
+                return original(*args, **kwargs)
+
+            layer_key = id(layer)
+            supported = self._supported_attention.get(layer_key)
+            if supported is None:
+                supported = ModelScopes.attention_layer_supported(layer)
+                self._supported_attention[layer_key] = supported
+            if not supported or not ModelScopes.attention_call_supported(backend, kwargs):
+                self.record_auxiliary(enter_ns)
+                return original(*args, **kwargs)
+
+            site, implementation = self._site_info(original)
+            return self._timed_call(
+                "paged_attention", site, implementation, enter_ns, None, original, args, kwargs,
+            )
+
         return invoke
-
-    def has_symbolic_rows(self, tensor: "torch.Tensor") -> bool:
-        if not tensor.shape:
-            return False
-        match self.scopes[self.parent.get()]["role"]:
-            case "expert_compute":
-                names = ("expert_received_tokens", "expert_input_tokens")
-            case "experts":
-                names = ("expert_input_tokens",)
-            case _:
-                names = ("model_tokens", "input_tokens")
-        rows = tensor.shape[0]
-        return any(self.batch_dimensions.get(name) == rows for name in names)
-
-    def timed_leaf(
-        self, role: str | None, entered: int, original: Callable[..., Any], *args: Any, **kwargs: Any,
-    ) -> Any:
-        if role is None:
-            self.record_auxiliary(entered)
-            return original(*args, **kwargs)
-        with self.native_call(role, original, entered=entered) as scope:
-            return self.timed_call(scope, original, *args, **kwargs)
-
-    def linear(
-        self, original: Callable[..., Any], method: Any, layer: Any, x: "torch.Tensor",
-        bias: "torch.Tensor | None" = None,
-    ) -> Any:
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        ok = self.has_symbolic_rows(x) and ModelScopes.gemm_layout(layer.weight, x, self.dtype_bytes) is not None
-        return self.timed_leaf("dense_gemm" if ok else None, enter_ns, original, method, layer, x, bias)
-
-    def logits(
-        self, original: Callable[..., Any], hidden_states: "torch.Tensor", lm_head: Any, *args: Any, **kwargs: Any,
-    ) -> Any:
-        if not self.enabled or not self.parent.get():
-            return original(hidden_states, lm_head, *args, **kwargs)
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        has_rows = (hidden_states.shape[0] == self.batch_dimensions.get("model_members")
-                    or self.has_symbolic_rows(hidden_states))
-        ok = (has_rows and ModelScopes.logits_supported(original, lm_head)
-              and ModelScopes.gemm_layout(lm_head.weight, hidden_states, self.dtype_bytes) is not None)
-        return self.timed_leaf("dense_gemm" if ok else None, enter_ns, original, hidden_states, lm_head,
-                               *args, **kwargs)
-
-    def norm(
-        self, original: Callable[..., Any], module: Any, x: "torch.Tensor", residual: "torch.Tensor | None" = None,
-        post_residual_addition: "torch.Tensor | None" = None,
-    ) -> Any:
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        dtype = str(x.dtype).removeprefix("torch.")
-        tokens = self.batch_dimensions.get("model_tokens", 0)
-        has_rows = self.has_symbolic_rows(x) or (x.ndim == 2 and tokens > 0 and x.shape[0] % tokens == 0)
-        ok = post_residual_addition is None and dtype in self.dtype_bytes and has_rows
-        role = ("add_rmsnorm" if residual is not None else "rmsnorm") if ok else None
-        return self.timed_leaf(role, enter_ns, original, module, x, residual, post_residual_addition)
-
-    def dtype_leaf(self, role: str, index: int, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        tensor = args[index]
-        dtype = str(tensor.dtype).removeprefix("torch.")
-        ok = self.has_symbolic_rows(tensor) and dtype in self.dtype_bytes
-        return self.timed_leaf(role if ok else None, enter_ns, original, *args, **kwargs)
-
-    def kv_write(
-        self, original: Callable[..., Any], pool: Any, layer: Any, loc_info: Any,
-        cache_k: "torch.Tensor", cache_v: "torch.Tensor", *args: Any, **kwargs: Any,
-    ) -> Any:
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        ok = (self.attention_layer is not None and self.batch_phase in {"prefill", "decode"}
-              and cache_k.dtype == pool.dtype == pool.store_dtype
-              and self.has_symbolic_rows(cache_k)
-              and str(pool.dtype).removeprefix("torch.") in self.dtype_bytes)
-        return self.timed_leaf("kv_cache_write" if ok else None, enter_ns, original, pool, layer, loc_info,
-                               cache_k, cache_v, *args, **kwargs)
-
-    def attention_kernel(
-        self, backend: str, original: Callable[..., Any], *args: Any, **kwargs: Any,
-    ) -> Any:
-        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        layer = self.attention_layer
-        ok = (layer is not None and self.batch_phase in {"prefill", "decode"}
-              and ModelScopes.attention_supported(layer, backend, kwargs))
-        return self.timed_leaf("paged_attention" if ok else None, enter_ns, original, *args, **kwargs)
 
     def run_batch(self, original: Callable[..., Any], scheduler: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
+        if not self._sync_parent:
+            self._thread_id = get_native_id()
         work = self.batch_work(batch)
         members = work["members"]
         dimensions = BatchTensors.input_dimensions(sum(member["new_tokens"] for member in members), len(members))
@@ -475,9 +570,8 @@ class NativeHostSamples(ServingCuts):
         layout = dimensions | {"page_size": batch.token_to_kv_pool_allocator.page_size}
         dimensions.update(BatchTensors.attention_layout(scheduler.server_args.attention_backend, layout, members))
 
-        previous_phase, previous_dimensions = self.batch_phase, self.batch_dimensions
+        previous_phase = self.batch_phase
         self.batch_phase = work["phase"]
-        self.batch_dimensions = dict(dimensions)
         try:
             with (
                 self.request_state.members(batch),
@@ -488,29 +582,23 @@ class NativeHostSamples(ServingCuts):
                 scope["slot_operands"] = accesses.bindings(self.aliases)
                 return result
         finally:
-            self.batch_phase, self.batch_dimensions = previous_phase, previous_dimensions
+            self.batch_phase = previous_phase
 
     def forward(self, original: Callable[..., Any], runner: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        dimensions = BatchTensors.input_dimensions(batch.input_ids.numel(), batch.batch_size)
-        with self.native_call("model", original, dimensions=dimensions, entered=enter_ns) as scope:
-            return self.timed_call(scope, original, runner, batch, *args, **kwargs)
+        site, implementation = self._site_info(original)
+        extra: JsonObject = {"dimensions": BatchTensors.input_dimensions(batch.input_ids.numel(), batch.batch_size)}
+        return self._timed_call(
+            "model", site, implementation, enter_ns, extra, original, (runner, batch, *args), kwargs
+        )
 
     def sample(self, original: Callable[..., Any], runner: Any, *args: Any, **kwargs: Any) -> Any:
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        with self.native_call("sample", original, entered=enter_ns) as scope:
-            return self.timed_call(scope, original, runner, *args, **kwargs)
+        site, implementation = self._site_info(original)
+        return self._timed_call("sample", site, implementation, enter_ns, None, original, (runner, *args), kwargs)
 
-    @contextmanager
-    def auxiliary(self) -> Iterator[None]:
-        if not self.enabled:
-            yield
-            return
-        begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
-        try:
-            yield
-        finally:
-            self.auxiliary_intervals.append([get_native_id(), begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW)])
+    def auxiliary(self) -> AbstractContextManager[None]:
+        return _AuxiliaryInterval(self)
 
     def install(self, device_api: str) -> None:
         if self.protocol is not None:
@@ -528,7 +616,7 @@ class NativeHostSamples(ServingCuts):
 
     def document(self) -> JsonObject:
         document = {
-            "clock": "monotonic_raw_ns", "scopes": self.scopes,
+            "clock": "monotonic_raw_ns", "scopes": self._materialize_scopes(),
             "auxiliary_intervals": self.auxiliary_intervals, "timing": self.profile.finish(),
         }
         if self.protocol is not None:
@@ -614,6 +702,7 @@ class NativeTiming:
         self.batch_timing = BatchTiming(self.window, self.content.aliases) if lightweight_profile else None
         self.routing = None
         self.requests = RequestTiming(self.content.aliases)
+        self._gc = GcIsolation()
 
         if host_profile is not None:
             self.host = NativeHostSamples(self.content.aliases, description, host_profile)
@@ -668,25 +757,33 @@ class NativeTiming:
         directory = self.directory / f"rank-{rank}"
         if self.window.phase == "warmup":
             directory.mkdir(parents=True)
-            if self.host is not None:
-                self.host.start(scheduler, rank, directory)
-            else:
-                self.specializations.start()
-                if self.lightweight_profile is not None:
-                    self.performance = self.lightweight_profile(directory)
-                    self.performance.start()
+            self._gc.enter()
+            try:
+                if self.host is not None:
+                    self.host.start(scheduler, rank, directory)
+                else:
+                    self.specializations.start()
+                    if self.lightweight_profile is not None:
+                        self.performance = self.lightweight_profile(directory)
+                        self.performance.start()
+            except BaseException:
+                self._gc.exit()
+                raise
         elif self.window.phase == "source":
-            if self.host is not None:
-                record = self.host.document()
-                record["requests"] = self.requests.document()
-                record["specialization_loads"] = record["timing"]["specialization_loads"]
-            else:
-                requests = self.requests.document()
-                record = {"requests": requests, "specialization_loads": self.specializations.finish()}
-                if self.lightweight_profile is not None:
-                    record["performance_profile"] = self.performance.finish()
-                if self.batch_timing is not None:
-                    record["batch_timing"] = self.batch_timing.document()
+            try:
+                if self.host is not None:
+                    record = self.host.document()
+                    record["requests"] = self.requests.document()
+                    record["specialization_loads"] = record["timing"]["specialization_loads"]
+                else:
+                    requests = self.requests.document()
+                    record = {"requests": requests, "specialization_loads": self.specializations.finish()}
+                    if self.lightweight_profile is not None:
+                        record["performance_profile"] = self.performance.finish()
+                    if self.batch_timing is not None:
+                        record["batch_timing"] = self.batch_timing.document()
+            finally:
+                self._gc.exit()
 
             write_json(directory / "record.json", {**record, "rank": rank}, replace=False)
 
@@ -726,13 +823,13 @@ class BatchTiming:
     def __init__(self, window: ObservationWindow, aliases: dict[str, str]) -> None:
         self.window = window
         self.aliases = aliases
-        self.calls = []
+        self._records: list[tuple[str, int, int, int, int, JsonObject | None]] = []
 
     @property
     def active(self) -> bool:
         return self.window.phase == "source" and not self.window.drained
 
-    def work(self, batch: Any) -> JsonObject | None:
+    def _snapshot_work(self, batch: Any) -> JsonObject | None:
         if batch is None or not batch.reqs:
             return None
 
@@ -743,24 +840,21 @@ class BatchTiming:
         return {"phase": BatchTensors.phase(batch), "members": members}
 
     @staticmethod
-    def measure(original: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, dict[str, int]]:
+    def _measure(original: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, int, int, int, int]:
         begin = clock_gettime_ns(CLOCK_MONOTONIC_RAW)
         process_begin = process_time_ns()
         thread_begin = thread_time_ns()
         result = original(*args, **kwargs)
         thread_cpu = thread_time_ns() - thread_begin
         process_cpu = process_time_ns() - process_begin
-        return result, {
-            "begin_raw_ns": begin, "end_raw_ns": clock_gettime_ns(CLOCK_MONOTONIC_RAW),
-            "thread_cpu_ns": thread_cpu, "process_cpu_ns": process_cpu,
-        }
+        return result, begin, clock_gettime_ns(CLOCK_MONOTONIC_RAW), thread_cpu, process_cpu
 
     def select(self, original: Callable[..., Any], scheduler: Any) -> Any:
         if not self.active:
             return original(scheduler)
 
-        batch, timing = self.measure(original, scheduler)
-        self.calls.append({"call": "select", **timing, "work": self.work(batch)})
+        batch, begin, end, thread_cpu, process_cpu = self._measure(original, scheduler)
+        self._records.append(("select", begin, end, thread_cpu, process_cpu, self._snapshot_work(batch)))
         return batch
 
     def invoke(
@@ -770,9 +864,9 @@ class BatchTiming:
             return original(scheduler, batch, *args, **kwargs)
 
         # Result processing can release native slots. Identify the batch before starting the clock.
-        work = self.work(batch)
-        result, timing = self.measure(original, scheduler, batch, *args, **kwargs)
-        self.calls.append({"call": call, **timing, "work": work})
+        work = self._snapshot_work(batch)
+        result, begin, end, thread_cpu, process_cpu = self._measure(original, scheduler, batch, *args, **kwargs)
+        self._records.append((call, begin, end, thread_cpu, process_cpu, work))
         return result
 
     def install(self) -> None:
@@ -783,4 +877,15 @@ class BatchTiming:
         }).install()
 
     def document(self) -> JsonObject:
-        return {"clock": "monotonic_raw_ns", "calls": self.calls}
+        calls = [
+            {
+                "call": call,
+                "begin_raw_ns": begin,
+                "end_raw_ns": end,
+                "thread_cpu_ns": thread_cpu,
+                "process_cpu_ns": process_cpu,
+                "work": work,
+            }
+            for call, begin, end, thread_cpu, process_cpu, work in self._records
+        ]
+        return {"clock": "monotonic_raw_ns", "calls": calls}

@@ -33,6 +33,10 @@
 
 `capture run --performance-timing` 记录调度器延迟与 NPU-only Level0 设备活动，作为轻量性能证据。结构图与 Host 区间分别由相应采集模式取得，保留时间来源及录制身份。样本的 `primitive_training` 与 `sample_recordings` 供独立验证核对训练来源。
 
+**设备标注与 Host 记账正交解耦**：6 个纯异步 NPU 叶子原语（`dense_gemm`、`rmsnorm`、`add_rmsnorm`、`swiglu`、`rope`、`kv_cache_write`）在 Pass A 中以 `device_only=True` 仅记录设备流边界与原语参数，不生成 `prologue.scope/<id>` Host 作用域，其 CPU 入队与下发开销归属外层模块作用域（`layer`、`attention`、`model_body`、`experts`、`expert_compute`），完整保留 `Enqueue -> Dequeue -> Kernel` 因果边；Pass B（`--host-timing` / `--local-host`）仅在真实模块、同步与通信边界（如 `layer`、`attention`、`paged_attention`、`communication`、`embedding.local` 与调度控制流）打点，不挂钩上述 6 个纯异步叶子，使 Host 记账与设备原语覆盖互不干扰。
+
+**观测开销控制与门禁**：所有实时观测窗口（`--host-timing`、`--local-host`、`--performance-timing`、`--latency-only`、`--structural`）统一启用窗口级 GC 隔离（`gc.collect()` + `gc.disable()`，退出恢复原状态），多卡局部采集在 profiler 启动后以进程组屏障对齐各 rank，消除跨卡启动偏斜。C++ 运行时钩子（`runtime_timing`）与 `libnpu_profiler.so` 队列标记采集在计时模式下均采用基于 `SYS_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` 的无锁线程局部缓冲，并跳过 `alignment` 未使用的 `aclrtRecordEvent`/`aclrtDestroyEvent` 计时；OS 线程活动采用 256 页 `perf` 环形缓冲并过滤观测器内部线程。`--host-timing` 观测层需满足稳态解码原始膨胀 `< 10%` 且无窗口内落盘/周期性 GC 尖峰的开销门禁。
+
 ## 批量补采与发布
 
 ```mermaid

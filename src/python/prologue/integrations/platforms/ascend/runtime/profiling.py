@@ -52,6 +52,8 @@ def check_status(status: int, operation: str) -> None:
 
 
 class AscendThreadActivity:
+    observer_threads = frozenset({"NPUProfiler"})
+
     def __init__(self) -> None:
         bridge = ctypes.PyDLL(None)
         self.open = native_function(
@@ -63,8 +65,25 @@ class AscendThreadActivity:
             ctypes.c_void_p, ctypes.c_char_p,
         )
 
-    def start(self) -> None:
-        selected = [int(task.name) for task in Path("/proc/self/task").iterdir()]
+    @classmethod
+    def _observed_threads(cls, exclude: Iterable[int] = ()) -> list[int]:
+        excluded = set(exclude)
+        selected: list[int] = []
+        for task in Path("/proc/self/task").iterdir():
+            tid = int(task.name)
+            if tid in excluded:
+                continue
+            try:
+                comm = (task / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if comm in cls.observer_threads:
+                continue
+            selected.append(tid)
+        return selected
+
+    def start(self, exclude: Iterable[int] = ()) -> None:
+        selected = self._observed_threads(exclude)
         threads = (ctypes.c_int * len(selected))(*selected)
         self.handle = self.open(threads, len(threads))
         if not self.handle:
@@ -247,7 +266,8 @@ class AscendHostProfile:
             # Queue marks originate in the native worker even with ATen range callbacks disabled.
             _enable_record_function(False)
             cleanup.callback(_enable_record_function, True)
-            self.activity.start()
+            excluded = () if self.checkpoints.thread.native_id is None else (self.checkpoints.thread.native_id,)
+            self.activity.start(exclude=excluded)
             cleanup.callback(self.activity.finish, self.directory / "thread-activity.jsonl")
             self.specializations.start()
             cleanup.callback(self.specializations.finish)
@@ -380,21 +400,27 @@ class AscendLightweightProfile:
         return {"profile": str(profile.relative_to(self.directory)), "clocks": clock.name}
 
 
+@cache
+def _device_clock_handles() -> tuple[Any, Any]:
+    acl = ctypes.CDLL("libascendcl.so")
+    device_id = native_function(
+        acl, "aclrtGetLogicDevIdByUserDevId", ctypes.c_int,
+        ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+    )
+    sample = native_function(
+        ctypes.CDLL(None), "prologue_sample_device", ctypes.c_int,
+        ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
+    )
+    return device_id, sample
+
+
 class AscendMarkers:
     @staticmethod
     def sample_clock(user_device: int) -> DeviceClockSample:
-        acl = ctypes.CDLL("libascendcl.so")
-        device_id = native_function(
-            acl, "aclrtGetLogicDevIdByUserDevId", ctypes.c_int,
-            ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
-        )
+        device_id, sample = _device_clock_handles()
         device = ctypes.c_int32()
         check_status(device_id(user_device, ctypes.byref(device)), "map Ascend clock device")
 
-        sample = native_function(
-            ctypes.CDLL(None), "prologue_sample_device", ctypes.c_int,
-            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
-        )
         values = (ctypes.c_uint64 * 3)()
 
         # The native helper brackets only the actual queries; Python releases the GIL outside that interval.

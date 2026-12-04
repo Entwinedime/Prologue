@@ -69,7 +69,6 @@ private:
 
 void record(const char * api, std::int64_t counter) {
     RuntimeSample sample(api);
-    sample.enter();
     sample.finish(0);
     prologue_ascend_queue_mark_recorded(counter);
 }
@@ -113,7 +112,6 @@ void old_sample(const Capture & capture) {
     capture.start();
     std::jthread writer([] {
         RuntimeSample sample("old_session");
-        sample.enter();
         rendezvous.arrive_and_wait();
         rendezvous.arrive_and_wait();
         sample.finish(0);
@@ -189,6 +187,17 @@ int main() {
         require(prologue_runtime_timing_stop(nullptr, nullptr) == -1);
         capture.start();
         require(capture.stop().marks.empty());
+        capture.start();
+        {
+            RuntimeSample merged("merged_enter");
+            merged.finish(0);
+        }
+        const auto merged = capture.stop();
+        const auto before_pos = merged.intervals.find("\"before_raw_ns\":");
+        const auto begin_pos = merged.intervals.find(",\"begin_raw_ns\":");
+        const auto end_pos = merged.intervals.find(",\"end_raw_ns\":");
+        require(before_pos != std::string::npos && begin_pos != std::string::npos && end_pos != std::string::npos);
+        require(merged.intervals.substr(before_pos + 16, begin_pos - (before_pos + 16)) == merged.intervals.substr(begin_pos + 16, end_pos - (begin_pos + 16)));
         return 0;
     }
     catch (const std::exception & error) {

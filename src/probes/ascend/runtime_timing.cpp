@@ -10,7 +10,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <linux/membarrier.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 #include "fd.hpp"
 
@@ -31,6 +33,31 @@ namespace {
 using Epoch = std::uint64_t;
 std::atomic<Epoch> session_epoch{ 0 };
 static_assert(decltype(session_epoch)::is_always_lock_free);
+std::atomic<bool> membarrier_enabled{ false };
+static_assert(decltype(membarrier_enabled)::is_always_lock_free);
+
+constexpr std::size_t kInitialIntervalCapacity = 32'768;
+constexpr std::size_t kInitialMarkCapacity = 65'536;
+
+bool register_membarrier() noexcept {
+#ifdef SYS_membarrier
+    const PreserveErrno preserve;
+    const auto supported = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+    constexpr long required = MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+    if (supported < 0 || (supported & required) != required) return false;
+    return syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+#else
+    return false;
+#endif
+}
+
+void quiesce_membarrier() noexcept {
+#ifdef SYS_membarrier
+    const PreserveErrno preserve;
+    if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0) return;
+#endif
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
 
 struct Interval {
     const char * api;
@@ -64,6 +91,7 @@ struct Registry {
     std::list<ThreadTimingBuffer> active;
     std::list<ThreadTimingBuffer> retired;
     Epoch last_epoch = 0;
+    pid_t membarrier_pid = -1;
 };
 
 Registry & registry() {
@@ -77,8 +105,12 @@ thread_local bool thread_retired = false;
 class Registration {
 public:
     Registration() : registry_(registry()) {
+        std::list<ThreadTimingBuffer> node(1);
+        node.front().intervals.reserve(kInitialIntervalCapacity);
+        node.front().marks.reserve(kInitialMarkCapacity);
         std::scoped_lock lock(registry_.mutex);
-        position_ = registry_.active.emplace(registry_.active.end());
+        position_ = node.begin();
+        registry_.active.splice(registry_.active.end(), node);
     }
 
     ~Registration() {
@@ -125,8 +157,17 @@ template <class Append> void append(Epoch epoch, Append add) noexcept {
     }
 
     TIMING_HOOK(BeforeAdmission);
-    slot->busy_epoch.store(epoch, std::memory_order_seq_cst);
-    if (session_epoch.load(std::memory_order_seq_cst) == epoch) {
+    bool admitted = false;
+    if (membarrier_enabled.load(std::memory_order_relaxed)) {
+        slot->busy_epoch.store(epoch, std::memory_order_relaxed);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        admitted = session_epoch.load(std::memory_order_relaxed) == epoch;
+    }
+    else {
+        slot->busy_epoch.store(epoch, std::memory_order_seq_cst);
+        admitted = session_epoch.load(std::memory_order_seq_cst) == epoch;
+    }
+    if (admitted) {
         TIMING_HOOK(Admitted);
         try {
             add(*slot);
@@ -182,19 +223,15 @@ RuntimeSample::RuntimeSample(const char * name, bool enabled) noexcept
       epoch_(enabled ? session_epoch.load(std::memory_order_acquire) : 0),
       before_(epoch_ ? now_ns() : 0) {}
 
-void RuntimeSample::enter() noexcept {
-    if (epoch_) begin_ = now_ns();
-}
-
 void RuntimeSample::finish(int result, std::uint32_t tasks, std::size_t bytes, int direction, const void * source) const noexcept {
     if (!epoch_) return;
     const auto end = now_ns();
     append(epoch_, [&](auto & buffer) {
-        if (!(before_ && begin_ && end)) {
+        if (!(before_ && end)) {
             buffer.failed = true;
             return;
         }
-        buffer.intervals.push_back({ name_, result, tasks, bytes, direction, reinterpret_cast<std::uintptr_t>(source), before_, begin_, end, 0 });
+        buffer.intervals.push_back({ name_, result, tasks, bytes, direction, reinterpret_cast<std::uintptr_t>(source), before_, before_, end, 0 });
         const auto after = now_ns();
         buffer.intervals.back().after_ns = after;
         if (!after) buffer.failed = true;
@@ -218,6 +255,11 @@ extern "C" int prologue_runtime_timing_start() noexcept try {
     auto & state = registry();
     std::scoped_lock lock(state.lifecycle);
     if (session_epoch.load(std::memory_order_relaxed) != 0 || state.last_epoch == UINT64_MAX) return -1;
+    const auto pid = getpid();
+    if (state.membarrier_pid != pid) {
+        membarrier_enabled.store(register_membarrier(), std::memory_order_relaxed);
+        state.membarrier_pid = pid;
+    }
     observation.store(Observation::Timing, std::memory_order_relaxed);
     session_epoch.store(++state.last_epoch, std::memory_order_release);
     return 0;
@@ -233,14 +275,18 @@ extern "C" int prologue_runtime_timing_stop(const char * path, const char * mark
     observation.store(Observation::Off, std::memory_order_relaxed);
     if (!epoch) return -1;
 
+    const bool asymmetric = membarrier_enabled.load(std::memory_order_relaxed);
+    if (asymmetric) quiesce_membarrier();
+
     const UniqueFd output(path ? ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1);
     const UniqueFd marks(mark_path ? ::open(mark_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1);
     bool success = output.get() >= 0 && marks.get() >= 0;
+    const auto busy_order = asymmetric ? std::memory_order_acquire : std::memory_order_seq_cst;
     {
         std::scoped_lock lock(state.mutex);
         for (auto & buffer : state.active) {
-            // The sequentially consistent exchange and load pair with admission's store and load.
-            while (buffer.busy_epoch.load(std::memory_order_seq_cst) == epoch) std::this_thread::yield();
+            // Quiesced membarrier (or seq_cst fallback) pairs with writer admission; acquire pairs with release on exit.
+            while (buffer.busy_epoch.load(busy_order) == epoch) std::this_thread::yield();
             if (success) success = publish(output.get(), marks.get(), buffer);
             buffer.intervals.clear();
             buffer.marks.clear();

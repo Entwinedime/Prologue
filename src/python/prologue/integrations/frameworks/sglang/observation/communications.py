@@ -9,6 +9,7 @@ from functools import partial
 from time import CLOCK_MONOTONIC_RAW, clock_gettime_ns
 from typing import TYPE_CHECKING, Any
 
+import torch
 import torch.distributed as distributed
 
 from prologue.common.capture import CapturedCall, JsonObject, ScopeParameters, ShapeRule
@@ -56,17 +57,73 @@ class DeviceCollectiveCuts:
     """Keep structural and CPU-only observations on the same native call boundaries."""
 
     def __init__(
-        self, scopes: "NativeCommunications | NativeHostSamples",
+        self,
+        scopes: "NativeCommunications | NativeHostSamples",
         record_auxiliary: Callable[[int], None] | None = None,
+        *,
+        observe_all_reduce: Callable[[Callable[..., Any], Any, "torch.Tensor", int], Any] | None = None,
+        single_thread: bool = False,
     ) -> None:
         self.scopes = scopes
         self.record_auxiliary = record_auxiliary
+        self._observe_all_reduce = observe_all_reduce
         self.enclosing = ContextVar("native_communication", default=False)
+        self._single_thread = single_thread
+        self._enclosing = False
+
+    def _guard_enclosing(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._single_thread:
+            self._enclosing = True
+            try:
+                return call(*args, **kwargs)
+            finally:
+                self._enclosing = False
+
+        token = self.enclosing.set(True)
+        try:
+            return call(*args, **kwargs)
+        finally:
+            self.enclosing.reset(token)
+
+    def invoke_all_reduce(
+        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any,
+    ) -> Any:
+        scopes = self.scopes
+        if (
+            not scopes.enabled or group.world_size == 1
+            or (self._enclosing if self._single_thread else self.enclosing.get())
+        ):
+            return original(group, *args, **kwargs)
+
+        record_auxiliary = self.record_auxiliary
+        enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if record_auxiliary is not None else None
+        if len(args) == 1 and not kwargs and isinstance(args[0], torch.Tensor):
+            tensor = args[0]
+            wrong_device = tensor.is_cpu if self.device_type == "npu" else tensor.device.type != self.device_type
+            if wrong_device:
+                if enter_ns is not None:
+                    record_auxiliary(enter_ns)
+                return original(group, tensor)
+
+            if self._observe_all_reduce is not None:
+                entered = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if enter_ns is None else enter_ns
+                return self._guard_enclosing(self._observe_all_reduce, original, group, tensor, entered)
+
+            operand = None if scopes.collective_at_root else CollectiveOperand(group, tensor)
+            return self.exchange(
+                original, ("communication", group.device_group, None, operand), enter_ns, group, tensor
+            )
+
+        exchange = self.group_operands(signature, original, group, args, kwargs)
+        return self.exchange(original, exchange, enter_ns, group, *args, **kwargs)
 
     def invoke(
         self, signature: inspect.Signature, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any,
     ) -> Any:
-        if not self.scopes.enabled or group.world_size == 1 or self.enclosing.get():
+        if (
+            not self.scopes.enabled or group.world_size == 1
+            or (self._enclosing if self._single_thread else self.enclosing.get())
+        ):
             return original(group, *args, **kwargs)
 
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if self.record_auxiliary is not None else None
@@ -77,13 +134,9 @@ class DeviceCollectiveCuts:
         self, signature: inspect.Signature, original: Callable[..., Any], group: Any, args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> CollectiveExchange | None:
-        # The native all_reduce hot path has one positional tensor and no optional arguments to bind.
-        if original.__name__ == "all_reduce" and len(args) == 1 and not kwargs:
-            arguments = {"input_": args[0]}
-        else:
-            bound = signature.bind(group, *args, **kwargs)
-            bound.apply_defaults()
-            arguments = bound.arguments
+        bound = signature.bind(group, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
 
         tensors = tensor_ports(arguments, "arguments", self.proxy_type)
         if not any(tensor.device.type == self.device_type for _, tensor in tensors):
@@ -110,7 +163,7 @@ class DeviceCollectiveCuts:
         return role, group.device_group, root_rank, operand
 
     def distributed(self, signature: inspect.Signature, original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        if not self.scopes.enabled or self.enclosing.get():
+        if (self._enclosing if self._single_thread else self.enclosing.get()) or not self.scopes.enabled:
             return original(*args, **kwargs)
 
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if self.record_auxiliary is not None else None
@@ -172,13 +225,9 @@ class DeviceCollectiveCuts:
 
         # Public group methods may call each other; record one scope for each native exchange.
         run = partial(original, *args, **kwargs)
-        token = self.enclosing.set(True)
-        try:
-            if entered is None:
-                return self.scopes.observe_exchange(original, *exchange, run)
-            return self.scopes.observe_exchange(original, *exchange, run, entered=entered)
-        finally:
-            self.enclosing.reset(token)
+        if entered is None:
+            return self._guard_enclosing(self.scopes.observe_exchange, original, *exchange, run)
+        return self._guard_enclosing(self.scopes.observe_exchange, original, *exchange, run, entered=entered)
 
     def install(self, expert_exchange: Callable[..., Any] | None = None) -> None:
         GroupCoordinator = resolve(SYMBOLS.group_coordinator)
@@ -198,7 +247,9 @@ class DeviceCollectiveCuts:
             "broadcast",
         ):
             target = f"{SYMBOLS.group_coordinator}.{name}"
-            HookTable.around(target, partial(self.invoke, inspect.signature(getattr(GroupCoordinator, name))))
+            sig = inspect.signature(getattr(GroupCoordinator, name))
+            handler = self.invoke_all_reduce if name == "all_reduce" else self.invoke
+            HookTable.around(target, partial(handler, sig))
 
         for name in ("all_gather_into_tensor", "reduce_scatter_tensor", "all_to_all_single",
                      "all_gather", "all_reduce", "broadcast"):

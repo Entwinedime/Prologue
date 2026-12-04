@@ -1,13 +1,21 @@
 --- a/torch_npu/csrc/toolkit/profiler/src/data_dumper.cpp
 +++ b/torch_npu/csrc/toolkit/profiler/src/data_dumper.cpp
-@@ -1,4 +1,6 @@
+@@ -1,18 +1,29 @@
  #include <unistd.h>
-+
-+#include <cstdint>
  
- #include <vector>
- #include <map>
-@@ -10,6 +12,9 @@
+-#include <vector>
+-#include <map>
++#include <atomic>
++#include <cstdint>
+ #include <fstream>
+-#include <sys/types.h>
++#include <map>
+ #include <sys/stat.h>
++#include <sys/types.h>
++#include <vector>
+ 
++#include "timing_op_mark_store.hpp"
+ #include "torch_npu/csrc/toolkit/profiler/inc/data_dumper.h"
  #include "torch_npu/csrc/toolkit/profiler/common/utils.h"
  #include "torch_npu/csrc/core/npu/npu_log.h"
  
@@ -17,7 +25,27 @@
  namespace torch_npu {
  namespace toolkit {
  namespace profiler {
-@@ -45,10 +50,13 @@
++namespace {
++
++using TimingOpMarks = prologue::ascend::TimingOpMarkStore<DataDumper, BaseReportData>;
++
++} // namespace
+ DataDumper::DataDumper() : path_(""), start_(false), init_(false) {}
+ 
+ DataDumper::~DataDumper()
+@@ -30,9 +41,10 @@
+ void DataDumper::UnInit()
+ {
+     if (init_.load()) {
++        start_.store(false, std::memory_order_seq_cst);
++        (void)TimingOpMarks::instance().drain(this);
+         data_chunk_buf_.UnInit();
+         init_.store(false);
+-        start_.store(false);
+         for (auto &f : fd_map_) {
+             if (f.second != nullptr) {
+                 fclose(f.second);
+@@ -45,16 +57,20 @@
  
  void DataDumper::Start()
  {
@@ -25,44 +53,88 @@
 +    if (!init_.load()) {
          return;
      }
-     start_.store(true);
+-    start_.store(true);
++    TimingOpMarks::instance().prepare();
++    start_.store(true, std::memory_order_release);
 +    if (Thread::Start() != 0) {
-+        start_.store(false);
++        start_.store(false, std::memory_order_seq_cst);
 +    }
  }
  
  void DataDumper::Stop()
-@@ -90,11 +98,15 @@
+ {
+-    if (start_.load() == true) {
+-        start_.store(false);
++    if (start_.load(std::memory_order_acquire) == true) {
++        start_.store(false, std::memory_order_seq_cst);
+         Thread::Stop();
+     }
+     Flush();
+@@ -90,20 +106,40 @@
  
  void DataDumper::Run()
  {
 +    const bool timing = prologue_ascend_host_timing_active && prologue_ascend_host_timing_active();
-+
-+    // Keep encoding and writes outside host measurement while the existing buffer has headroom.
-+    const auto notify_at = timing ? data_chunk_buf_.Capacity() / 2 : kNotifyInterval;
++    const useconds_t wait_us = timing ? 25000 : kMaxWaitTimeUs;
      for (;;) {
-         if (!start_.load()) {
+-        if (!start_.load()) {
++        if (!start_.load(std::memory_order_acquire)) {
              break;
          }
 -        if (data_chunk_buf_.Size() > kNotifyInterval) {
-+        if (data_chunk_buf_.Size() > notify_at) {
++        if (!timing && data_chunk_buf_.Size() > kNotifyInterval) {
              GatherAndDumpData();
          } else {
-             usleep(kMaxWaitTimeUs);
-@@ -114,7 +126,11 @@
-     if (C10_UNLIKELY(!start_.load() || data == nullptr)) {
-         return;
+-            usleep(kMaxWaitTimeUs);
++            usleep(wait_us);
+         }
      }
--    data_chunk_buf_.Push(std::move(data));
-+    const bool observe = prologue_ascend_queue_mark_recorded && prologue_ascend_host_timing_active && prologue_ascend_host_timing_active() && data->tag == "torch.op_mark";
-+    const auto counter = observe ? static_cast<const OpMarkData &>(*data).time_ns : 0;
-+    if (data_chunk_buf_.Push(std::move(data)) && observe) {
-+        prologue_ascend_queue_mark_recorded(counter);
-+    }
  }
  
- void DataDumper::Dump(const std::map<std::string, std::vector<uint8_t>> &dataMap)
-@@ -173,10 +189,13 @@
+ void DataDumper::Flush()
+ {
++    auto timing_marks = TimingOpMarks::instance().drain(this);
++    if (!timing_marks.empty()) {
++        std::vector<uint8_t> encoded;
++        encoded.reserve(timing_marks.size() * 80);
++        for (auto &item : timing_marks) {
++            if (item == nullptr) {
++                continue;
++            }
++            auto chunk = item->encode();
++            encoded.insert(encoded.end(), chunk.cbegin(), chunk.cend());
++        }
++        if (!encoded.empty()) {
++            Utils::CreateDir(this->path_);
++            std::map<std::string, std::vector<uint8_t>> dataMap;
++            dataMap.emplace("torch.op_mark", std::move(encoded));
++            Dump(dataMap);
++        }
++    }
+     while (data_chunk_buf_.Size() != 0) {
+         GatherAndDumpData();
+     }
+@@ -111,7 +147,18 @@
+ 
+ void DataDumper::Report(std::unique_ptr<BaseReportData> data)
+ {
+-    if (C10_UNLIKELY(!start_.load() || data == nullptr)) {
++    if (C10_UNLIKELY(!start_.load(std::memory_order_acquire) || data == nullptr)) {
++        return;
++    }
++    if (prologue_ascend_host_timing_active && prologue_ascend_host_timing_active()) {
++        if (data->tag != "torch.op_mark") {
++            return;
++        }
++        const auto counter = static_cast<const OpMarkData &>(*data).time_ns;
++        if (TimingOpMarks::instance().record(this, start_, std::move(data)) &&
++            prologue_ascend_queue_mark_recorded) {
++            prologue_ascend_queue_mark_recorded(counter);
++        }
+         return;
+     }
+     data_chunk_buf_.Push(std::move(data));
+@@ -173,10 +220,13 @@
  
  void TraceDataDumper::Start()
  {
@@ -77,14 +149,21 @@
  }
  
  void TraceDataDumper::Stop()
---- a/torch_npu/csrc/toolkit/profiler/common/ring_buffer.h
-+++ b/torch_npu/csrc/toolkit/profiler/common/ring_buffer.h
-@@ -107,6 +107,8 @@
-         return true;
-     }
+@@ -194,6 +244,8 @@
  
-+    size_t Capacity() const { return capacity_; }
-+
-     size_t Size()
-     {
-         size_t curr_read_index = read_index_.load(std::memory_order_relaxed);
+ void TraceDataDumper::Run()
+ {
++    const bool timing = prologue_ascend_host_timing_active && prologue_ascend_host_timing_active();
++    const useconds_t wait_us = timing ? 25000 : kMaxWaitTimeUs;
+     while (true) {
+         if (!start_.load()) {
+             break;
+@@ -201,7 +253,7 @@
+         if (trace_data_buf_.Size() > 0) {
+             FlushTraceData();
+         } else {
+-            usleep(kMaxWaitTimeUs);
++            usleep(wait_us);
+         }
+     }
+ }

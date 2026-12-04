@@ -12,14 +12,12 @@ extern std::atomic<Observation> observation;
 class RuntimeSample {
 public:
     explicit RuntimeSample(const char * name, bool enabled = true) noexcept;
-    void enter() noexcept;
     void finish(int result, std::uint32_t tasks = 0, std::size_t bytes = 0, int direction = -1, const void * source = nullptr) const noexcept;
 
 private:
     const char * name_;
     std::uint64_t epoch_;
     std::int64_t before_;
-    std::int64_t begin_ = 0;
 };
 
 extern "C" bool prologue_ascend_host_timing_active() noexcept;

@@ -579,9 +579,12 @@ assert not {"torch", "torch_npu"} & sys.modules.keys()
 
     @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
     def test_host_timing_records_leaf_and_embedding_local_scopes(self) -> None:
+        import gc
+
         import torch
+        from prologue.common.timing import GcIsolation
         from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
-        from prologue.integrations.frameworks.sglang.observation.timing import NativeHostSamples
+        from prologue.integrations.frameworks.sglang.observation.timing import BatchTiming, NativeHostSamples
         from prologue.integrations.platforms.ascend.runtime.profiling import AscendHostProfile
 
         samples = NativeHostSamples(
@@ -590,39 +593,371 @@ assert not {"torch", "torch_npu"} & sys.modules.keys()
             AscendHostProfile,
         )
         samples.enabled = True
-        samples.batch_dimensions = {"model_tokens": 4, "input_tokens": 4, "model_members": 2}
         samples.groups = SimpleNamespace(name=lambda _group: "tp")
 
+        # Pass B hooks only paged_attention kernels; the 6 pure-async NPU primitive leaves are device-only.
         with patch.object(HookTable, "install", autospec=True) as hook_group:
             samples.install_leaves()
             targets = {spec.target for spec in hook_group.call_args.args[0].specs}
-            self.assertIn(f"{SYMBOLS.unquantized_linear_method}.apply", targets)
-            self.assertTrue(set(dict(ModelScopes.attention_kernels)) <= targets)
+            self.assertEqual(targets, set(dict(ModelScopes.attention_kernels)))
+            self.assertNotIn(f"{SYMBOLS.unquantized_linear_method}.apply", targets)
+            self.assertNotIn(f"{SYMBOLS.rms_norm}.forward_npu", targets)
+            self.assertNotIn(f"{SYMBOLS.silu_and_mul}.forward_npu", targets)
+            self.assertNotIn(f"{SYMBOLS.rotary_embedding}.forward_npu", targets)
+            self.assertNotIn(f"{SYMBOLS.mha_pool}.set_kv_buffer", targets)
 
         class VocabParallelEmbedding:
             tp_size = 2
             weight = torch.zeros((8, 4), dtype=torch.bfloat16)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
-                samples.observe_exchange(self.forward, "communication", object(), None, None, lambda: x, entered=None)
+                samples.observe_all_reduce(self.all_reduce, object(), x, 10)
                 return x
 
-        emb = VocabParallelEmbedding()
-        with samples.scope("embedding", "model.embed_tokens", "test.VocabParallelEmbedding") as outer:
-            self.assertTrue(samples.has_symbolic_rows(torch.zeros((4, 8))))
-            self.assertFalse(samples.has_symbolic_rows(torch.zeros((7, 8))))
-            samples.timed_embedding(emb, outer, emb.forward, torch.zeros(4, dtype=torch.int64))
+            def all_reduce(self, _group: object, tensor: torch.Tensor) -> torch.Tensor:
+                return tensor
 
-        recorded = [(s["parent"], s["role"], s["site"], s["implementation"]) for s in samples.scopes[1:]]
+        emb = VocabParallelEmbedding()
+        original_forward = emb.forward
+        samples.attach("model.embed_tokens", "embedding", emb)
+        emb.forward(torch.zeros((4, 8), dtype=torch.bfloat16))
+
+        materialized = samples.scopes
+        recorded = [(s["parent"], s["role"], s["site"], s["implementation"]) for s in materialized[1:]]
         self.assertEqual(
             recorded,
             [
-                (0, "embedding", "model.embed_tokens", "test.VocabParallelEmbedding"),
-                (1, "embedding.local", emb.forward.__qualname__, type(emb).__qualname__),
-                (1, "communication", emb.forward.__qualname__, f"{__name__}.{emb.forward.__qualname__}"),
+                (0, "embedding", "model.embed_tokens", f"{type(emb).__module__}.{type(emb).__qualname__}"),
+                (1, "embedding.local", original_forward.__qualname__, type(emb).__qualname__),
+                (
+                    1,
+                    "communication",
+                    emb.all_reduce.__qualname__,
+                    f"{emb.all_reduce.__module__}.{emb.all_reduce.__qualname__}",
+                ),
             ],
         )
-        self.assertLessEqual(samples.scopes[2]["raw_interval"][1], samples.scopes[3]["raw_interval"][0])
+        self.assertEqual(materialized[3]["parameters"], {"extent_0": 4, "extent_1": 8})
+        self.assertLessEqual(materialized[2]["raw_interval"][1], materialized[3]["raw_interval"][0])
+        self.assertTrue(all(isinstance(item, tuple) and len(item) == 3 for item in samples.auxiliary_intervals))
+
+        # BatchTiming records compact tuples on the hot path and materializes standard dicts in document().
+        window = SimpleNamespace(phase="source", drained=False)
+        batch_timing = BatchTiming(window, {"r0": "req-0"})
+        mode = SimpleNamespace(
+            is_mixed=lambda: False, is_extend=lambda: False, is_prebuilt=lambda: False, is_decode=lambda: True
+        )
+        batch = SimpleNamespace(
+            reqs=[SimpleNamespace(rid="r0", req_pool_idx=1)],
+            seq_lens_cpu=torch.tensor([17]),
+            forward_mode=mode,
+            decoding_reqs=(),
+        )
+        batch_timing.invoke("run_batch", lambda _s, _b: "ok", object(), batch)
+        doc = batch_timing.document()
+        self.assertEqual(doc["clock"], "monotonic_raw_ns")
+        self.assertEqual(len(doc["calls"]), 1)
+        self.assertEqual(
+            doc["calls"][0]["work"],
+            {"phase": "decode", "members": [{"id": "req-0", "new_tokens": 1, "context_tokens": 16, "phase": "decode"}]},
+        )
+
+        # GcIsolation disables cyclic GC inside a live window and restores prior state even across exceptions.
+        was_enabled = gc.isenabled()
+        try:
+            gc.enable()
+            with self.assertRaises(RuntimeError), GcIsolation():
+                self.assertFalse(gc.isenabled())
+                raise RuntimeError("boom")
+            self.assertTrue(gc.isenabled())
+            gc.disable()
+            with GcIsolation():
+                self.assertFalse(gc.isenabled())
+            self.assertFalse(gc.isenabled())
+        finally:
+            if was_enabled:
+                gc.enable()
+            else:
+                gc.disable()
+
+    @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
+    def test_host_timing_sync_parent_context_and_single_source_contracts(self) -> None:
+        import inspect
+        import threading
+
+        import torch
+        from prologue.integrations.frameworks.sglang.observation.communications import DeviceCollectiveCuts
+        from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
+        from prologue.integrations.frameworks.sglang.observation.timing import BatchTiming, NativeHostSamples
+        from prologue.integrations.platforms.ascend.runtime.profiling import AscendHostProfile
+
+        # pp_size > 1 routes all parent reads/writes through ContextVar and always records real OS thread IDs.
+        with patch("prologue.integrations.frameworks.sglang.observation.timing.CpuProtocol"):
+            samples = NativeHostSamples(
+                {},
+                {"mode": "null", "rank_offset": 0, "ep_size": 1, "pp_size": 2, "native_participants": [0, 1]},
+                AscendHostProfile,
+            )
+        samples.enabled = True
+        samples._thread_id = 0
+        main_tid = threading.get_native_id()
+        peer_observed: dict[str, object] = {}
+
+        class Layer:
+            is_cross_attention = False
+            qk_head_dim = 128
+            v_head_dim = 128
+            tp_k_head_num = 4
+            tp_v_head_num = 4
+
+            def forward(self, fn: object) -> object:
+                return fn()
+
+        layer = Layer()
+        samples.attach("model.layers.0.self_attn", "attention", layer)
+
+        def peer_probe() -> None:
+            peer_observed["parent"] = samples.parent.get()
+            peer_observed["at_root"] = samples.collective_at_root
+            peer_observed["tid"] = threading.get_native_id()
+            samples.record_auxiliary(100)
+            with samples.scope("peer_scope", "peer", "peer.impl"):
+                peer_observed["nested_parent"] = samples.parent.get()
+
+        def inside_attention() -> None:
+            self.assertEqual(samples.parent.get(), 1)
+            self.assertFalse(samples.collective_at_root)
+            worker = threading.Thread(target=peer_probe)
+            worker.start()
+            worker.join()
+            self.assertEqual(samples.parent.get(), 1)
+
+        layer.forward(inside_attention)
+        self.assertEqual(samples.parent.get(), 0)
+        self.assertTrue(samples.collective_at_root)
+        self.assertEqual(peer_observed["parent"], 0)
+        self.assertTrue(peer_observed["at_root"])
+        self.assertEqual(peer_observed["nested_parent"], 2)
+        self.assertNotEqual(peer_observed["tid"], main_tid)
+        self.assertEqual(samples.scopes[1]["thread"], main_tid)
+        self.assertEqual(samples.scopes[2]["parent"], 0)
+        self.assertEqual(samples.scopes[2]["thread"], peer_observed["tid"])
+        self.assertTrue(
+            any(tid == peer_observed["tid"] and begin == 100 for tid, begin, _ in samples.auxiliary_intervals)
+        )
+
+        # Single-source attention_layer_supported / attention_call_supported drives Pass B hooks with layer caching.
+        samples.reset()
+        samples.batch_phase = "decode"
+        kernel_hook = samples._attention_kernel_hook("fia")
+
+        def fake_fia(*_args: object, **_kwargs: object) -> str:
+            return "ran"
+
+        with patch.object(
+            ModelScopes, "attention_layer_supported", wraps=ModelScopes.attention_layer_supported
+        ) as layer_check:
+
+            def run_kernels() -> None:
+                self.assertEqual(kernel_hook(fake_fia, input_layout="TND"), "ran")
+                self.assertEqual(kernel_hook(fake_fia, input_layout="TND"), "ran")
+                self.assertEqual(kernel_hook(fake_fia, input_layout="BNSD"), "ran")
+                self.assertEqual(kernel_hook(fake_fia, input_layout="TND", query_rope=object()), "ran")
+
+            layer.forward(run_kernels)
+            self.assertEqual(layer_check.call_count, 1)
+
+        kernel_roles = [scope["role"] for scope in samples.scopes[1:]]
+        self.assertEqual(kernel_roles, ["attention", "paged_attention", "paged_attention"])
+
+        # DeviceCollectiveCuts routes single-tensor all_reduce via an explicit callback (no private _site_info).
+        observed_calls: list[tuple[object, object, int]] = []
+        fake_scopes = SimpleNamespace(enabled=True, collective_at_root=False)
+
+        def record_all_reduce(orig: object, grp: object, tensor_arg: torch.Tensor, entered: int) -> torch.Tensor:
+            observed_calls.append((orig, grp, entered))
+            return orig(grp, tensor_arg)
+
+        cuts = DeviceCollectiveCuts(
+            fake_scopes,
+            lambda _entered: None,
+            observe_all_reduce=record_all_reduce,
+            single_thread=True,
+        )
+        cuts.device_type = "cpu"
+        cuts.proxy_type = ()
+
+        def fake_all_reduce(group: object, input_: torch.Tensor) -> torch.Tensor:
+            return input_
+
+        group = SimpleNamespace(world_size=2)
+        tensor = torch.zeros((2, 4))
+        result = cuts.invoke_all_reduce(inspect.signature(fake_all_reduce), fake_all_reduce, group, tensor)
+        self.assertIs(result, tensor)
+        self.assertEqual(len(observed_calls), 1)
+        self.assertFalse(cuts._enclosing)
+
+        # BatchTiming delegates member extraction to BatchTensors.members() (mixed prefill + decode single source).
+        window = SimpleNamespace(phase="source", drained=False)
+        batch_timing = BatchTiming(window, {"r0": "req-0", "r1": "req-1"})
+        mixed_mode = SimpleNamespace(
+            is_mixed=lambda: True, is_extend=lambda: True, is_prebuilt=lambda: False, is_decode=lambda: False
+        )
+        req0 = SimpleNamespace(rid="r0", req_pool_idx=0)
+        req1 = SimpleNamespace(rid="r1", req_pool_idx=1)
+        mixed_batch = SimpleNamespace(
+            reqs=[req0, req1],
+            seq_lens_cpu=torch.tensor([64, 21]),
+            extend_lens=[64, 1],
+            forward_mode=mixed_mode,
+            decoding_reqs=[req1],
+        )
+        batch_timing.invoke("run_batch", lambda _s, _b: "ok", object(), mixed_batch)
+        self.assertEqual(
+            batch_timing.document()["calls"][0]["work"],
+            {
+                "phase": "mixed",
+                "members": [
+                    {"id": "req-0", "new_tokens": 64, "context_tokens": 0, "phase": "prefill"},
+                    {"id": "req-1", "new_tokens": 1, "context_tokens": 20, "phase": "decode"},
+                ],
+            },
+        )
+
+    def test_ascend_thread_activity_excludes_clock_thread_by_native_id(self) -> None:
+        import threading
+
+        from prologue.integrations.platforms.ascend.runtime.profiling import AscendThreadActivity
+
+        self.assertEqual(AscendThreadActivity.observer_threads, frozenset({"NPUProfiler"}))
+        ready = threading.Event()
+        stop = threading.Event()
+
+        def run() -> None:
+            ready.set()
+            stop.wait(5.0)
+
+        thread = threading.Thread(target=run, name="prologue-clock", daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(5.0))
+            clock_tid = thread.native_id
+            self.assertIsNotNone(clock_tid)
+            self.assertIn(clock_tid, AscendThreadActivity._observed_threads())
+            self.assertNotIn(clock_tid, AscendThreadActivity._observed_threads(exclude={clock_tid}))
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+
+    def test_device_only_leaf_decouples_host_billing_and_pairs_with_pass_b(self) -> None:
+        from prologue.integrations.frameworks.sglang.acquisition.host_calls import NativeHostCalls
+        from prologue.integrations.platforms.ascend.analysis.observation import ObservedPorts
+
+        events: list[str] = []
+
+        class StubRuntime:
+            def __init__(self) -> None:
+                self.points: list[dict[str, object]] = []
+
+            def point(self, scope: int, side: str, _stream: object = None) -> int:
+                idx = len(self.points)
+                self.points.append({"scope": scope, "side": side})
+                events.append(f"point:{scope}:{side}")
+                return idx
+
+            def scope(self, name: str) -> object:
+                events.append(f"scope:{name}")
+                return nullcontext()
+
+        runtime = StubRuntime()
+        capture = SemanticCapture(runtime)
+        step = primitives.dense_gemm(BF16, "dense_nd", 16, 16, "model_tokens")
+        with capture.call("layer", "model.layers.0", "DecoderLayer", parameters={"model_tokens": 4}, device=True):
+            parent_before = capture.current.get()
+            with capture.call("dense_gemm", "Linear.apply", "Linear.apply", device=True, device_only=True) as leaf:
+                leaf.record["primitives"] = [step]
+                # Device-only leaf must not steal capture.current or emit a host prologue.scope marker.
+                self.assertEqual(capture.current.get(), parent_before)
+
+        self.assertEqual(capture.scopes[2]["device_only"], True)
+        self.assertEqual(capture.scopes[2]["parent"], 1)
+        self.assertEqual(
+            events,
+            ["point:1:entry", "scope:prologue.scope/1", "point:2:entry", "point:2:return", "point:1:return"],
+        )
+
+        # Pass A (with device_only leaf) pairs cleanly against Pass B (without the leaf).
+        pass_b_scopes = [
+            {"id": 0, "parent": None, "role": "window", "site": "", "implementation": "", "work": {}, "bindings": {}},
+            {
+                "id": 1,
+                "parent": 0,
+                "role": "layer",
+                "site": "model.layers.0",
+                "implementation": "DecoderLayer",
+                "work": {},
+                "bindings": {},
+            },
+        ]
+        pairs, unmatched = NativeHostCalls(capture.scopes).exact_pairs(NativeHostCalls(pass_b_scopes))
+        self.assertEqual((pairs, unmatched), ({1: 1}, 0))
+
+        # ObservedSpans + ObservedPorts omits call.enter/call.return for device_only leaf while keeping device spans.
+        tasks = [
+            StreamCommand(
+                SimpleNamespace(stream=1, record=SimpleNamespace(task_type="AI_CORE", name="gemm"), service=None),
+                10,
+                16,
+            )
+        ]
+        points = {
+            0: SimpleNamespace(stream=1, task=SimpleNamespace(end=2)),
+            1: SimpleNamespace(stream=1, task=SimpleNamespace(end=8)),
+            2: SimpleNamespace(stream=1, task=SimpleNamespace(end=18)),
+            3: SimpleNamespace(stream=1, task=SimpleNamespace(end=20)),
+        }
+        trace = SimpleNamespace(
+            scopes={1: Interval(100, 200, 7, SimpleNamespace(name="prologue.scope/1"))},
+            dequeue={},
+            enqueue={},
+            runtime=[],
+            device_points=points,
+            auxiliary=lambda _: False,
+            outside_window=lambda _: False,
+            origin=lambda api: api,
+        )
+        streams = SimpleNamespace(
+            task=lambda task: task,
+            commands=[],
+            native_calls=[],
+            payload=tasks,
+            posting=lambda _task: ("halSqTaskSend", Interval(120, 125, 7, {})),
+        )
+        raw = {"scopes": capture.scopes, "points": runtime.points, "state_queries": []}
+        with patch("prologue.integrations.platforms.ascend.analysis.spans.StreamCommands", return_value=streams):
+            graph = ObservedSpans(0, raw, trace, evidence=False)
+        graph.host_spans()
+        graph.device_spans()
+        queues = QueueDependencies(graph)
+        ports = ObservedPorts(graph, queues)
+        ports.call_ports()
+        queues.submissions()
+
+        self.assertIn(1, graph.host)
+        self.assertNotIn(2, graph.host)
+        self.assertIn(2, graph.device)
+        leaf_port_names = {port["name"] for port in graph.scopes[2]["ports"]}
+        self.assertEqual(leaf_port_names, {"device.enter", "device.complete"})
+        self.assertEqual(
+            graph.dependencies,
+            [
+                {
+                    "kind": "submission",
+                    "source": {"span": graph.host[1], "order": 120},
+                    "target": {"span": graph.device[2], "order": 10},
+                }
+            ],
+        )
 
 
 def roundtrip_facts(samples: dict[str, JsonObject]) -> JsonObject:
@@ -987,6 +1322,128 @@ class EngineRoundtripTests(TestCase):
             self.assertEqual(
                 {e["failure"]["primitive"] for e in estimates[len(samples) :]}, {"config_residual", "host_interval"}
             )
+
+    def test_device_only_leaf_roundtrips_through_engine_projection_and_templates(self) -> None:
+        step = primitives.dense_gemm(BF16, "dense_nd", 16, 16, "model_tokens")
+        facts = roundtrip_facts({})
+        facts["resources"] = [
+            {
+                "rank": 0,
+                "identity": "thread/1",
+                "kind": "thread",
+                "role": "control",
+                "serial": True,
+                "observed": True,
+                "payload": [],
+            },
+            {
+                "rank": 0,
+                "identity": "thread/2",
+                "kind": "thread",
+                "role": "submission",
+                "serial": True,
+                "observed": True,
+                "payload": [],
+            },
+            {
+                "rank": 0,
+                "identity": "stream/0",
+                "kind": "stream",
+                "role": "execution",
+                "serial": True,
+                "observed": True,
+                "payload": [[10, 20]],
+            },
+        ]
+        layer_scope = facts["scopes"][0] | {
+            "role": "layer",
+            "site": "model.layers.0",
+            "implementation": "DecoderLayer",
+            "parent": 0,
+            "parameters": {"model_tokens": 4},
+            "ports": [
+                {
+                    "name": "call.enter",
+                    "direction": "input",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 0, "order": 100},
+                },
+                {
+                    "name": "call.return",
+                    "direction": "output",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 0, "order": 150},
+                },
+                {
+                    "name": "device.enter",
+                    "direction": "input",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 2, "order": 10},
+                },
+                {
+                    "name": "device.complete",
+                    "direction": "output",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 2, "order": 20},
+                },
+            ],
+        }
+        leaf_scope = facts["scopes"][0] | {
+            "role": "dense_gemm",
+            "site": "Linear.apply",
+            "implementation": "Linear.apply",
+            "parent": 1,
+            "parameters": {"model_tokens": 4},
+            "arguments": {"model_tokens": "model_tokens"},
+            "ports": [
+                {
+                    "name": "device.enter",
+                    "direction": "input",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 3, "order": 10},
+                },
+                {
+                    "name": "device.complete",
+                    "direction": "output",
+                    "use": "control",
+                    "relation": "control",
+                    "at": {"span": 3, "order": 20},
+                },
+            ],
+        }
+        facts["scopes"].extend((layer_scope, leaf_scope))
+        facts["spans"] = [
+            {"scope": 1, "resource": 0, "kind": "host", "begin": 100, "end": 150},
+            {"scope": 1, "resource": 1, "kind": "host", "begin": 110, "end": 140},
+            {"scope": 1, "resource": 2, "kind": "device", "begin": 10, "end": 20},
+            {"scope": 2, "resource": 2, "kind": "device", "begin": 10, "end": 20, "primitives": [step]},
+        ]
+        facts["dependencies"] = [
+            {"kind": "submission", "source": {"span": 0, "order": 105}, "target": {"span": 1, "order": 110}},
+            {"kind": "submission", "source": {"span": 1, "order": 120}, "target": {"span": 3, "order": 10}},
+        ]
+        facts["measurements"] = {
+            "window_ns": [100, 150],
+            "clock": "test",
+            "coordinates": [{"resource": 0, "order": order, "time_ns": order} for order in (100, 105, 150)]
+            + [{"resource": 1, "order": order, "time_ns": order} for order in (110, 120, 140)]
+            + [{"resource": 2, "order": order, "time_ns": order} for order in (10, 20)],
+        }
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            write_json(path / "facts.json", facts)
+            self.engine(path, "project", "facts.json", "graph.json", "--evidence")
+            graph = read_json(path / "graph.json")
+            self.assertEqual([w["scope"] for w in graph["work"] if w["kind"] == "host"], [1, 1, 1, 1])
+            self.assertEqual([w["scope"] for w in graph["work"] if w.get("primitives")], [2])
+            self.engine(path, "templates", "graph.json", "templates.json")
+            templates = read_json(path / "templates.json")
+            self.assertEqual(len(templates["entries"]), 1)
 
     @staticmethod
     def engine(directory: Path, *args: str) -> None:

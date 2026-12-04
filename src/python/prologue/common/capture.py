@@ -88,14 +88,22 @@ class CapturedCall:
     identity.
     """
 
-    def __init__(self, capture: "SemanticCapture", record: dict[str, Any], device: bool, stream: Any) -> None:
+    def __init__(
+        self, capture: "SemanticCapture", record: dict[str, Any], device: bool, stream: Any, *,
+        device_only: bool = False,
+    ) -> None:
         self.capture = capture
         self.record = record
         self.identity = record["id"]
         self.device = device
         self.stream = stream
+        self.device_only = device_only
 
     def __enter__(self) -> Self:
+        if self.device_only:
+            self.record["device_entry"] = self.capture.runtime.point(self.identity, "entry", self.stream)
+            return self
+
         self.parent: Token[int] = self.capture.current.set(self.identity)
         try:
             if self.device:
@@ -116,6 +124,12 @@ class CapturedCall:
     def __exit__(
         self, kind: type[BaseException] | None, error: BaseException | None, traceback: TracebackType | None,
     ) -> None:
+        if self.device_only:
+            if error is None:
+                self.record["device_return"] = self.capture.runtime.point(self.identity, "return", self.stream)
+            self.record["complete"] = error is None
+            return
+
         try:
             self.native.__exit__(kind, error, traceback)
             if error is None and self.device:
@@ -184,7 +198,10 @@ class SemanticCapture:
         stream: Any = None,
         parent: int | None = None,
         service: dict[str, Any] | None = None,
+        device_only: bool = False,
     ) -> CapturedCall:
+        if device_only:
+            device = True
         parent = self.current.get() if parent is None else parent
         enclosing = self.scopes[parent]
 
@@ -204,11 +221,13 @@ class SemanticCapture:
                 "thread": threading.get_native_id(),
             }
 
+            if device_only:
+                record["device_only"] = True
             if service is not None:
                 record["service"] = service
             self.scopes.append(record)
 
-        return CapturedCall(self, record, device, stream)
+        return CapturedCall(self, record, device, stream, device_only=device_only)
 
     def reset(self) -> None:
         with self.lock:

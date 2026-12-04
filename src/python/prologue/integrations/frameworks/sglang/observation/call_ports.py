@@ -102,7 +102,18 @@ class NativeCallObservation:
         self, role: str, original: Callable[..., Any], *, parameters: dict[str, int] | None = None,
         arguments: dict[str, ShapeRule] | None = None, work: JsonObject | None = None, device: bool = False,
         stream: Any = None, implementation: str | None = None, primitives: list[PrimitiveStep] | None = None,
+        device_only: bool = False,
     ) -> Iterator[CapturedCall]:
+        if device_only:
+            with self.capture.call(
+                role, original.__qualname__, implementation or native_implementation(original),
+                parameters=parameters, arguments=arguments, work=work, device=True, stream=stream, device_only=True,
+            ) as call:
+                if primitives:
+                    call.record["primitives"] = primitives
+                yield call
+            return
+
         outer = self.capture.current.get() == 0
         try:
             with ExitStack() as contexts:
