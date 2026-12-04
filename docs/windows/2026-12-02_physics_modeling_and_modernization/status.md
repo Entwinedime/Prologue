@@ -8,18 +8,18 @@
 
 ## 一、实时运行配置（Dynamic Control Plane）
 
-- **当前运行模式**：**`AUTONOMOUS`（运行中）** —— 授权范围：**Phase 10 收口 → Phase 11 复杂调度/长流/轻量探针诊断与封版冻结 → Phase 12 单配置外推盲测**，完成 Phase 12 或触发停机护栏后停机汇报
-- **当前活动阶段**：**Phase 11**（复杂调度、长流压力与轻量探针诊断 · 封版前终审诊断轨）
+- **当前运行模式**：**`AUTONOMOUS`（运行中）** —— 授权范围：**Phase 10 收口（已完成）→ Phase 11 复杂调度/长流/轻量探针诊断与封版冻结 → Phase 12 单配置外推盲测 → Phase 13 跨模型/跨拓扑选型与三档共享降本盲测**，完成 **Phase 13** 或触发停机护栏后停机汇报
+- **当前活动阶段**：**Phase 12**（同配置“以小搏大”外推扫描与风险诚实度盲测 · **🔒 冻结盲测轨，零代码回调**）
 - **提交与推送策略**：**`AUTO_LOCAL_COMMIT_ON_PASS`**（用户明确授权：每个 Phase 经双独立审查仲裁 `PASS` 后自动按职责显式本地 `git commit`，**严禁 `git push`、严禁 `git add -A`/`.`、严禁触碰 `.personal/` 与 `docs/note.md`**）
-- **无人值守入口步**：Phase 10 已 `PASS` 收官并本地提交；**Phase 11 现从 `from Plan` 完整闭环起步**（`p11-plan-{a,b}` → `p11-plan-merge` → `p11-impl-r1` + 双只读顾问 `p11-adv-{a,b}-r1` → `p11-rev-{a,b}-r1` → `p11-rev-merge-r1` → 冻结 SHA/镜像 → 转 Phase 12）
+- **无人值守入口步**：Phase 11 已 `PASS` 收官并完成代码与镜像冻结；**Phase 12 现从 `from Plan` 完整闭环起步**（`p12-plan-{a,b}` → `p12-plan-merge` → `p12-impl-r1` + 双只读顾问 `p12-adv-{a,b}-r1` → `p12-rev-{a,b}-r1` → `p12-rev-merge-r1` → 本地 commit → 转 Phase 13），**停止屏障设在 Phase 13 收官之后**
 - **自主护栏与停机条件**：
-  - 物理卡与预算：全程仅使用同 NUMA 6 物理卡 **`[0, 1]`**，**单 Phase 卡时上限 `28,800 card-s`（双卡 4 小时）**；触顶立即干净停机汇报；
+  - 物理卡与预算：Phase 11–12 仅使用同 NUMA 6 物理卡 **`[0, 1]`**，Phase 13 多拓扑按实际并行度选用本机空闲 910B3 物理卡；**单 Phase 卡时上限 `28,800 card-s`**；触顶立即干净停机汇报；
   - 精度与工程双标尺：**全程保持 `< 6%` 精度目标**（TTFT / TPOT / TPS，零 fudging；盲测轨如实披露外推区误差），严格贯彻 **[AGENTS.md](../../../AGENTS.md) §1 与 [swarm-workflow.md](swarm-workflow.md) §4 两大交织工程约束（逻辑设计维度 × 现代代码实现维度）**；
   - Coordinator 严格中立不干扰：`coordinator` 绝不向 `Plan`、`Impl`、`Advisor`、`Review` 夹带个人技术倾向或干预结论，仅负责客观派单、生命周期与文档/提交治理；
   - 迭代效率中庸之道：`Impl` 验证期如遇采集/预测耗时拖慢快速迭代，应先务实降低开销或复用已有资产缩短反馈回路（把握中庸之道，不过度跑偏成无止境支线）；
-  - 主干模型锁定：**`coordinator` / `Plan` / `Impl` / `Review` 全程仅使用 `gemini-4-neon-xhigh`**（Gemini 池剩余 15%；主干配额耗尽立即干净停机汇报）；
+  - 主干模型锁定：**`coordinator` / `Plan` / `Impl` / `Review` 全程仅使用 `gemini-4-neon-xhigh`**（Gemini 池剩余 14%；主干配额耗尽立即干净停机汇报）；
   - **`Impl` 伴随双只读顾问（`Advisor`）**：每轮 `Impl` 同步挂载 `pX-adv-a-rN` & `pX-adv-b-rN`（与 `Impl` 同生命周期、全仓只读、仅在 `Impl` 遇高不确定性深挖问题时同时发问），模型**优先 `claude-opus-5-5-high`**（当前 Opus 5.5 最高档，100% 配额），额度耗尽时无损热切至 **`gemini-4-neon-xhigh`**；
-  - Class 2 放宽策略：中小型机制/抽象缺陷可自主走完整 `Plan → Impl → Review` 闭环修复；遇**重大架构推翻、物理前提不成立、同一合同连续 `REDO > 2` 轮、或完成 Phase 12** 时立即停机汇报。
+  - Class 2 放宽策略：中小型机制/抽象缺陷可自主走完整 `Plan → Impl → Review` 闭环修复；遇**重大架构推翻、物理前提不成立、同一合同连续 `REDO > 2` 轮、或完成 Phase 13** 时立即停机汇报。
 
 | 角色 | 当前生效模型 / 入口 | 备注与热切换状态 |
 | :--- | :--- | :--- |
@@ -34,20 +34,19 @@
 
 ## 二、当前现场资产快照（交接必读基线）
 
-- **开发分支与 Git 基线**：`physics-modeling-and-modernization`（Phase 1–10 全部 `PASS`，Phase 10 收口两笔本地提交即将落盘，仍领先 `origin` @ `699d9d3` 未推送）
-- **当前工作区状态**：干净（Phase 10 全部代码、测试与文档已本地提交；现启动 Phase 11 双独立规划）
-- **本地已验证构建工件与镜像 Digest（匹配当前 R4 修复工作区，CPU 全门禁通过）**：
-  - Release 二进制 `data/phase10/build/prologue`：`sha256:dcd548e6675fe705dd16358be9c0665d6b7283fd52b4ee1667408d913d5af734`（引擎源码零改动）
-  - `prologue-sglang:ubuntu22.04`：`cea8dd1ce3f9`（65/65 `.py` 一致；含重建 `libprologue_ascend_observer.so`、`libprologue_gloo.so`、`libnpu_profiler.so`）
-  - `prologue-control:ubuntu22.04`：`c554e5a1afbd`（36/36 `.py` 一致）
+- **开发分支与 Git 基线**：`physics-modeling-and-modernization`（Phase 1–11 全部 `PASS`，Phase 11 封版代码与文档已完成本地显式提交，仍领先 `origin` @ `699d9d3` 未推送；冻结清单见 `data/phase11/freeze-manifest.json`）
+- **当前工作区状态**：干净（Phase 11 全部改动与报告已本地提交，单配置盲测代码与三镜像正式冻结；现启动 Phase 12 双独立规划）
+- **本地已验证冻结构建工件与镜像 Digest（🔒 Phase 12 冻结基线）**：
+  - Release 二进制 `data/phase11/build/prologue`：`sha256:dcd548e6675fe705dd16358be9c0665d6b7283fd52b4ee1667408d913d5af734`
+  - `prologue-sglang:ubuntu22.04`：`bf38e78e47ac`（65/65 `.py` 与 3 `.so` 100% SHA-256 一致；含 `P11-C1-01` `ProfilerConfig` 单例修复）
+  - `prologue-control:ubuntu22.04`：`d38a2175cc23`（36/36 `.py` 一致）
   - `prologue-modeling:ubuntu24.04`：`714f7f2cf777`
   - `prologue-sglang-env:ubuntu22.04`：`717468ba134a`
-- **受保护实验资产（敏捷期严禁擅自清空）**：
-  - `data/phase10/store/`（S01 历史对照库，release `31105fbe860842f08b2126292742778d`）；
-  - `data/phase10/store-s02-clean/`（S02 采集提速对照库，release `1acb5ad7e6e543b091313d658ddc874c`）；
-  - `data/phase10/store-s03-clean/`（S03 纯核 FA3 终版空库实证库，release `5ca6eebc7be5410795a73e99569b856e`，6 容器 / 8 次加载 / 6.52 min 收敛，TTFT 误差 `0.45%–3.34%`）；
-  - `data/phase10/store-s04-clean/`（S04 全栈观测减负终版空库实证库，release `a6d377948395481e908db5afa3537980`，6 容器 / 8 次加载 / `393.18 s` 原生 / `9m14s` 墙钟，TTFT/TPOT/TPS 全指标 **`0.03%–3.67%`**）；
-  - `data/phase10/analysis/agile-*.json`、`data/phase10/analysis/s04-ablation*/`、`data/phase10/runs/s0{2,3,4}-cold-clean*/`。
+- **受保护实验资产（严禁擅自清空）**：
+  - `data/phase10/store/`、`store-s02-clean/`、`store-s03-clean/`、`store-s04-clean/`（Phase 10 历史对照库）；
+  - `data/phase11/store/`（Phase 11 封版共享库，release `f11668fe0988446ea84d080a20c1e4dc`，含 `base`/`prefix`/`chunked` 3 结构域与全部 Tier 1–3 原语模型）与 `data/phase11/freeze-manifest.json`；
+  - `data/physics-probing/phase1/`（Phase 1 已封存的 24/24 无插桩长流真机参考，供 Phase 12 对齐复用）；
+  - `data/phase10/analysis/`、`data/phase10/runs/`、`data/phase11/analysis/`。
 
 ---
 
@@ -58,7 +57,8 @@
 - **Sprint `S03`（已完成 · 全指标达标）**：[S03-plan](phase10/sprints/S03-fa3-pure-kernel-plan.md) · [S03-report](phase10/sprints/S03-fa3-pure-kernel-report.md) —— 彻底删除 `fa3_api_envelope` 特例并统一纯设备核计时（`device_kernel_profiler`）；全新空库 `data/phase10/store-s03-clean/` 6 容器 / 8 次加载 / `391.05 s` 原生收敛 `2/2 complete`；**TTFT 误差从 `+71.9% / +78.2%` 暴跌至 `0.45%–3.34%`**（`c1` `722.15 ms` vs `726.61/741.59 ms`，`c4` `726.10 ms` vs `751.16/722.83 ms`），TPS 误差收敛至 `-5.3%–-7.2%`，TPOT 剩余 `+8.9%–12.6%`（`+8–11 ms`）已定性为 `host-timing` 间接插桩残留；全套 CPU 门禁（Release/ASan+UBSan 5/5、`ruff`、Py3.12 & Py3.11 55/55）全绿。
 - **阶段代码审查（R1 → 修复 → R2 一致 `PASS`）**：[review-r1.md](phase10/reviews/review-r1.md)（4 Must Fix + 4 Suggestions）→ `p10-fix-r2` 全部闭环并重建双镜像 → [review-r2.md](phase10/reviews/review-r2.md)（双独立审查与仲裁一致 **`PASS` · 0 Must Fix**）；已于 `cb76daf` / `5b56696` / `0554b0c` 完成分层本地提交（未 push）。
 - **Phase 10（已完成 · PASS）**：[phase10/report.md](phase10/report.md) · [review-r4.md](phase10/reviews/review-r4.md) —— R3 捕获的 2 项真实阻塞（`MF-1` `dumper.patch` ARM64 内存序/Dekker/`fork` 缺陷、`MF-2` `timing.py` 9× 样板/`_sync_parent` 读写矛盾/单源漂移）与建议 `#1–#3` 由 `p10-impl-r4` 彻底闭环，R4 双独立审查与仲裁一致裁决 **`PASS`（`0 Must Fix`）**；全链路零 fudging 达成 `0.03%–3.67%` 封印精度、`724/724` 结构对齐（`0` nudge）、空库 `6` 容器 / `9m14s` 闭环，已按授权完成本地分层提交。
-- **当前无人值守流水线**：Phase 11 双独立规划（`p11-plan-{a,b}` → `p11-plan-merge`）→ Phase 11 实施（伴随双只读 `claude-opus-5-5-high` 顾问）与双审冻结 → Phase 12 单配置外推盲测 → 停机汇报。
+- **Phase 11（已完成 · PASS · 🔒 已冻结）**：[phase11/report.md](phase11/report.md) · [review-r2.md](phase11/reviews/review-r2.md) —— 7/7 留出互斥复杂压力场景（长 Prompt 跨 200 页 `extend_naive`、长 Decode、变并发排队、前缀缓存命中、`kv8192` 驱逐、`chunk256`、线上分布切片）全部 `strict` 零外推收敛，21/21 封印 `verify autonomous` 对 3× 无插桩真机中位数核心误差全数 **`< 6%`**（`|P95 TTFT| <= 4.49%`、`|Mean TPOT| <= 5.93%`、`|TPS| <= 4.97%`），3/3 `verify structure` 100% 动作匹配，`--performance-timing` 落盘降 `91%` / 墙钟降 `41–62%` / 畸变降至 `-1.1%..+5.7%`，卡时 `15,265.3 / 28,800 card-s`（53%）；根治 `P11-C1-01`（`ProfilerConfig` 单例）与 `P11-C2-01`（多轴极值前沿 + 无状态 `priming` 含 R1→R2 多步 prefill cohort 拆分与失败晋升闭环），R2 双审全票 `PASS`（`0 Must Fix`、三镜像 `66/66` 全绿），已完成本地提交并冻结 SHA 与三镜像。
+- **当前无人值守流水线**：**Phase 12 单配置外推盲测（冻结轨，零代码回调：`p12-plan-{a,b}` → `p12-plan-merge` → `p12-impl-r1` + 双顾问 → 双审）** → Phase 13 跨模型/跨拓扑选型与三档共享降本盲测 → **停止屏障（Phase 13 收官后停机汇报）**。
 
 ---
 
@@ -77,7 +77,7 @@
 | **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · [review-r2.md](phase8/reviews/review-r2.md) | **已完成（PASS）** |
 | **Phase 9** | 全仓库串行代码质量优化（≥3 轮，Phase 5–8 收尾） | 全仓库（`src/` + `tests/` + `example/` + `docker/` + `docs/design/`） | [phase-9](phases/phase-9-repo-quality-polish.md) | [iter-1](phase9/iter-1/reviews/review-r1.md) · [iter-2](phase9/iter-2/reviews/review-r1.md) · [iter-3](phase9/iter-3/reviews/review-r1.md) · [summary.md](phase9/summary.md) | **已完成（PASS · 收敛）** |
 | **Phase 10** | 冷启动最小全链路闭环与物理对齐诊断 | 诊断轨（空库闭环 + 采集提速 + FA3 纯核 + 全栈观测减负） | [phase-10](phases/phase-10-cold-start-closure-diagnosis.md) | [phase10/plan.md](phase10/plan.md) · [report.md](phase10/report.md) · [review-r4.md](phase10/reviews/review-r4.md) | **已完成（PASS）** |
-| **Phase 11** | 复杂调度、长流压力与轻量探针诊断 | 诊断轨（长流/驱逐/分块/Host 粗化；收官冻结 SHA） | [phase-11](phases/phase-11-complex-scheduling-stress-diagnosis.md) | `phase11/plan.md` · `phase11/reviews/` | **无人值守规划中** |
-| **Phase 12** | 同配置“以小搏大”外推与风险诚实度盲测 | 冻结盲测轨（并发/KV/分块/长度扫描） | [phase-12](phases/phase-12-single-config-extrapolation-blind-test.md) | `phase12/plan.md` · `phase12/reviews/` | 待做（随 Phase 11 冻结后动态规划） |
+| **Phase 11** | 复杂调度、长流压力与轻量探针诊断 | 诊断轨（长流/驱逐/分块/Host 粗化；收官冻结 SHA） | [phase-11](phases/phase-11-complex-scheduling-stress-diagnosis.md) | [phase11/plan.md](phase11/plan.md) · [report.md](phase11/report.md) · [review-r2.md](phase11/reviews/review-r2.md) | **已完成（PASS · 🔒已冻结）** |
+| **Phase 12** | 同配置“以小搏大”外推与风险诚实度盲测 | 冻结盲测轨（并发/KV/分块/长度扫描） | [phase-12](phases/phase-12-single-config-extrapolation-blind-test.md) | `phase12/plan.md` · `phase12/reviews/` | **无人值守规划中** |
 | **Phase 13** | 跨模型、跨拓扑选型排序与三档共享降本 | 短流排雷 → 冻结盲测（TP4/Mistral/PP/PD/MoE-EP） | [phase-13](phases/phase-13-multi-topology-shared-library-blind-test.md) | `phase13/plan.md` · `phase13/reviews/` | 待做（随 Phase 12 结果动态规划） |
 | **Phase 14** | 对照 `4bd4bca` 基线总账与窗口收官 | 冻结轨（全维度汇总与关窗） | [phase-14](phases/phase-14-baseline-ledger-and-closure.md) | `phase14/plan.md` · `phase14/reviews/` | 待做（随 Phase 13 结果动态规划） |

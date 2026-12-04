@@ -339,3 +339,26 @@
 - CPU 全门禁（Engine+Probes Release/ASan+UBSan `6/6`、Ascend Probes `3/3`、`clang-format` 0 违规、`ruff` 0 错、Py3.12+3.11 `60/60 OK`、`src/` 0 测试文件）、双镜像重建（`prologue-sglang` `cea8dd1ce3f9` / `prologue-control` `c554e5a1afbd` 逐字节一致）与 910B3 R4 同进程消融（`B_l2` net `+0.68%`、`E_l3b` raw `+9.12% < 10%`、`lost=0`、`unpaired=0`、`clock_tid_excluded=true`）全部通过。
 
 **结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 完成两笔职责清晰的本地显式提交（未推送），Phase 10 正式收官；立即基于最新 `HEAD` 严格中立启动 **Phase 11（复杂调度、长流压力与轻量探针诊断）** 双独立规划。
+
+
+## 2026-12-05 — 无人值守停止屏障顺延至 Phase 13 之后
+
+**范围：** [status.md](status.md) 实时运行配置更新（无源码改动）。
+**改动：** 按用户指令将本轮 `AUTONOMOUS` 停止屏障由 Phase 12 之后顺延至 **Phase 13（跨模型/跨并行拓扑选型与三档共享降本盲测）收官之后**；Phase 11–12 维持物理卡 `[0, 1]`，Phase 13 多拓扑按实际并行度选用本机空闲 910B3 卡，单 Phase 卡时上限仍为 `28,800 card-s`，其余模型、提交与护栏策略不变。
+**验证：** 静态控制面板同步；`p11-impl-r1` 与双只读顾问继续正常运行。
+**结论与交接：** Phase 11、12、13 依次全闭环推进，完成 Phase 13 或命中任一停机护栏（重大架构推翻 / `REDO > 2` / 单 Phase 预算上限 / Gemini 配额耗尽）后停机汇报。
+
+
+## 2026-12-05 — Phase 11 正式收官（R2 双审一致 PASS，本地提交并冻结单配置盲测基线）并启动 Phase 12 规划
+
+**范围：** Phase 11 复杂调度、长流压力与轻量探针诊断（[phase11/plan.md](phase11/plan.md) → `p11-impl-r1` + 双只读 `claude-opus-5-5-high` 顾问 → [review-r1.md](phase11/reviews/review-r1.md) 4 项宿主/单测/报告阻塞 → `p11-impl-r2` 闭环 → [review-r2.md](phase11/reviews/review-r2.md) 全票 `PASS`；详见 [phase11/report.md](phase11/report.md)）。
+
+**改动：**
+- **`P11-C1-01`（Class 1）**：在 `export.py` / `profiling.py` 提取 `load_profiler_config()`，多 cut 同进程导出前重置 Ascend `ProfilerConfig` 单例缓存，根治 `+13.46 µs` 时钟偏移串扰并重建 `prologue-sglang`（`bf38e78e47ac`）与 `prologue-control`（`d38a2175cc23`）；
+- **`P11-C2-01`（Class 2，双只读顾问协同定案 + R2 闭环）**：在 `requirements.py` 新增 `select_residual_frontier()` 多轴极值前沿选择，在 `replenishment.py` 实现单查询失败落账与极值失败自动晋升循环，在 `local_recipes.py` 对无状态 `model` cut 启用按 SGLang `PrefillAdder` 单步页预算切分 cohort 的轻量 `priming`，将 Wave 1 补采从 82 cuts / 9,304 步超时压降至 15 cuts / 1,128 步（49 model priming 步，8.3× 降幅）；补充 6 项根 `tests/python/` 回归单测。
+
+**验证：**
+- **7/7 留出互斥复杂压力场景全部 `strict` 零外推收敛且 `< 6%`**：21/21 封印 `verify autonomous` 对 3× `--latency-only` 中位数最大误差 `|P95 TTFT| = 4.49%`、`|Mean TPOT| = 5.93%`、`|TPS| = 4.97%`（零 fudging）；3/3 `verify structure` 100% 动作匹配；Host 粗化稳定（`config_residual` 占比 `0.18%–0.24%`）；`--performance-timing` 落盘降 `90.9%–91.6%`、卡时降 `40.8%–61.6%`、畸变降至 `-1.1%..+5.7%`；累计卡时 `15,265.3 / 28,800 card-s`（53%）；
+- **R2 双审仲裁一致 `PASS`（`0 Must Fix`）**：CPU 全门禁（Engine+Probes `6/6`、Ascend Probes `3/3` Release+ASan/UBSan、`clang-format`/`ruff`、`src/` 0 测试文件、三镜像 Py3.12+3.11 `66/66 OK` 且 6/6 新增回归全跑 0 跳过、`.py`/`.so` 100% 一致）全绿。
+
+**结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 完成 Phase 11 两笔本地显式提交（未推送）并在 `data/phase11/freeze-manifest.json` 写死冻结 SHA 与三镜像；立即严格中立启动 **Phase 12（同配置“以小搏大”外推扫描与风险诚实度盲测，冻结轨零代码回调）** 双独立规划。
