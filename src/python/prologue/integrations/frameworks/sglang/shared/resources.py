@@ -158,6 +158,10 @@ class ResourceCalls:
         with self.calls.call("pages.free", original, parameters=parameters, work=parent.work, guards=tuple(guards),
                              condition=condition, local_copies=copies, local_upload=upload) as frame:
             released = original(*args, **kwargs)
+            if width and native:
+                with self.calls.auxiliary():
+                    updated = owner.release_pages if owner.need_sort else owner.free_pages
+                    frame.parameters["released_pages"] = int(updated.numel() - destination.numel())
             if width and not native:
                 destination_empty, pages = released
                 frame.condition["release_target_empty"] = destination_empty

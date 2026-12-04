@@ -1,36 +1,101 @@
 """Acquire native scheduler, model and receiver configuration-private evidence."""
 
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from prologue.common.capture import JsonObject
-from prologue.common.cost import WorkCatalog, cost_identity
+from prologue.common.cost import cost_identity
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import LocalAcquisitionOptions
-from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
-from prologue.host.acquisition.rules import AcquisitionContext, EvidenceGap, missing_root
+from prologue.host.acquisition.recording import PublishedCapture
+from prologue.host.acquisition.rules import EvidenceGap, missing_root
 from prologue.host.libraries.release import asset_path
-from prologue.host.performance.requirements import CostRequirements, MeasuredWork
-from prologue.host.runtime.docker import DockerImage, ModelingProcess
+from prologue.host.performance.requirements import MeasuredWork
+from prologue.host.runtime.docker import ModelingProcess
 from prologue.integrations.frameworks.sglang.abi.symbols import SYMBOLS
 from prologue.integrations.frameworks.sglang.shared.configuration import NativeConfiguration
 from prologue.integrations.frameworks.sglang.shared.lowering import BatchOperands, bind_location_rows
+from prologue.integrations.platforms.ascend.host.deployment import AscendDeployment
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
-from .contracts import LocalCut, LocalRule, WorkerDomain, scheduler_batch_rule
+from .contracts import LocalCut, LocalRule, WorkerDomain
 from .evidence import BatchReadback, CostSamples, WorkerCapture
 from .host_samples import HostCostSamples
 
 PrebuiltSession = tuple[JsonObject, dict[str, int]]
-SchedulerSession = tuple[
+SchedulerSession = tuple[JsonObject, JsonObject | None, JsonObject]
+SingleCutKey = tuple[
     JsonObject, tuple[str, Sequence[JsonObject]] | None, list[JsonObject], JsonObject | None, bool, JsonObject | None,
 ]
-PeerSession = tuple[JsonObject, tuple[str, Sequence[JsonObject]] | None, JsonObject]
+PeerSession = tuple[JsonObject, list, JsonObject]
 Qualification = tuple[dict[str, JsonObject], list[JsonObject]]
+
+
+def bootstrap_episodes(configuration: NativeConfiguration) -> list[JsonObject]:
+    """Construct tiny config-driven episodes covering regular lifecycles without touching target workloads."""
+    values = configuration.values
+    page = values["page_size"]
+    max_running = values["max_running_requests"]
+    max_prefill = values["max_prefill_tokens"]
+    max_total = values["max_total_tokens"]
+
+    # Default 64 prompt -> 4 decode hits page-aligned extend and multi-page release (5 pages/req at page_size=16).
+    c4_width = min(4, max_running)
+    prompt_len = min(64, max(page, max_prefill // max(1, c4_width)))
+    prompt_len = min(prompt_len, max(1, max_total // max(1, c4_width) - 4))
+    decode_steps = min(4, max(1, max_total // max(1, c4_width) - prompt_len))
+
+    def requests(prefix: str, count: int, length: int, outputs: int, *, shared: bool = False) -> list[JsonObject]:
+        return [
+            {
+                "id": f"{prefix}-{index}",
+                "prompt": [[101 if shared else 101 + index, length]],
+                "next_token": 201 + index,
+                "output_tokens": outputs,
+            }
+            for index in range(count)
+        ]
+
+    episodes: list[JsonObject] = [
+        {
+            "name": "episode-c1",
+            "cut": "episode",
+            "phase": "episode",
+            "requests": requests("boot-c1", 1, prompt_len, decode_steps),
+        }
+    ]
+    if c4_width > 1:
+        episodes.append({
+            "name": f"episode-c{c4_width}",
+            "cut": "episode",
+            "phase": "episode",
+            "requests": requests(f"boot-c{c4_width}", c4_width, prompt_len, decode_steps),
+        })
+
+    chunk = values["prefill_chunk_tokens"]
+    if chunk > 0 and max_total >= chunk + page + 2:
+        episodes.append({
+            "name": "episode-chunk",
+            "cut": "episode",
+            "phase": "episode",
+            "requests": requests("boot-chunk", 1, chunk + page, 2),
+        })
+
+    if values["prefix_cache"] and max_total >= prompt_len + 4:
+        prefix_reqs = requests("boot-pfx", 2, prompt_len, 2, shared=True)
+        episodes.append({
+            "name": "episode-prefix",
+            "cut": "episode",
+            "phase": "episode",
+            "requests": prefix_reqs,
+            "groups": [[prefix_reqs[0]["id"]], [prefix_reqs[1]["id"]]],
+        })
+
+    return episodes
 
 
 class LocalPrebuilt(LocalRule):
@@ -194,6 +259,7 @@ class LocalPrebuiltHost(LocalPrebuilt):
 
 class LocalWorkerBinding(LocalRule):
     name = "sglang.ascend.worker_initialization"
+    compiler_gap = "missing_template_compiler"
     conditions = ("worker_initial_state",)
 
     def matches(self, query: JsonObject) -> bool:
@@ -210,6 +276,7 @@ class LocalWorkerBinding(LocalRule):
         self, queries: list[JsonObject], first: JsonObject, deployment: JsonObject,
         arguments: LocalAcquisitionOptions,
     ) -> LocalCut:
+        self.binary()
         instance, = first["instances"]
         structure = first["domain"]["instances"]["null"]
 
@@ -222,107 +289,68 @@ class LocalWorkerBinding(LocalRule):
             raise EvidenceGap("insufficient_warmup_capacity", required_tokens=2)
 
         model = first["domain"]["model"]
-        job = {"model": model, "configuration": configuration.values}
-        return LocalCut.workers(job, deployment, structure["tp"])
+        job = {"model": model, "configuration": configuration.values, "batches": bootstrap_episodes(configuration)}
+        cut = LocalCut.workers(job, deployment, structure["tp"])
+        return replace(cut, worker="--local-host-pair", host_timing=True)
 
     def qualify(
         self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
     ) -> Qualification:
-        assets = [worker.read("facts") | worker.read("binding") for worker in WorkerCapture.observed(recording)]
-        name = "workers/binding.json"
-        product = assets[0] if len(assets) == 1 else {"participants": assets}
+        episode_names = [batch["name"] for batch in recording.inputs["job"]["batches"]]
+        first_cut = episode_names[0]
+        ranks = [worker.rank for worker in WorkerCapture.observed(recording, "structure")]
 
-        return {name: product}, [{"status": "qualified", "asset": name} for _ in queries]
+        assets = [
+            WorkerCapture(recording, rank, "structure", cut=first_cut).read("facts")
+            | WorkerCapture(recording, rank, "structure").read("binding")
+            for rank in ranks
+        ]
+        name = "workers/binding.json"
+        binding_product = assets[0] if len(assets) == 1 else {"participants": assets}
+
+        model = self.compiler(timeout)
+        support: dict[str, JsonObject] = {}
+        for cut_name in episode_names:
+            peers = {r: WorkerCapture(recording, r, "timing", cut=cut_name).read("host") for r in ranks}
+            for rank in ranks:
+                original = WorkerCapture(recording, rank, "structure", cut=cut_name)
+                timed = WorkerCapture(recording, rank, "timing", cut=cut_name)
+                if cut_name != first_cut:
+                    support[f"structure/{cut_name}-rank-{rank}.json"] = original.read("facts")
+
+                evidence, catalog = original.measure(model, recording.directory.parent)
+                host = HostCostSamples.local(original, timed, catalog, peers=peers)
+                if host["samples"]:
+                    support[f"samples/{cut_name}-host-rank-{rank}.json"] = host
+
+                device = CostSamples.worker_table(evidence, catalog)
+                if device["samples"]:
+                    support[f"samples/{cut_name}-device-rank-{rank}.json"] = device
+
+        products = {name: binding_product, **support}
+        answer: JsonObject = {"status": "qualified", "asset": name}
+        if support:
+            answer["support"] = sorted(support)
+        return products, [dict(answer) for _ in queries]
 
 
 class LocalSchedulerBatch(LocalRule):
-    name = scheduler_batch_rule
+    name = "sglang.ascend.scheduler_batch"
     compiler_gap = "missing_template_compiler"
-    conditions = ("worker", "batch_operands")
+    conditions = ("config", "deployment")
 
-    def calibration_cuts(self, job: JsonObject, sequence_capacity: int | None) -> dict[str, JsonObject]:
-        batch = job["batch"]
-        rows = batch["requests"]
-        config = job["configuration"]
-        if (batch["cut"] != "model" or batch["phase"] != "prefill" or len(rows) < 2
-                or config["prefill_chunk_tokens"]):
-            return {}
+    @staticmethod
+    def action(query: JsonObject) -> JsonObject:
+        return query["invocation"] | {"domain": query["domain"]} if "work" in query else query
 
-        sizes = [sum(n for _, n in row["prompt"]) for row in rows]
-        length = max(sizes)
-        longest = rows[sizes.index(length)]
-        page = config["page_size"]
-
-        # The longest member may be admitted alone. Bound the measured endpoint by the original batch and native limits.
-        room = sequence_capacity - longest["output_tokens"] if sequence_capacity is not None else length
-        upper = min((length + page - 1) // page * page, sum(sizes), room,
-                    config["max_prefill_tokens"], config["max_total_tokens"])
-        prompt = longest["prompt"].copy()
-        token, count = prompt[-1]
-        prompt[-1] = [token, count + max(0, upper - length)]
-
-        # Calibration starts with its own empty pool. Target replay and queue state cannot carry over.
-        calibration = {"cut": "model", "phase": "prefill", "priming": []}
-        if "rank" in batch:
-            calibration["rank"] = batch["rank"]
-        result = {"single-prefill": calibration | {"requests": [longest | {"prompt": prompt}]}}
-
-        # Two live cohorts can join on Decode. One step of progress distinguishes the cohorts without replaying long
-        # requests.
-        active = [row for row in rows if row["output_tokens"] > 1]
-        if len(active) < 2:
-            return result
-        left, right = active[:-1], active[-1]
-        lead = int(all(row["output_tokens"] > 2 for row in left))
-        priming = [{"admit": [r["id"] for r in left], "decode_steps": lead},
-                   {"admit": [right["id"]], "decode_steps": 0}]
-        final = [r | {"output_tokens": 2 + lead} for r in left] + [right | {"output_tokens": 2}]
-        joined = calibration | {"phase": "decode", "requests": final, "priming": priming}
-
-        return result | {"joined-forward": joined, "joined-result": joined | {"cut": "host"}}
-
-    def calibration_products(
-        self, recording: PublishedCapture, rank: int, model: ModelingProcess,
-    ) -> tuple[dict[str, JsonObject], dict[str, JsonObject]]:
-        batches = recording.inputs["job"]["calibration"]
-
-        products, rejected = {}, {}
-        for name, batch in batches.items():
-            worker, timed = (WorkerCapture(recording, rank, part, cut=name) for part in ("structure", "timing"))
-            boundary = worker.read("boundary")
-            expected = []
-            for row in batch["requests"]:
-                length = sum(n for _, n in row["prompt"])
-                context, count = (0, length) if batch["phase"] == "prefill" else (length + row["output_tokens"] - 2, 1)
-                expected.append({
-                    "id": row["id"], "phase": batch["phase"], "context_tokens": context, "new_tokens": count,
-                })
-
-            observed = BatchReadback.geometry(boundary["members"])
-            if observed != expected:
-                rejected[name] = {
-                    "status": "unobserved_calibration_geometry", "expected": expected, "observed": observed,
-                }
-                continue
-
-            facts, catalog = worker.measure(model, recording.directory.parent)
-            host = HostCostSamples.local(worker, timed, catalog)
-            device = CostSamples.worker_table(facts, catalog)
-
-            for kind, table, parts in (("host", host, ["structure", "timing"]), ("device", device, ["structure"])):
-                probe = {"cut": name, "rank": rank, "parts": parts}
-                products[f"samples/{name}-{kind}.json"] = table | {"native_probe": probe}
-
-            if batch["cut"] == "host":
-                merges = [scope for scope in facts["scopes"] if scope["role"] == "batch_transform"
-                          and scope["work"]["context"]["operation"] == "merge"]
-                merge, = merges
-
-                products[f"structure/{name}.json"] = worker.read("facts") | {"export_site": merge["site"]}
-
-        return products, rejected
+    @classmethod
+    def native_invocation(cls, query: JsonObject) -> bool:
+        return "invocation" in query and cls.supports(cls.action(query))
 
     def matches(self, query: JsonObject) -> bool:
+        if "work" in query:
+            return query["work"] in {"host", "device", "transfer"} and self.native_invocation(query)
+
         model_guard = (query.get("action") == "run_batch" and query.get("status") == "unmatched_conditions"
                        and query.get("cut", {}).get("cause") == "guard")
         return (missing_root(query) or model_guard) and self.supports(query)
@@ -338,8 +366,15 @@ class LocalSchedulerBatch(LocalRule):
         stateful = not impl["cache"]["disabled"] or any(impl["scheduling"].values())
         return not stateful or bool(query.get("preparation", {}).get("replay"))
 
+    @classmethod
+    def session_key(cls, query: JsonObject, deployment: JsonObject) -> SchedulerSession:
+        act = cls.action(query)
+        inputs = act.get("native_inputs")
+        configuration = inputs["configuration"] if inputs is not None else None
+        return WorkerDomain.role_plan(query["domain"]), configuration, deployment
+
     @staticmethod
-    def session_key(query: JsonObject, deployment: JsonObject) -> SchedulerSession:
+    def cut_key(query: JsonObject) -> SingleCutKey:
         cut = BatchOperands.cut(query)
         phase = cut[0] if cut else None
         queues = query.get("preparation") if phase in BatchOperands.replay_phases else None
@@ -382,218 +417,223 @@ class LocalSchedulerBatch(LocalRule):
                 for current, following in pairwise([*cohorts, (1, False)])]
 
     @classmethod
-    def job(cls, session: SchedulerSession, deployment: JsonObject) -> LocalCut:
-        domain, cut, separate, inputs, model, queues = session
+    def cut_spec(cls, action: JsonObject, deployment: JsonObject) -> tuple[JsonObject, NativeConfiguration]:
+        domain, cut, separate, inputs, model, queues = cls.cut_key(action)
         if inputs is None:
             raise EvidenceGap("unbound_scheduler_inputs", required=["configuration", "requests"])
 
         phase, members = cut
         configuration = NativeConfiguration(inputs["configuration"])
-        requested = WorkerDomain.observed([{"domain": domain}])
-
         values, rows = configuration.values, inputs["requests"]
         replay = queues.get("replay") if queues is not None else None
         if replay is None and (values["prefix_cache"] or values["prefill_chunk_tokens"] or values["mixed_batches"]):
             raise EvidenceGap("requires_native_replay", required="scheduler_preparation_replay")
 
         prefix = [] if replay is not None else cls.priming(phase, members, separate, rows)
-        batch = {"cut": "model" if model else "host", "phase": phase, "requests": rows, "priming": prefix}
+        batch: JsonObject = {"cut": "model" if model else "host", "phase": phase, "requests": rows, "priming": prefix}
         if replay is not None:
             batch["replay"] = {**replay, "prior_requests": inputs["prior_requests"]}
         if phase == "scheduler":
             batch["waiting"] = [m["id"] for m in queues["waiting"]]
+        if configuration.tp > 1:
+            if AscendDeployment.is_single_device(deployment):
+                batch["rank"] = WorkerDomain.rank(domain)
+            else:
+                batch["peer_ranks"] = sorted(map(int, domain["worker_roles"]))
 
-        job = {"configuration": values, "model": requested["model"], "batch": batch}
-        return LocalCut.workers(job, deployment, configuration.tp, domain=domain)
+        return batch, configuration
 
     @classmethod
-    def work_job(cls, queries: list[JsonObject], deployment: JsonObject) -> LocalCut:
-        actions = cls.invocations(queries)
-        if not all("native_inputs" in action and cls.supports(action) for action in actions):
-            raise EvidenceGap("unbound_native_work", required="supported_native_invocation_and_request_operands")
-        return cls.job(cls.common_session(actions, deployment), deployment)
-
-    @staticmethod
-    def invocations(queries: list[JsonObject]) -> list[JsonObject]:
-        return [q.get("invocation", {}) | {"domain": q["domain"]} for q in queries]
+    def single_job(cls, query: JsonObject, deployment: JsonObject) -> LocalCut:
+        action = cls.action(query)
+        batch, configuration = cls.cut_spec(action, deployment)
+        batch.pop("peer_ranks", None)
+        domain = action["domain"]
+        requested = WorkerDomain.observed([{"domain": domain}])
+        job = {"configuration": configuration.values, "model": requested["model"], "batch": batch}
+        return LocalCut.workers(job, deployment, configuration.tp, domain=domain)
 
     def cut(
         self, queries: list[JsonObject], session: SchedulerSession, deployment: JsonObject,
         arguments: LocalAcquisitionOptions,
     ) -> LocalCut:
         self.binary()
-        cut = self.job(session, deployment)
-        batch = cut.job["batch"]
-        if "rank" in batch and not cut.job["single_device"]:
-            roles = queries[0]["domain"]["worker_roles"].values()
-            batch["peer_ranks"] = sorted({batch["rank"], *(role["representative"] for role in roles)})
+        specs = [self.cut_spec(self.action(query), deployment) for query in queries]
+        configuration = specs[0][1]
+        unique: dict[str, JsonObject] = {}
+        for batch, _ in specs:
+            key = cost_identity(batch)
+            if key not in unique:
+                unique[key] = batch | {"name": f"cut-{len(unique)}"}
 
-        calibration = self.calibration_cuts(cut.job, queries[0]["parameters"].get("sequence_capacity"))
-        if calibration:
-            cut.job["calibration"] = calibration
-            cut = replace(cut, host_timing=True)
-        return cut
+        domain = queries[0]["domain"]
+        requested = WorkerDomain.observed([{"domain": domain}])
+        job = {"configuration": configuration.values, "model": requested["model"], "batches": list(unique.values())}
+        cut = LocalCut.workers(job, deployment, configuration.tp)
+        return replace(
+            cut,
+            revision=domain["implementation"]["framework_revision"],
+            worker="--local-host-pair",
+            host_timing=True,
+        )
 
     @classmethod
-    def readback(cls, queries: list[JsonObject], worker: WorkerCapture) -> tuple[JsonObject, str]:
-        facts, bounds = worker.read("facts"), worker.read("boundary")
-        batch = worker.job["batch"]
-
-        asset = BatchReadback.observed_asset(bounds)
-
+    def verify_readback(
+        cls, actions: Sequence[JsonObject], facts: JsonObject, bounds: JsonObject, batch: JsonObject,
+    ) -> None:
         if batch["phase"] == "scheduler":
-            if any(bounds["queues"] != BatchOperands.queue_input(query) for query in queries):
+            if any(bounds["queues"] != BatchOperands.queue_input(act) for act in actions):
                 raise EvidenceGap("unobserved_scheduler_input", observed=bounds["queues"])
-        elif batch["phase"] not in {"admission", "selection"}:
+        elif batch["phase"] not in {"admission", "selection", "episode"}:
             observed = BatchReadback.geometry(bounds["members"])
-            for query in queries:
-                expected = BatchReadback.geometry(BatchOperands.cut(query)[1])
+            for act in actions:
+                expected = BatchReadback.geometry(BatchOperands.cut(act)[1])
                 if observed != expected:
                     raise EvidenceGap("unobserved_batch_geometry", expected=expected, observed=observed)
 
-        transitions = [query["context"] for query in queries if query["action"] == "batch_transform"]
+        transitions = [act["context"] for act in actions if act["action"] == "batch_transform"]
         if transitions:
             observed = [scope["work"]["context"] for scope in facts["scopes"] if scope["role"] == "batch_transform"]
             if any(context not in observed for context in transitions):
                 raise EvidenceGap("unobserved_batch_transition", observed=observed)
 
-        return facts, asset
-
     def qualify(
         self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
     ) -> Qualification:
-        worker = WorkerCapture(recording, WorkerDomain.rank(queries[0]["domain"]))
-        facts, asset = self.readback(queries, worker)
-        model = self.compiler(timeout)
-        products, answers = self.select(queries, worker, facts, asset, model)
-        if products:
-            self.attach_support(products, answers, self.peer_products(queries, recording, worker.rank, model))
+        deployment = recording.inputs["deployment"]
+        batches = recording.inputs["job"]["batches"]
+        by_spec = {cost_identity({k: v for k, v in batch.items() if k != "name"}): batch["name"] for batch in batches}
 
-        if products and "calibration" in recording.inputs["job"]:
-            support, rejected = self.calibration_products(recording, worker.rank, model)
-            self.attach_support(products, answers, support)
-            if rejected:
-                for answer in answers:
-                    if answer["status"] == "qualified":
-                        answer["rejected_calibration"] = rejected
+        by_cut_rank: dict[tuple[str, int], list[tuple[int, JsonObject]]] = defaultdict(list)
+        for index, query in enumerate(queries):
+            spec, _ = self.cut_spec(self.action(query), deployment)
+            cut_name = by_spec[cost_identity(spec)]
+            rank = WorkerDomain.rank(query["domain"])
+            by_cut_rank[cut_name, rank].append((index, query))
+
+        model = self.compiler(timeout)
+        observed_workers = WorkerCapture.observed(recording, "structure")
+        products: dict[str, JsonObject] = {}
+        answers: list[JsonObject | None] = [None] * len(queries)
+
+        with TemporaryDirectory(dir=recording.directory.parent) as scratch:
+            scratch_dir = Path(scratch)
+            for batch_spec in batches:
+                cut_name = batch_spec["name"]
+                cut_ranks = sorted(
+                    worker.rank for worker in observed_workers if cut_name in worker.manifest.get("cuts", {})
+                )
+                cut_assets: dict[str, JsonObject] = {}
+                cut_query_indices: list[int] = []
+
+                peers = {r: WorkerCapture(recording, r, "timing", cut=cut_name).read("host") for r in cut_ranks}
+
+                for rank in cut_ranks:
+                    original = WorkerCapture(recording, rank, "structure", cut=cut_name)
+                    timed = WorkerCapture(recording, rank, "timing", cut=cut_name)
+                    facts, bounds = original.read("facts"), original.read("boundary")
+
+                    targeted = by_cut_rank.get((cut_name, rank), ())
+                    if targeted:
+                        self.verify_readback([self.action(q) for _, q in targeted], facts, bounds, batch_spec)
+
+                    evidence, catalog = original.measure(model, scratch_dir)
+                    host_report = HostCostSamples.local(original, timed, catalog, peers=peers)
+                    device_table = CostSamples.worker_table(evidence, catalog)
+
+                    struct_asset = f"structure/{cut_name}-rank-{rank}.json"
+                    host_asset = f"samples/{cut_name}-host-rank-{rank}.json"
+                    device_asset = f"samples/{cut_name}-device-rank-{rank}.json"
+
+                    cut_assets[struct_asset] = facts
+                    if host_report["samples"]:
+                        cut_assets[host_asset] = host_report
+                    if device_table["samples"]:
+                        cut_assets[device_asset] = device_table
+
+                    template_items = [(i, q) for i, q in targeted if "work" not in q]
+                    host_items = [(i, q) for i, q in targeted if q.get("work") == "host"]
+                    device_items = [(i, q) for i, q in targeted if q.get("work") in {"device", "transfer"}]
+
+                    if template_items:
+                        tpl_answers = self.select([q for _, q in template_items], original, struct_asset, model)
+                        for (i, _), ans in zip(template_items, tpl_answers, strict=True):
+                            answers[i] = ans
+                            cut_query_indices.append(i)
+
+                    if host_items:
+                        host_qs = [q for _, q in host_items]
+                        missing = MeasuredWork(host_report).uncovered(host_qs, model, scratch_dir)
+                        for pos, (i, _) in enumerate(host_items):
+                            answers[i] = (
+                                {"status": "untriggered", "detail": missing[pos]}
+                                if pos in missing
+                                else {"status": "qualified", "asset": host_asset}
+                            )
+                            cut_query_indices.append(i)
+
+                    if device_items:
+                        dev_qs = [q for _, q in device_items]
+                        missing = MeasuredWork(device_table).uncovered(dev_qs, model, scratch_dir)
+                        for pos, (i, _) in enumerate(device_items):
+                            answers[i] = (
+                                {"status": "untriggered", "detail": missing[pos]}
+                                if pos in missing
+                                else {"status": "qualified", "asset": device_asset}
+                            )
+                            cut_query_indices.append(i)
+
+                qualified_on_cut = [i for i in cut_query_indices if answers[i]["status"] == "qualified"]
+                if qualified_on_cut:
+                    products.update(cut_assets)
+                    for i in qualified_on_cut:
+                        asset = answers[i]["asset"]
+                        support = sorted(name for name in cut_assets if name != asset)
+                        if support:
+                            answers[i]["support"] = support
 
         return products, answers
 
-    def peer_products(
-        self, queries: list[JsonObject], recording: PublishedCapture, rank: int, model: ModelingProcess,
-    ) -> dict[str, JsonObject]:
-        products = {}
-        origin = queries[0]["domain"]
-        for worker in WorkerCapture.observed(recording):
-            if worker.rank == rank:
-                continue
-            role = origin["worker_roles"][str(worker.rank)]
-            domain = WorkerDomain.execution_domain(WorkerDomain.bind_worker(origin, role))
-            requests = [query | {"domain": domain} for query in queries]
-
-            # A companion contributes only a real observation of the same demand on its own worker.
-            facts, asset = self.readback(requests, worker)
-            observed, _ = self.select(requests, worker, facts, asset, model)
-            for name, value in observed.items():
-                products[f"{name.removesuffix('.json')}-rank-{worker.rank}.json"] = value
-
-        return products
-
-    @staticmethod
-    def attach_support(
-        products: dict[str, JsonObject], answers: list[JsonObject], support: dict[str, JsonObject],
-    ) -> None:
-        if support:
-            products.update(support)
-            for answer in answers:
-                if answer["status"] == "qualified":
-                    answer.setdefault("support", []).extend(sorted(support))
-
     def select(
-        self, queries: list[JsonObject], worker: WorkerCapture, facts: JsonObject, asset: str,
-        modeling: ModelingProcess,
-    ) -> Qualification:
+        self, queries: list[JsonObject], worker: WorkerCapture, asset: str, modeling: ModelingProcess,
+    ) -> list[JsonObject]:
         # Reuse production selection, including guards and ambiguity. Only a directly observed input can fill a gap.
-        answers, catalog = [], None
+        answers: list[JsonObject] = []
         with TemporaryDirectory(dir=worker.recording.directory.parent) as scratch:
             root = Path(scratch)
             graph, library = root / "graph.json", root / "templates.json"
-            if any(span["kind"] in {"device", "transfer"} for span in facts["spans"]):
-                evidence, catalog = worker.catalog(modeling, root)
-            else:
-                modeling.run_model("project", graph, asset_path(worker.source, worker.manifest["facts"]))
+            modeling.run_model("project", graph, asset_path(worker.source, worker.manifest["facts"]))
             modeling.run_model("templates", library, graph)
+
             for i, query in enumerate(queries):
                 demand, answer = root / "query.json", root / f"answer-{i}.json"
                 write_json(demand, query)
                 modeling.run_model("query-template", answer, library, demand)
                 selection = read_json(answer)
                 covered = selection["status"] == "covered" and "observation" in selection
-                answers.append({"status": "qualified", "asset": asset} if covered
-                               else {"status": "untriggered", "selection": selection})
+                answers.append(
+                    {"status": "qualified", "asset": asset}
+                    if covered
+                    else {"status": "untriggered", "selection": selection}
+                )
 
-        products, answers = LocalRule.asset(asset, facts, answers)
-        if products and catalog is not None:
-            self.attach_support(products, answers, CostSamples.device_support(evidence, catalog))
-
-        return products, answers
-
-
-class LocalSchedulerWork(LocalRule):
-    compiler_gap = "missing_work_compiler"
-
-    @staticmethod
-    def session_key(query: JsonObject, deployment: JsonObject) -> tuple[JsonObject, JsonObject | None]:
-        return query["domain"], query.get("invocation")
-
-    @staticmethod
-    def answers(
-        queries: list[JsonObject], report: JsonObject, asset: str, model: ModelingProcess | None = None,
-        directory: Path | None = None,
-    ) -> Qualification:
-        missing = MeasuredWork(report).uncovered(queries, model, directory)
-        answers = [{"status": "untriggered", "detail": missing[i]} if i in missing
-                   else {"status": "qualified", "asset": asset} for i in range(len(queries))]
-        return LocalRule.asset(asset, report, answers)
-
-    @staticmethod
-    def native_invocation(query: JsonObject) -> bool:
-        return "invocation" in query and LocalSchedulerBatch.supports(query["invocation"] | {"domain": query["domain"]})
+        return answers
 
 
-class LocalDeviceWork(LocalSchedulerWork):
-    name = "sglang.ascend.scheduler_device_service"
-
-    def matches(self, query: JsonObject) -> bool:
-        return query.get("work") in {"device", "transfer"} and self.native_invocation(query)
-
-    def cut(
-        self, queries: list[JsonObject], session: object, deployment: JsonObject,
-        arguments: LocalAcquisitionOptions,
-    ) -> LocalCut:
-        return LocalSchedulerBatch.work_job(queries, deployment)
-
-    def qualify(
-        self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
-    ) -> Qualification:
-        worker, = WorkerCapture.observed(recording)
-        report, _ = CostSamples.worker_services(worker, self.compiler(timeout), recording.directory.parent)
-        return self.answers(queries, report, "samples/device.json")
-
-
-class LocalPeerWork(LocalSchedulerWork):
+class LocalPeerWork(LocalRule):
     name = "sglang.ascend.peer_service"
+    compiler_gap = "missing_work_compiler"
     conditions = ("native_batch", "physical_peer_operands")
 
     def matches(self, query: JsonObject) -> bool:
         operand = query.get("features", {}).get("transport")
         return (query.get("work") == "collective" and operand and len(operand["members"]) > 1
-                and self.native_invocation(query))
+                and LocalSchedulerBatch.native_invocation(query))
 
     @staticmethod
     def session_key(query: JsonObject, deployment: JsonObject) -> PeerSession:
-        action, = LocalSchedulerBatch.invocations([query])
-        domain, *batch = LocalSchedulerBatch.session_key(action, deployment)
+        action = LocalSchedulerBatch.action(query)
+        domain, *batch = LocalSchedulerBatch.cut_key(action)
         operand = {name: value for name, value in query["features"]["transport"].items() if name != "rank"}
 
         # The probe observes the whole participating group in the same native batch.
@@ -603,9 +643,9 @@ class LocalPeerWork(LocalSchedulerWork):
         self, queries: list[JsonObject], session: PeerSession, deployment: JsonObject,
         arguments: LocalAcquisitionOptions,
     ) -> LocalCut:
-        cut = LocalSchedulerBatch.work_job(queries[:1], deployment)
+        cut = LocalSchedulerBatch.single_job(queries[0], deployment)
         peers = session[2]["members"]
-        if cut.job["single_device"]:
+        if cut.job.get("single_device"):
             raise EvidenceGap("missing_physical_peers", required_ranks=peers, physical_devices=cut.cards)
 
         # Service after rendezvous requires simultaneous arrivals from every peer.
@@ -626,140 +666,14 @@ class LocalPeerWork(LocalSchedulerWork):
             for rank, report in CostSamples.transport(recording, queries, model, directory):
                 group = by_rank[rank]
                 asset = f"samples/transport-{rank}.json"
-                assets, result = self.answers(list(group.values()), report, asset, model, directory)
+                missing = MeasuredWork(report).uncovered(list(group.values()), model, directory)
+                result = [{"status": "untriggered", "detail": missing[i]} if i in missing
+                          else {"status": "qualified", "asset": asset} for i in range(len(group))]
+                assets, result = LocalRule.asset(asset, report, result)
                 products.update(assets)
                 answers.update(zip(group, result, strict=True))
 
         return products, [answers[index] for index in range(len(queries))]
 
 
-class LocalHostWork(LocalSchedulerWork):
-    name = "sglang.ascend.scheduler_host_service"
-    priority = 10
-
-    def __init__(self, context: AcquisitionContext) -> None:
-        super().__init__(context)
-        self.selected_catalog: tuple[str, int, WorkCatalog] | None = None
-
-    def matches(self, query: JsonObject) -> bool:
-        return query.get("work") == "host" and WorkerDomain.native_domain(query["domain"])
-
-    def sources(self, deployment: JsonObject, rank: int) -> Iterator[WorkerCapture]:
-        for directory in self.arguments.structure_session:
-            receipt = read_json(directory / "result.json")
-            if (receipt.get("rule") not in {LocalSchedulerBatch.name, LocalWorkerBinding.name}
-                    or receipt["status"] not in {"qualified", "incomplete"}):
-                continue
-            original = SessionCapture(directory, receipt)
-            if original.inputs["deployment"] == deployment:
-                yield from (worker for worker in WorkerCapture.observed(original) if worker.rank == rank)
-
-    def cut(
-        self, queries: list[JsonObject], session: object, deployment: JsonObject,
-        arguments: LocalAcquisitionOptions,
-    ) -> LocalCut:
-        domain = queries[0]["domain"]
-        requirements = CostRequirements()
-        needed = {requirements.gap("query", q) for q in queries}
-        image = DockerImage.id(arguments.source_image)
-        model = self.compiler(arguments.preparation_seconds)
-
-        workers = self.sources(deployment, WorkerDomain.rank(domain))
-        try:
-            planned = LocalSchedulerBatch.work_job(queries, deployment).job
-        except EvidenceGap:
-            pass
-        else:
-            # Try the same native invocation before projecting other cuts that may share the work identity.
-            workers = sorted(workers, key=lambda worker: any(
-                worker.job.get(key) != value for key, value in planned.items()
-            ))
-
-        for worker in workers:
-            source = worker.recording
-            job = source.inputs["job"]
-            if (source.inputs["image"] != image
-                    or WorkerDomain.execution_domain(worker.read("facts")["environment"]) != domain):
-                continue
-
-            _, catalog = worker.measure(model, arguments.output.parent)
-            points = {point for _, point in requirements.observe_graph("source", catalog)}
-            if needed <= points:
-                self.selected_catalog = source.attempt_id, worker.rank, catalog
-                return LocalCut(job, source.inputs["physical_devices"], source.inputs["framework_revision"],
-                                job["model"]["path"], {"template_recording": source.attempt_id},
-                                worker="--local-host", host_timing=True)
-
-        raise EvidenceGap("missing_local_structure_source", rank=WorkerDomain.rank(domain))
-
-    def qualify(
-        self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
-    ) -> Qualification:
-        inputs = recording.inputs
-        rank = WorkerDomain.rank(queries[0]["domain"])
-        original = next((w for w in self.sources(inputs["deployment"], rank)
-                         if w.recording.attempt_id == inputs["template_recording"]), None)
-
-        if original is None:
-            raise EvidenceGap("missing_local_structure_source", required_recording=inputs["template_recording"])
-        timed = WorkerCapture(recording, rank)
-        if self.selected_catalog and self.selected_catalog[:2] == (original.recording.attempt_id, rank):
-            catalog = self.selected_catalog[2]
-        else:
-            _, catalog = original.measure(self.compiler(timeout), recording.directory.parent)
-
-        report = HostCostSamples.local(original, timed, catalog)
-        return self.answers(queries, report, "samples/host.json")
-
-
-class PairedHostService(LocalSchedulerWork):
-    name = "sglang.ascend.paired_scheduler_host_service"
-
-    def matches(self, query: JsonObject) -> bool:
-        return query.get("work") == "host" and WorkerDomain.native_domain(query["domain"])
-
-    def cut(
-        self, queries: list[JsonObject], session: object, deployment: JsonObject,
-        arguments: LocalAcquisitionOptions,
-    ) -> LocalCut:
-        cut = LocalSchedulerBatch.work_job(queries, deployment)
-        batch = cut.job["batch"]
-        if "rank" in batch and not cut.job["single_device"]:
-            batch["peer_ranks"] = sorted(map(int, queries[0]["domain"]["worker_roles"]))
-        return replace(cut, worker="--local-host-pair", host_timing=True)
-
-    def qualify(
-        self, queries: list[JsonObject], recording: PublishedCapture, timeout: float | None = None,
-    ) -> Qualification:
-        domain = queries[0]["domain"]
-        requested = WorkerDomain.rank(domain)
-        peers = recording.inputs["job"]["batch"].get("peer_ranks", ())
-        invocations = LocalSchedulerBatch.invocations(queries)
-        model = self.compiler(timeout)
-        support = {}
-
-        for rank in (requested, *(peer for peer in peers if peer != requested)):
-            role = domain["worker_roles"][str(rank)]
-            placed = WorkerDomain.execution_domain(WorkerDomain.bind_worker(domain, role))
-            calls = [invocation | {"domain": placed} for invocation in invocations]
-            original, timed = (WorkerCapture(recording, rank, name) for name in ("structure", "timing"))
-            facts, structure = LocalSchedulerBatch.readback(calls, original)
-            evidence, catalog = original.measure(model, recording.directory.parent)
-
-            # Each rank contributes its own paired timings even when its schedule is shared.
-            report = HostCostSamples.local(original, timed, catalog)
-            if rank != requested:
-                support[f"samples/host-rank-{rank}.json"] = report
-                continue
-
-            products, answers = self.answers(queries, report, "samples/host.json")
-            if not products:
-                return products, answers
-            support.update({structure: facts, **CostSamples.device_support(evidence, catalog)})
-
-        LocalSchedulerBatch.attach_support(products, answers, support)
-        return products, answers
-
-
-rules = (LocalPrebuilt, LocalPrebuiltHost, PairedHostService, LocalWorkerBinding, LocalSchedulerBatch,
-         LocalHostWork, LocalDeviceWork, LocalPeerWork)
+rules = (LocalPrebuilt, LocalPrebuiltHost, LocalWorkerBinding, LocalSchedulerBatch, LocalPeerWork)

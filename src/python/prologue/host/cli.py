@@ -144,9 +144,19 @@ def register_library(group: _SubParsersAction) -> None:
     native(acquire)
     modeling(acquire, required=False)
     acquire.add_argument("--libraries", type=Path, help="fixed release supplying native cuts")
-    acquire.add_argument("--structure-session", type=Path, action="append", default=[])
     acquire.add_argument("--storage-bytes", type=int)
     acquire.add_argument("--query", type=Path, nargs="+", action="extend", required=True)
+
+    bootstrap = command(
+        group,
+        "bootstrap",
+        "bootstrap config worker bindings, regular templates and paired host/residual costs",
+        bootstrap_library,
+    )
+    paths(bootstrap, "input", "libraries")
+    native(bootstrap)
+    modeling(bootstrap)
+    bootstrap.add_argument("--storage-bytes", type=int)
 
     publish = command(group, "publish", "publish a qualified session or a fixed release", publish_library)
     paths(publish, "libraries")
@@ -176,6 +186,70 @@ def acquire_local(args: Namespace) -> int:
     result = acquisition.run(configuration, queries(args.query), read_json(args.deployment))
     print(json.dumps(result))
     return int(result["status"] != "qualified")
+
+
+def bootstrap_library(args: Namespace) -> int:
+    source = read_json(args.input)
+    deployment = read_json(args.deployment)
+    if "configurations" in source:
+        configurations = [(row["id"], row["instances"]) for row in source["configurations"]]
+    else:
+        configurations = [("default", source["instances"])]
+
+    placeholder_workload = {
+        "id": "bootstrap",
+        "prefixes": [],
+        "requests": [{"id": "bootstrap", "arrival_ns": 0, "prompt_tokens": 1, "output_tokens": 1}],
+    }
+    store = LibraryStore(args.libraries)
+    if (store.root / "release.json").exists():
+        raise ValueError("a fixed release is immutable; bootstrap requires a library store")
+    release = store.open()
+    model: ModelingProcess | None = None
+    base_options = options(acquisition_options.LocalAcquisitionOptions, args)
+    bootstrapped: list[str] = []
+    skipped: list[str] = []
+
+    for config_id, instances in configurations:
+        task_source = {"model": source["model"], "instances": instances, "workload": placeholder_workload}
+        task = HostAdapter.prediction(task_source, release.templates)
+        if task.binding is not None:
+            skipped.append(config_id)
+            continue
+
+        if model is None:
+            model = ModelingProcess(args.binary, args.modeling_image, args.timeout)
+
+        query = task.missing_workers()
+        session_dir = args.output / config_id
+        session_options = replace(base_options, output=session_dir)
+        acquisition = HostAdapter.native.local_acquisition(release, session_options)
+        receipt = acquisition.run(session_options, [query], deployment)
+        if receipt["status"] != "qualified":
+            print(json.dumps({"status": receipt["status"], "configuration": config_id, "receipt": receipt}))
+            return 1
+
+        increment = LocalLibraryIncrement(
+            SessionCapture(session_dir, receipt),
+            [query],
+            acquisition,
+            model,
+            HostAdapter.samples,
+        )
+        release = store.publish(increment)
+        bootstrapped.append(config_id)
+
+    print(
+        json.dumps(
+            {
+                "release": release.identity,
+                "directory": str(release.directory),
+                "bootstrapped": bootstrapped,
+                "skipped": skipped,
+            }
+        )
+    )
+    return 0
 
 
 def publish_library(args: Namespace) -> int:

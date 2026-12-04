@@ -12,6 +12,7 @@ Prologue 的一次任务由**一个固定模型**、**非空配置集合**与**�
 | `predict explore` | 配置和负载的笛卡尔积。传发布、二进制和限时。可传 `--deployment` 及累计额度启用补采。 |
 | `library inspect` | 输出所选 release 的模板、共享模型、配置成本域与来源摘要。 |
 | `library acquire` | 由 `--query`、物理部署及预算采集相容的局部证据。查询可为点缺口、显式探针计划或批量缺口。 |
+| `library bootstrap` | 按配置输入、物理部署、二进制与预算向可写库初始化未绑定配置的 worker 绑定、常规模板与成对 Host/残差成本。 |
 | `library publish` | `--from-session` 需原查询、二进制和限时。`--from-release` 需 `--costs`。`--from-production` 从模板生产导入，成本可选。 |
 | `capture run` | 以物理部署和预算采集默认详细结构或选定观察模式。 |
 | `capture project` | 将完成的采集投影为图或模板。 |

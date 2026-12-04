@@ -1,7 +1,7 @@
 """Observe native model calls, module cuts, expert routes and tensor ports."""
 
 import inspect
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial, update_wrapper
@@ -41,6 +41,13 @@ class ModelScopes:
         "input_ids", "positions", "input_embeds", "hidden_states", "residual", "post_residual_addition",
         "captured_last_layer_outputs", "pp_proxy_tensors", "input_", "q", "k", "v",
     }
+    attention_kernels: tuple[tuple[str, primitives.AttentionBackend], ...] = (
+        (SYMBOLS.flash_attn_with_kvcache, "fa3"),
+        ("torch_npu._npu_paged_attention", "cann"),
+        ("torch_npu._npu_flash_attention_qlens", "cann"),
+        ("torch_npu.npu_fused_infer_attention_score", "fia"),
+        ("torch_npu.npu_fused_infer_attention_score_v2", "fia"),
+    )
 
     @staticmethod
     def install_batch_hooks(observer: NativeModelObservation) -> None:
@@ -142,7 +149,7 @@ class ModelScopes:
         module.forward = update_wrapper(partial(self.invoke, path, original), original)
 
     def install_leaves(self) -> None:
-        hooks = {
+        hooks: dict[str, Callable[..., Any]] = {
             f"{SYMBOLS.unquantized_linear_method}.apply": self.linear,
             f"{SYMBOLS.rms_norm}.forward_npu": self.norm,
             f"{SYMBOLS.silu_and_mul}.forward_npu": self.activation,
@@ -150,13 +157,7 @@ class ModelScopes:
             SYMBOLS.split_qkv_rmsnorm_rope: self.fused_rope,
             f"{SYMBOLS.mha_pool}.set_kv_buffer": self.kv_write,
         }
-        for kernel, backend in (
-            (SYMBOLS.flash_attn_with_kvcache, "fa3"),
-            ("torch_npu._npu_paged_attention", "cann"),
-            ("torch_npu._npu_flash_attention_qlens", "cann"),
-            ("torch_npu.npu_fused_infer_attention_score", "fia"),
-            ("torch_npu.npu_fused_infer_attention_score_v2", "fia"),
-        ):
+        for kernel, backend in self.attention_kernels:
             hooks[kernel] = partial(self.attention_kernel, backend)
 
         HookTable.group({target: self.selected_leaf(callback) for target, callback in hooks.items()}).install()
@@ -174,17 +175,37 @@ class ModelScopes:
         with self.observation.call(step["primitive"], original, device=True, primitives=[step]):
             return original(*args, **kwargs)
 
-    def gemm(
-        self, weight: "torch.Tensor", tensor: "torch.Tensor", rows: ShapeRule | None,
-    ) -> primitives.PrimitiveStep | None:
+    @staticmethod
+    def gemm_layout(
+        weight: "torch.Tensor", tensor: "torch.Tensor", dtype_bytes: Mapping[str, int],
+    ) -> tuple[str, str] | None:
         import torch_npu
 
         dtype = str(weight.dtype).removeprefix("torch.")
-        if rows is None or tensor.dtype != weight.dtype or dtype not in self.dtype_bytes or tensor.ndim != 2:
+        if tensor.dtype != weight.dtype or dtype not in dtype_bytes or tensor.ndim != 2:
             return None
         layout = {2: "dense_nd", 29: "fractal_nz"}.get(torch_npu.get_npu_format(weight))
-        if layout is None:
+        return None if layout is None else (dtype, layout)
+
+    @staticmethod
+    def logits_supported(original: Callable[..., Any], lm_head: Any) -> bool:
+        return (getattr(lm_head, "weight", None) is not None
+                and not original.__self__.use_fp32_lm_head
+                and not hasattr(lm_head, "apply_lora"))
+
+    @staticmethod
+    def attention_supported(layer: Any, backend: str, kwargs: dict[str, Any]) -> bool:
+        return (not layer.is_cross_attention and getattr(layer, "alibi_slopes", None) is None
+                and layer.qk_head_dim == layer.v_head_dim and layer.tp_k_head_num == layer.tp_v_head_num
+                and kwargs.get("query_rope") is None
+                and (backend != "fia" or kwargs.get("input_layout") == "TND"))
+
+    def gemm(
+        self, weight: "torch.Tensor", tensor: "torch.Tensor", rows: ShapeRule | None,
+    ) -> primitives.PrimitiveStep | None:
+        if rows is None or (resolved := self.gemm_layout(weight, tensor, self.dtype_bytes)) is None:
             return None
+        dtype, layout = resolved
         return primitives.dense_gemm(dtype, layout, *weight.shape, rows)
 
     def linear(self, original: Callable[..., Any], method: Any, layer: Any, x: "torch.Tensor",
@@ -203,10 +224,7 @@ class ModelScopes:
         parameters = owner.capture.scopes[owner.capture.current.get()]["parameters"]
         rows = ("model_members" if hidden_states.shape[0] == parameters["model_members"]
                 else owner.symbolic_dim(hidden_states))
-        weight = getattr(lm_head, "weight", None)
-        step = None
-        if weight is not None and not original.__self__.use_fp32_lm_head and not hasattr(lm_head, "apply_lora"):
-            step = self.gemm(weight, hidden_states, rows)
+        step = self.gemm(lm_head.weight, hidden_states, rows) if self.logits_supported(original, lm_head) else None
         if step is None:
             result = original(hidden_states, lm_head, *args, **kwargs)
         else:
@@ -302,10 +320,7 @@ class ModelScopes:
         if self.attention is None or phase is None:
             return original(*args, **kwargs)
         layer, cache = self.attention
-        if (layer.is_cross_attention or getattr(layer, "alibi_slopes", None) is not None
-            or layer.qk_head_dim != layer.v_head_dim or layer.tp_k_head_num != layer.tp_v_head_num
-            or kwargs.get("query_rope") is not None
-            or (backend == "fia" and kwargs.get("input_layout") != "TND")):
+        if not self.attention_supported(layer, backend, kwargs):
             return original(*args, **kwargs)
         step = primitives.paged_attention(
             cache.layout.dtype.removeprefix("torch."), phase, backend, cache.page_size,

@@ -24,12 +24,12 @@ docker run --rm --runtime runc --network none \
 
 ## 公开入口
 
-宿主入口是 [host/cli.py](../../src/python/prologue/host/cli.py)。`PYTHONPATH=src/python python3 -m prologue` 与 `prologue-cli` 共用 5 域 12 命令。每个子命令提供 `--help`。
+宿主入口是 [host/cli.py](../../src/python/prologue/host/cli.py)。`PYTHONPATH=src/python python3 -m prologue` 与 `prologue-cli` 共用 5 域 13 命令。每个子命令提供 `--help`。
 
 | 命令域 | 命令 |
 | --- | --- |
 | `predict` | `run`、`explore` |
-| `library` | `inspect`、`acquire`、`publish` |
+| `library` | `inspect`、`acquire`、`bootstrap`、`publish` |
 | `capture` | `run`、`project` |
 | `cost` | `extract-device`、`extract-host`、`fit` |
 | `verify` | `structure`、`autonomous` |

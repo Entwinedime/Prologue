@@ -1,9 +1,10 @@
 """Verify native physical work declarations across worker and engine boundaries."""
 
 import os
+import sqlite3
 import subprocess
 import sys
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,7 +28,11 @@ from prologue.integrations.frameworks.sglang.acquisition.local_recipes import Lo
 from prologue.integrations.frameworks.sglang.acquisition.primitive_recipes import LocalPrimitive
 from prologue.integrations.frameworks.sglang.observation import plugin, primitives
 from prologue.integrations.frameworks.sglang.observation.primitive_probes import (
+    DeviceKernelSpan,
+    DeviceKernelWindow,
     attention_point,
+    extract_fa3_kernel_durations,
+    read_fa3_profiler_db,
     sample_record,
 )
 from prologue.integrations.platforms.ascend.analysis.commands import NativeStreamCall, StreamCommand
@@ -53,7 +58,6 @@ def attention_query(contexts: list[int], queries: list[int], phase: primitives.A
             "phase": phase,
             "page_size": 16,
             "head_geometry": "16:4:128",
-            "timing_basis": "fa3_api_envelope",
             "distribution_regime": "uniform" if len(set(zip(contexts, queries, strict=True))) == 1 else "skew",
         },
         "geometry": {
@@ -181,6 +185,76 @@ class PrimitiveObservationTests(TestCase):
                 rows.append(sample_record(plan, features, [1001, 1002], path, len(rows), "test"))
             write_json(path, {"schema_version": 2, "records": rows})
             self.assertEqual(len(load_primitive_records([path], load_catalog())), 3)
+
+    def test_fa3_pure_kernel_extraction_and_validation(self) -> None:
+        windows = [
+            DeviceKernelWindow("fa3:0:0", stream=3, start_ns=1_000, end_ns=2_500),
+            DeviceKernelWindow("fa3:0:1", stream=3, start_ns=3_000, end_ns=4_500),
+            DeviceKernelWindow("fa3:2:0", stream=3, start_ns=6_000, end_ns=8_000),
+        ]
+        kernels = [
+            # Warmup kernel before first window must be ignored.
+            DeviceKernelSpan("_ZN9SplitFuse7FAInferWarmup", stream=3, start_ns=100, end_ns=250),
+            # Prep kernel inside window must be ignored; CPU gap before FAInfer must not enter duration.
+            DeviceKernelSpan("aclnnInplaceFillScalar_FillAiCore_Fill", stream=3, start_ns=1_050, end_ns=1_080),
+            DeviceKernelSpan("_ZN9SplitFuse7FAInferDecode", stream=3, start_ns=2_100, end_ns=2_112),
+            DeviceKernelSpan("_ZN9SplitFuse7FAInferDecode", stream=3, start_ns=4_200, end_ns=4_215),
+            # Split-KV repeat with two FAInfer kernels sums only pure kernel durations, excluding inter-kernel gap.
+            DeviceKernelSpan("_ZN9SplitFuse7FAInferExtendA", stream=3, start_ns=6_200, end_ns=6_240),
+            DeviceKernelSpan("_ZN9SplitFuse7FAInferExtendB", stream=3, start_ns=7_100, end_ns=7_125),
+        ]
+        self.assertEqual(
+            extract_fa3_kernel_durations({0: 2, 2: 1}, windows, kernels),
+            {0: [12, 15], 2: [65]},
+        )
+
+        # Missing repeat count must fail fast.
+        with self.assertRaises(RuntimeError):
+            extract_fa3_kernel_durations({0: 2, 2: 2}, windows, kernels)
+
+        # Repeat without any FAInfer kernel must fail fast.
+        with self.assertRaises(RuntimeError):
+            extract_fa3_kernel_durations(
+                {0: 1},
+                [DeviceKernelWindow("fa3:0:0", stream=3, start_ns=1_000, end_ns=2_500)],
+                [DeviceKernelSpan("aclnnInplaceFillScalar_FillAiCore_Fill", stream=3, start_ns=1_050, end_ns=1_080)],
+            )
+
+        # Straddling kernel or overlapping windows must fail fast.
+        with self.assertRaises(RuntimeError):
+            extract_fa3_kernel_durations(
+                {0: 1},
+                [DeviceKernelWindow("fa3:0:0", stream=3, start_ns=1_000, end_ns=2_000)],
+                [DeviceKernelSpan("_ZN9SplitFuse7FAInferDecode", stream=3, start_ns=1_990, end_ns=2_010)],
+            )
+
+    def test_read_fa3_profiler_db_roundtrip(self) -> None:
+        with TemporaryDirectory() as scratch:
+            database = Path(scratch) / "ascend_pytorch_profiler.db"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE STRING_IDS (id INTEGER PRIMARY KEY, value TEXT);
+                    CREATE TABLE MSTX_EVENTS (message INTEGER, connectionId INTEGER);
+                    CREATE TABLE TASK (
+                        globalTaskId INTEGER PRIMARY KEY, streamId INTEGER,
+                        startNs INTEGER, endNs INTEGER, connectionId INTEGER
+                    );
+                    CREATE TABLE COMPUTE_TASK_INFO (globalTaskId INTEGER, name INTEGER);
+                    INSERT INTO STRING_IDS VALUES
+                        (1, 'fa3:0:0'),
+                        (2, 'aclnnInplaceCopy_TensorMoveAiCore_TensorMove'),
+                        (3, '_ZN9SplitFuse7FAInferDecode');
+                    INSERT INTO MSTX_EVENTS VALUES (1, 4000000002);
+                    INSERT INTO TASK VALUES
+                        (10, 5, 1000, 1500, 4000000002),
+                        (11, 5, 500, 900, 100),
+                        (12, 5, 1300, 1313, 101);
+                    INSERT INTO COMPUTE_TASK_INFO VALUES (11, 2), (12, 3);
+                    """
+                )
+            windows, kernels = read_fa3_profiler_db(database)
+            self.assertEqual(extract_fa3_kernel_durations({0: 1}, windows, kernels), {0: [13]})
 
     def test_primitive_leaf_keeps_one_native_queue_release(self) -> None:
         step = primitives.swiglu(BF16, 768, 1)
@@ -407,8 +481,7 @@ class PrimitiveObservationTests(TestCase):
             modeling = Mock(spec=ModelingProcess)
             modeling.run_model.side_effect = model
             worker = WorkerCapture(recording, 0)
-            products, answers = rule.select([query], worker, facts, "host.json", modeling)
-            self.assertEqual(products, {"host.json": facts})
+            answers = rule.select([query], worker, "host.json", modeling)
             self.assertEqual(answers, [{"status": "qualified", "asset": "host.json"}])
             self.assertEqual(
                 [call.args[0] for call in modeling.run_model.call_args_list], ["project", "templates", "query-template"]
@@ -472,6 +545,84 @@ assert not {"torch", "torch_npu"} & sys.modules.keys()
         obsolete = r"AttentionCatalog|ScopedTasks|--attention-sites|--batch-timing|sampling-cuts"
         for path in SGLANG.rglob("*.py"):
             self.assertNotRegex(path.read_text(encoding="utf-8"), obsolete)
+
+    @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
+    def test_host_timing_retains_native_release_output_dimensions(self) -> None:
+        import inspect
+
+        import torch
+        from prologue.integrations.frameworks.sglang.observation.timing import NativeHostSamples
+        from prologue.integrations.frameworks.sglang.shared.calls import CallFrame
+        from prologue.integrations.frameworks.sglang.shared.resources import ResourceCalls
+        from prologue.integrations.platforms.ascend.runtime.profiling import AscendHostProfile
+
+        samples = NativeHostSamples(
+            {}, {"mode": "null", "rank_offset": 0, "ep_size": 1, "pp_size": 1}, AscendHostProfile
+        )
+        samples.enabled = True
+        owner = SimpleNamespace(page_size=16, is_not_in_free_group=True, need_sort=False, free_pages=torch.empty(2))
+
+        def release(indices: torch.Tensor) -> None:
+            owner.free_pages = torch.empty(7)
+
+        parent = CallFrame("result", release, {}, {})
+        token = samples.current.set(parent)
+        try:
+            ResourceCalls(samples).release(owner, release, inspect.signature(release), True, torch.empty(79))
+            samples.suspend(parent, "call.return")
+        finally:
+            samples.current.reset(token)
+
+        recorded = [scope for scope in samples.scopes if scope.get("parameters", {}).get("release_tokens") == 79]
+        self.assertEqual({scope["role"] for scope in recorded}, {"invocation", "segment"})
+        self.assertTrue(all(scope["parameters"]["released_pages"] == 5 for scope in recorded))
+
+    @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
+    def test_host_timing_records_leaf_and_embedding_local_scopes(self) -> None:
+        import torch
+        from prologue.integrations.frameworks.sglang.observation.model import ModelScopes
+        from prologue.integrations.frameworks.sglang.observation.timing import NativeHostSamples
+        from prologue.integrations.platforms.ascend.runtime.profiling import AscendHostProfile
+
+        samples = NativeHostSamples(
+            {},
+            {"mode": "null", "rank_offset": 0, "ep_size": 1, "pp_size": 1},
+            AscendHostProfile,
+        )
+        samples.enabled = True
+        samples.batch_dimensions = {"model_tokens": 4, "input_tokens": 4, "model_members": 2}
+        samples.groups = SimpleNamespace(name=lambda _group: "tp")
+
+        with patch.object(HookTable, "install", autospec=True) as hook_group:
+            samples.install_leaves()
+            targets = {spec.target for spec in hook_group.call_args.args[0].specs}
+            self.assertIn(f"{SYMBOLS.unquantized_linear_method}.apply", targets)
+            self.assertTrue(set(dict(ModelScopes.attention_kernels)) <= targets)
+
+        class VocabParallelEmbedding:
+            tp_size = 2
+            weight = torch.zeros((8, 4), dtype=torch.bfloat16)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                samples.observe_exchange(self.forward, "communication", object(), None, None, lambda: x, entered=None)
+                return x
+
+        emb = VocabParallelEmbedding()
+        with samples.scope("embedding", "model.embed_tokens", "test.VocabParallelEmbedding") as outer:
+            self.assertTrue(samples.has_symbolic_rows(torch.zeros((4, 8))))
+            self.assertFalse(samples.has_symbolic_rows(torch.zeros((7, 8))))
+            samples.timed_embedding(emb, outer, emb.forward, torch.zeros(4, dtype=torch.int64))
+
+        recorded = [(s["parent"], s["role"], s["site"], s["implementation"]) for s in samples.scopes[1:]]
+        self.assertEqual(
+            recorded,
+            [
+                (0, "embedding", "model.embed_tokens", "test.VocabParallelEmbedding"),
+                (1, "embedding.local", emb.forward.__qualname__, type(emb).__qualname__),
+                (1, "communication", emb.forward.__qualname__, f"{__name__}.{emb.forward.__qualname__}"),
+            ],
+        )
+        self.assertLessEqual(samples.scopes[2]["raw_interval"][1], samples.scopes[3]["raw_interval"][0])
 
 
 def roundtrip_facts(samples: dict[str, JsonObject]) -> JsonObject:

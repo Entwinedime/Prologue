@@ -43,8 +43,6 @@ def run_capture(args: argparse.Namespace) -> None:
                 "local-prebuilt-pair": ("--local-prebuilt", "--local-prebuilt-host"),
             }[probe]
             WorkerProbes(revision).pair(args.input, args.output, structure, timing)
-        elif probe == "local-worker" and "calibration" in job:
-            WorkerProbes(revision).calibration(job, args.output)
         else:
             runtime = args.output / "runtime"
             runtime.mkdir(parents=True, exist_ok=True)

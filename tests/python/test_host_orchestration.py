@@ -1,6 +1,7 @@
 """Exercise host orchestration contracts without native devices."""
 
 import io
+import json
 import os
 import subprocess
 import unittest
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from prologue.common.catalog import load_catalog_document
 from prologue.common.io import content_id, read_json, write_json
+from prologue.common.timing import ThreadService
 from prologue.host.acquisition.budget import AcquisitionBudget
 from prologue.host.acquisition.options import QualificationOptions, ReplenishmentOptions
 from prologue.host.acquisition.replenishment import Replenishment
@@ -31,6 +33,7 @@ from prologue.host.workflow.exploration import ExplorationTask
 from prologue.host.workflow.options import ExplorationOptions, PredictionOptions
 from prologue.host.workflow.prediction import PredictionProcess
 from prologue.integrations.frameworks.sglang.acquisition.contracts import LocalCut, LocalRule, SGLangPlacement
+from prologue.integrations.frameworks.sglang.acquisition.local_recipes import LocalSchedulerBatch
 from prologue.integrations.frameworks.sglang.acquisition.primitive_recipes import LocalPrimitive
 from prologue.integrations.frameworks.sglang.observation import primitives
 from prologue.verification.common import ReferenceRecording, VerificationStatus
@@ -186,7 +189,7 @@ class PrimitiveInversionTests(unittest.TestCase):
             [
                 query(
                     "paged_attention",
-                    HARDWARE | attention.partition | {"config_id": "test", "timing_basis": "fa3_api_envelope"},
+                    HARDWARE | attention.partition | {"config_id": "test"},
                     attention.features(dtype),
                     invocation=invocation,
                 ),
@@ -559,12 +562,124 @@ class ReplenishmentAndBudgetTests(unittest.TestCase):
                 self.assertIsNone(entry.advance([target], published))
                 self.assertEqual(len(observed), 4)
 
+    def test_thread_service_measures_zero_switch_active_window(self) -> None:
+        activity = [{"thread": 94, "window_ns": (1000, 3000), "lost": False, "switches": []}]
+        service = ThreadService(activity, dequeues=[(94, 1500, 1900)], excluded=[(94, 1600, 1700)])
+        self.assertEqual(service.duration(94, 1200, 2000, False), 700)
+        self.assertEqual(service.duration(94, 1200, 2000, True), 300)
+
+        idle_submission = ThreadService(activity, dequeues=[], excluded=[])
+        self.assertEqual(idle_submission.duration(94, 1200, 2000, True), 0)
+
+    def test_residual_wave_coalesces_batch_cuts_and_prunes_covered_peers(self) -> None:
+        dense_domain = {
+            **DOMAIN,
+            "torch_npu": "2.10.0",
+            "expert_layers": [],
+            "implementation": {
+                **DOMAIN["implementation"],
+                "disaggregation_mode": "null",
+                "cache": {"disabled": True},
+                "scheduling": {"chunked_prefill": False, "mixed_batches": False},
+            },
+            "parallel": {"logical_tp": 2, "logical_pp": 1, "logical_ep": 1, "rank": 0},
+        }
+        members = [{"id": "r1", "phase": "prefill", "context_tokens": 0, "new_tokens": 64, "slot": 1}]
+        base_inv = {"parameters": {}, "native_inputs": {"configuration": {}, "requests": []}}
+        q_prep = {
+            "domain": dense_domain,
+            "definition": {"role": "segment", "work": [{"kind": "host"}]},
+            "interval": 0,
+            "work": "host",
+            "features": {"phase": "prefill", "axes": {}},
+            "invocation": {
+                **base_inv,
+                "action": "segment",
+                "condition": {"owner": "preparation", "phase": "prefill"},
+                "members": members,
+            },
+        }
+        q_result = {
+            **q_prep,
+            "definition": {"role": "result", "work": [{"kind": "host"}]},
+            "invocation": {
+                **base_inv,
+                "action": "segment",
+                "condition": {"owner": "result", "phase": "prefill"},
+                "members": members,
+            },
+        }
+        self.assertEqual(LocalSchedulerBatch.session_key(q_prep, {}), LocalSchedulerBatch.session_key(q_result, {}))
+
+        peer_domain = {**dense_domain, "parallel": {**dense_domain["parallel"], "rank": 1}}
+        q_peer = {**q_prep, "domain": peer_domain}
+        self.assertEqual(LocalSchedulerBatch.session_key(q_prep, {}), LocalSchedulerBatch.session_key(q_peer, {}))
+
+        with (
+            TemporaryDirectory() as temp,
+            patch("prologue.host.acquisition.replenishment.DockerImage.id", return_value="id"),
+        ):
+            root = Path(temp)
+            deployment = root / "deployment.json"
+            write_json(deployment, {})
+            release = LibraryRelease(root / "store")
+            task = SimpleNamespace(root=root, release=release, runtime={"modeling_image": ""}, binary=root)
+            targets = [{"status": "cost_gap", "evidence": "gaps.json"}]
+            write_json(root / "gaps.json", report([q_prep, q_peer], 1))
+
+            class RankRules:
+                def session_key(self, row: dict, placement: dict) -> tuple[str, str]:
+                    return "host", str(row["domain"]["parallel"]["rank"])
+
+            calls: list[int] = []
+
+            def measure(folder: Path, demand: dict, base: LibraryRelease) -> tuple[dict, LibraryRelease, bool]:
+                (row,) = demand["queries"]
+                calls.append(row["domain"]["parallel"]["rank"])
+                session = root / "host-session"
+                for name, dom in (("host-0.json", dense_domain), ("host-1.json", peer_domain)):
+                    sample = {
+                        "domain": dom,
+                        "definitions": [q_prep["definition"]],
+                        "samples": [
+                            {
+                                "definition": 0,
+                                "interval": 0,
+                                "features": q_prep["features"],
+                                "observations_ns": [500],
+                            }
+                        ],
+                        "native_recordings": ["rec-1"],
+                    }
+                    write_json(session / name, sample)
+
+                recording = SimpleNamespace(
+                    session=session,
+                    attempt_id="rec-1",
+                    inputs={"deployment": {}, "physical_devices": [0, 1], "image": "id"},
+                    receipt={
+                        "queries": [content_id(row)],
+                        "answers": [{"asset": "host-0.json", "status": "qualified", "support": ["host-1.json"]}],
+                        "rule": "host",
+                    },
+                )
+                increment = LocalLibraryIncrement(recording, [row], None, None, None)
+                published = entry.store.publish(increment, expected=base)
+                return {"status": "qualified", "answers": [{"status": "qualified"}]}, published, False
+
+            entry = Replenishment(task, allowances(deployment), lambda *args: RankRules(), None)
+            entry.open()
+            with patch.object(entry, "measure", side_effect=measure):
+                published = entry.advance(targets, release)
+                self.assertIsNotNone(published)
+                self.assertEqual(calls, [0])
+
 
 class HostCliAndWorkflowTests(unittest.TestCase):
     def test_full_help_and_deleted_commands(self) -> None:
         commands = {
             "predict": ("run", "explore"),
-            "library": ("inspect", "acquire", "publish"),
+            "library": ("inspect", "acquire", "bootstrap", "publish"),
             "capture": ("run", "project"),
             "cost": ("extract-device", "extract-host", "fit"),
             "verify": ("structure", "autonomous"),
@@ -653,6 +768,84 @@ class HostCliAndWorkflowTests(unittest.TestCase):
             self.assertEqual(
                 read_json(root / "cost-gaps.json")["gaps"][0]["invocation"]["native_inputs"]["domain"], DOMAIN
             )
+
+    def test_bootstrap_rejects_fixed_release_and_merges_concurrent_publish(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            task_path, deploy_path, binary_path = root / "input.json", root / "deployment.json", root / "prologue"
+            write_json(
+                task_path,
+                {"model": {"path": "/m", "dtype": "bfloat16"}, "configurations": [{"id": "c1", "instances": []}]},
+            )
+            write_json(deploy_path, {"acquisition_mode": "full", "physical_devices": [0]})
+            binary_path.write_text("", encoding="utf-8")
+
+            fixed = root / "fixed"
+            write_json(
+                fixed / "release.json",
+                {"id": "fixed", "templates": "templates/index.json", "costs": "performance/costs.json"},
+            )
+            cli_args = [
+                "library",
+                "bootstrap",
+                "--input",
+                str(task_path),
+                "--deployment",
+                str(deploy_path),
+                "--output",
+                str(root / "out"),
+                "--binary",
+                str(binary_path),
+                "--timeout",
+                "10",
+                "--budget-seconds",
+                "60",
+                "--attempt-limit",
+                "1",
+            ]
+            with patch("prologue.host.cli.HostAdapter.native") as native:
+                with self.assertRaisesRegex(ValueError, "immutable"):
+                    main([*cli_args, "--libraries", str(fixed)])
+                native.local_acquisition.assert_not_called()
+
+            store_root = root / "store"
+            store = LibraryStore(store_root)
+            applied: list[str] = []
+
+            class MarkerIncrement:
+                def __init__(self, key: str) -> None:
+                    self.key = key
+
+                def applied(self, receipts: dict) -> bool:
+                    return self.key in receipts
+
+                def apply(self, candidate: Path, receipts: dict) -> None:
+                    receipts[self.key] = True
+                    applied.append(self.key)
+
+            class ConcurrentAcquisition:
+                def run(self, *_args: object) -> dict:
+                    store.publish(MarkerIncrement("concurrent"))
+                    return {"status": "qualified"}
+
+            fake_task = SimpleNamespace(binding=None, missing_workers=lambda: {"action": "initialize_workers"})
+            output = io.StringIO()
+            with (
+                patch("prologue.host.cli.HostAdapter.prediction", return_value=fake_task),
+                patch("prologue.host.cli.HostAdapter.native") as native,
+                patch("prologue.host.cli.ModelingProcess"),
+                patch("prologue.host.cli.SessionCapture"),
+                patch("prologue.host.cli.LocalLibraryIncrement", return_value=MarkerIncrement("bootstrap")),
+                redirect_stdout(output),
+            ):
+                native.local_acquisition.return_value = ConcurrentAcquisition()
+                code = main([*cli_args, "--libraries", str(store_root)])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(applied, ["concurrent", "bootstrap"])
+            final = store.open()
+            self.assertEqual(json.loads(output.getvalue())["release"], final.identity)
+            self.assertEqual(read_json(final.directory / "evidence.json"), {"concurrent": True, "bootstrap": True})
 
 
 @unittest.skipUnless(os.environ.get("PROLOGUE_BINARY"), "requires the Prologue Release binary")

@@ -38,13 +38,14 @@ class HostCostSamples:
     @classmethod
     def local(
         cls, original: "WorkerCapture", timed: "WorkerCapture", catalog: WorkCatalog,
+        peers: dict[int, JsonObject] | None = None,
     ) -> JsonObject:
-        probe = timed.read("host")
         rank = original.rank
         raw = read_json(original.source / f"rank-{rank}.json")
 
         trace = original.source / "sdk/trace.json"
-        return cls().measure(catalog, {rank: probe}, rank, raw, original.source, trace, timed.source)
+        records = peers if peers is not None else {rank: timed.read("host")}
+        return cls().measure(catalog, records, rank, raw, original.source, trace, timed.source)
 
     @staticmethod
     def supports(work: JsonObject, resource: JsonObject) -> bool:

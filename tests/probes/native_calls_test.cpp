@@ -21,6 +21,13 @@ void require(bool value, const char * message) {
     if (!value) throw std::runtime_error(message);
 }
 
+std::vector<std::string> read_lines(const std::filesystem::path & path) {
+    std::ifstream log(path);
+    std::vector<std::string> rows;
+    for (std::string row; std::getline(log, row);) rows.push_back(std::move(row));
+    return rows;
+}
+
 struct TempDir {
     std::filesystem::path path;
 
@@ -53,7 +60,9 @@ void run() {
     constexpr auto variable = "PROLOGUE_NATIVE_RUNTIME_DIR";
     const TempDir temp(std::filesystem::temp_directory_path() / ("native-calls-" + std::to_string(getpid())));
     const auto & directory = temp.path;
+    const auto second_cut = directory / "second-cut";
     const auto lightweight = directory / "lightweight";
+    std::filesystem::create_directories(second_cut);
     std::filesystem::create_directories(lightweight);
     require(unsetenv(variable) == 0, "cannot clear directory");
     allocate();
@@ -79,19 +88,27 @@ void run() {
     workers.clear();
     require(status == 0, "cannot enable structural recording");
 
-    std::ifstream log(directory / (std::to_string(getpid()) + ".jsonl"));
-    std::string row;
-    require(static_cast<bool>(std::getline(log, row)) && row.find("\"api\":\"halSqCqAllocate\"") != std::string::npos
-                && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":23") != std::string::npos,
+    const auto log_name = std::to_string(getpid()) + ".jsonl";
+    const auto first_rows = read_lines(directory / log_name);
+    require(!first_rows.empty() && first_rows[0].find("\"api\":\"halSqCqAllocate\"") != std::string::npos
+                && first_rows[0].find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":23") != std::string::npos,
             "cold allocation must identify the physical queue before the first post");
-    auto posted = 0;
-    while (std::getline(log, row)) {
-        require(row.find("\"api\":\"halSqTaskSend\"") != std::string::npos
-                    && row.find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":0,\"tasks\":5") != std::string::npos,
+    for (std::size_t index = 1; index < first_rows.size(); ++index) {
+        require(first_rows[index].find("\"api\":\"halSqTaskSend\"") != std::string::npos
+                    && first_rows[index].find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":0,\"tasks\":5") != std::string::npos,
                 "posted work must resolve to the recorded allocation");
-        ++posted;
     }
-    require(posted >= threads, "every worker must observe the structural directory after publication");
+    require(first_rows.size() >= static_cast<std::size_t>(threads) + 1, "every worker must observe the structural directory after publication");
+
+    require(setenv(variable, second_cut.c_str(), 1) == 0 && prologue_set_runtime_enabled(1) == 0, "cannot switch to second cut directory");
+    require(setenv(variable, (second_cut / ".").c_str(), 1) == 0 && prologue_set_runtime_enabled(1) == 0, "cannot re-enable second cut alias");
+    send();
+    const auto second_rows = read_lines(second_cut / log_name);
+    require(second_rows.size() == 2 && second_rows[0].find("\"api\":\"halSqCqAllocate\"") != std::string::npos
+                && second_rows[0].find("\"device\":1,\"task_system\":2,\"queue\":17,\"stream\":23") != std::string::npos
+                && second_rows[1].find("\"api\":\"halSqTaskSend\"") != std::string::npos,
+            "second cut must replay the cached allocation once before subsequent work");
+    require(read_lines(directory / log_name).size() == first_rows.size(), "second cut replay must not duplicate records in the original directory");
 
     require(unsetenv(variable) == 0 && prologue_set_runtime_enabled(0) == 0, "cannot switch to lightweight mode");
     require(setenv(variable, lightweight.c_str(), 1) == 0, "cannot set a later directory");

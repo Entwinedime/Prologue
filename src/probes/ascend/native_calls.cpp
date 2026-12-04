@@ -12,13 +12,16 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <acl/acl_rt.h>
 #include <dlfcn.h>
 #include <driver/ascend_hal.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -44,13 +47,45 @@ void report_log_failure() noexcept {
 
 constinit std::mutex directory_mutex;
 
+struct LifecycleState {
+    pid_t pid = -1;
+    std::vector<std::string> records;
+    std::unordered_set<const char *> replayed;
+
+    void sync_pid() {
+        const auto current = getpid();
+        if (pid != current) {
+            pid = current;
+            records.clear();
+            replayed.clear();
+        }
+    }
+};
+
+LifecycleState & lifecycle_state() {
+    static auto * const state = new LifecycleState;
+    return *state;
+}
+
 const char * read_runtime_directory() {
     const char * value = std::getenv("PROLOGUE_NATIVE_RUNTIME_DIR");
     if (!value || !*value) return nullptr;
     // In-flight calls and thread-local logs retain the published address.
-    static auto * const directories = new std::list<std::string>;
-    if (directories->empty() || directories->back() != value) directories->emplace_back(value);
-    return directories->back().c_str();
+    struct DirectoryEntry {
+        bool has_id;
+        dev_t dev;
+        ino_t ino;
+        std::string path;
+    };
+    static auto * const directories = new std::list<DirectoryEntry>;
+    const PreserveErrno preserve;
+    struct stat st {};
+    const bool has_id = ::stat(value, &st) == 0;
+    for (const auto & entry : *directories) {
+        if ((has_id && entry.has_id && entry.dev == st.st_dev && entry.ino == st.st_ino) || entry.path == value) return entry.path.c_str();
+    }
+    directories->push_back({ has_id, has_id ? st.st_dev : dev_t{}, has_id ? st.st_ino : ino_t{}, value });
+    return directories->back().path.c_str();
 }
 
 const char * recording_directory(bool lifecycle = false) noexcept {
@@ -67,7 +102,12 @@ const char * recording_directory(bool lifecycle = false) noexcept {
         directory = runtime_directory.load(std::memory_order_acquire);
         if (directory != unpublished_directory) return directory;
         directory = read_runtime_directory();
-        if (directory) runtime_directory.store(directory, std::memory_order_release);
+        if (directory) {
+            auto & state = lifecycle_state();
+            state.sync_pid();
+            state.replayed.insert(directory);
+            runtime_directory.store(directory, std::memory_order_release);
+        }
         return directory;
     }
     catch (...) {
@@ -146,8 +186,7 @@ private:
     const char * directory_ = nullptr;
 };
 
-void append_record(const char * directory, const char * record, int size, std::size_t capacity) noexcept {
-    if (size < 0 || static_cast<std::size_t>(size) >= capacity) return report_log_failure();
+void append_bytes(const char * directory, const char * record, std::size_t size) noexcept {
     if (log_failed.load(std::memory_order_relaxed)) return;
 
     // POSIX teardown can log after C++ TLS destruction.
@@ -163,11 +202,32 @@ void append_record(const char * directory, const char * record, int size, std::s
         if (!owned || pthread_setspecific(*key, owned.get()) != 0) return report_log_failure();
         log = owned.release();
     }
-    log->append(directory, record, static_cast<std::size_t>(size));
+    log->append(directory, record, size);
+}
+
+void append_record(const char * directory, const char * record, int size, std::size_t capacity, bool lifecycle = false) noexcept {
+    if (size < 0 || static_cast<std::size_t>(size) >= capacity) return report_log_failure();
+    const auto length = static_cast<std::size_t>(size);
+    append_bytes(directory, record, length);
+    if (!lifecycle) return;
+
+    try {
+        const PreserveErrno preserve;
+        std::scoped_lock lock(directory_mutex);
+        auto & state = lifecycle_state();
+        state.sync_pid();
+        state.records.emplace_back(record, length);
+        const auto current = runtime_directory.load(std::memory_order_acquire);
+        if (current && current != unpublished_directory && current != directory) append_bytes(current, record, length);
+    }
+    catch (...) {
+        report_log_failure();
+    }
 }
 
 template <class... Values>
-void record_call(const char * directory, const char * name, HostTimestamp begin, HostTimestamp end, const char * format, Values... values) noexcept {
+void record_call(const char * directory, const char * name, bool lifecycle, HostTimestamp begin, HostTimestamp end, const char * format,
+                 Values... values) noexcept {
     const PreserveErrno preserve;
     if (begin.raw_ns < 0 || end.raw_ns < 0) return report_log_failure();
     std::array<char, 768> record{};
@@ -183,22 +243,23 @@ void record_call(const char * directory, const char * name, HostTimestamp begin,
                                       static_cast<std::intmax_t>(end.raw_ns));
     if (header < 0 || static_cast<std::size_t>(header) >= record.size()) return report_log_failure();
     const auto body = std::snprintf(record.data() + header, record.size() - static_cast<std::size_t>(header), format, values...);
-    append_record(directory, record.data(), body < 0 ? body : header + body, record.size());
+    append_record(directory, record.data(), body < 0 ? body : header + body, record.size(), lifecycle);
 }
 
 class CallRecord {
 public:
-    CallRecord(const char * name, bool lifecycle = false) : directory_(recording_directory(lifecycle)), name_(name) {}
+    CallRecord(const char * name, bool lifecycle = false) : directory_(recording_directory(lifecycle)), name_(name), lifecycle_(lifecycle) {}
     explicit operator bool() const { return directory_ != nullptr; }
     void start() { begin_ = host_timestamp(); }
 
     template <class... Values> void write(HostTimestamp end, const char * format, Values... values) const noexcept {
-        record_call(directory_, name_, begin_, end, format, values...);
+        record_call(directory_, name_, lifecycle_, begin_, end, format, values...);
     }
 
 private:
     const char * directory_;
     const char * name_;
+    bool lifecycle_;
     HostTimestamp begin_{};
 };
 
@@ -387,8 +448,18 @@ extern "C" int prologue_sample_device(std::uint32_t device, std::uint64_t * valu
 }
 
 extern "C" int prologue_set_runtime_enabled(int enabled) noexcept try {
+    const PreserveErrno preserve;
     std::scoped_lock lock(directory_mutex);
-    runtime_directory.store(read_runtime_directory(), std::memory_order_release);
+    const auto previous = runtime_directory.load(std::memory_order_acquire);
+    const auto next = read_runtime_directory();
+    if (next && next != previous) {
+        auto & state = lifecycle_state();
+        state.sync_pid();
+        if (state.replayed.insert(next).second) {
+            for (const auto & record : state.records) append_bytes(next, record.data(), record.size());
+        }
+    }
+    runtime_directory.store(next, std::memory_order_release);
     observation.store(enabled ? Observation::Structure : Observation::Off, std::memory_order_release);
     return log_failed.load(std::memory_order_relaxed) ? -1 : 0;
 }

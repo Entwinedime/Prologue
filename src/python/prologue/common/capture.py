@@ -210,6 +210,15 @@ class SemanticCapture:
 
         return CapturedCall(self, record, device, stream)
 
+    def reset(self) -> None:
+        with self.lock:
+            self.closed = False
+            self.scopes[:] = [{
+                "id": 0, "parent": None, "role": "window", "site": "", "implementation": "",
+                "parameters": {}, "constants": {}, "arguments": {}, "work": {}, "bindings": {},
+                "ports": [], "complete": True,
+            }]
+
     def document(self, environment: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             self.closed = True

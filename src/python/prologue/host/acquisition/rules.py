@@ -149,9 +149,8 @@ class LocalAcquisition:
         rule: EvidenceRule, queries: list[dict], recording: PublishedCapture, timeout: float | None = None
     ) -> tuple[dict, list[dict]]:
         products, answers = rule.qualify(queries, recording, timeout)
-        sources = [recording.inputs["template_recording"]] if "template_recording" in recording.inputs else []
         for product in products.values():
-            product.update(acquisition_rule=rule.name, native_recordings=[*sources, recording.attempt_id])
+            product.update(acquisition_rule=rule.name, native_recordings=[recording.attempt_id])
         return products, answers
 
     def candidates(self, queries: list[dict], deployment: dict) -> list[EvidenceRule]:

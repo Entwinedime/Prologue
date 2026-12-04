@@ -16,7 +16,7 @@ from prologue.host.libraries.increment import LocalLibraryIncrement, ResidualMea
 from prologue.host.libraries.release import LibraryRelease, asset_path
 from prologue.host.libraries.store import LibraryStore
 from prologue.host.performance.catalog import load_catalog
-from prologue.host.performance.requirements import CostRequirements, MeasuredWork, plan_tiered_gaps
+from prologue.host.performance.requirements import CostRequirements, MeasuredWork, WorkPoint, plan_tiered_gaps
 from prologue.host.runtime.docker import DockerImage, ModelingProcess
 from prologue.host.runtime.limits import AllowanceExhausted
 
@@ -118,7 +118,6 @@ class Replenishment:
         if not path.exists():
             write_json(path, demand, replace=False)
 
-        sources = [path.parent for path in sorted(self.sessions.glob("*/session/result.json"))]
         args = LocalAcquisitionOptions(
             binary=self.qualification.binary,
             timeout=self.qualification.timeout,
@@ -126,7 +125,6 @@ class Replenishment:
             source_image=self.source_image,
             storage_bytes=self.budget.limit.storage_bytes,
             output=directory,
-            structure_session=sources,
             budget_seconds=card_ns / 1e9,
             card_budget_ns=card_ns,
             attempt_limit=attempts,
@@ -216,21 +214,52 @@ class Replenishment:
         concurrent = published.identity not in (identity, release.identity)
         return published, concurrent
 
+    @classmethod
+    def _prune_covered(
+        cls,
+        work_points: dict[str, WorkPoint],
+        previous: LibraryRelease,
+        published: LibraryRelease,
+        answers: dict[str, dict],
+    ) -> None:
+        if not work_points or published.identity == previous.identity or published.costs is None:
+            return
+        prior = set(read_json(previous.costs)["sources"]) if previous.costs is not None else set()
+        covered: set[WorkPoint] = set()
+        for path in set(read_json(published.costs)["sources"]) - prior:
+            if (exact := MeasuredWork(read_json(asset_path(published.costs.parent, path))).exact) is not None:
+                covered |= exact
+        for query_id, point in work_points.items():
+            if query_id not in answers and point in covered:
+                answers[query_id] = {"status": "qualified"}
+
     def wave(
         self,
         queries: dict[str, dict],
         release: LibraryRelease,
         answers: dict[str, dict],
     ) -> tuple[LibraryRelease, bool]:
+        requirements = CostRequirements()
+        work_points = {
+            k: requirements.gap(k, q)
+            for k, q in queries.items()
+            if "work" in q and "steps" not in q.get("features", {})
+        }
         pending = self.groups(queries, release, answers)
+
         while pending:
             key = next(iter(pending))
             demand = pending.pop(key)
             folder = self.sessions / key
             group = demand["queries"]
+            remaining = [q for q in group if content_id(q) in queries and content_id(q) not in answers]
 
-            if not any(content_id(q) in queries and content_id(q) not in answers for q in group):
+            if not remaining:
                 continue
+            if len(remaining) != len(group) and not (folder / "demand.json").exists():
+                group = remaining
+                demand = {**demand, "queries": group}
+
             try:
                 receipt, published, concurrent = self.measure(folder, demand, release)
             except AllowanceExhausted as failure:
@@ -258,6 +287,7 @@ class Replenishment:
                 if receipt["status"] not in {"allowance_exhausted", "qualified", "incomplete"}:
                     self.failed[query_id] = detail
 
+            self._prune_covered(work_points, release, published, answers)
             release = published
 
         return release, False
@@ -300,9 +330,18 @@ class Replenishment:
                         }
 
         if templates:
-            current, concurrent = self.wave(templates, current, answers)
-            if concurrent or current.identity != release.identity:
-                return current
+            # Stage 1: bootstrap uninitialized configs atomically before filling remaining template gaps.
+            bootstrap = {k: q for k, q in templates.items() if q.get("status") == "missing_worker_binding"}
+            if bootstrap:
+                current, concurrent = self.wave(bootstrap, current, answers)
+                if concurrent or current.identity != release.identity:
+                    return current
+
+            remaining_templates = {k: q for k, q in templates.items() if k not in bootstrap}
+            if remaining_templates:
+                current, concurrent = self.wave(remaining_templates, current, answers)
+                if concurrent or current.identity != release.identity:
+                    return current
 
         plan = plan_tiered_gaps(reports, load_catalog())
         for gap in (*plan.primitives, *plan.residuals, *plan.unplanned):

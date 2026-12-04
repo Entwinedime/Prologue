@@ -1,10 +1,14 @@
 """Acquire independent physical calibration coordinates on native Ascend devices."""
 
 import os
-from collections.abc import Callable, Mapping
+import sqlite3
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from functools import partial
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
@@ -20,6 +24,7 @@ from prologue.integrations.platforms.ascend.placement import WorkerPlacement
 
 PEER_PRIMITIVES = frozenset({"hccl_allreduce", "hccl_allgather", "hccl_reducescatter", "p2p_transfer", "ep_alltoall"})
 COLD_BYTES = 512 * 1024**2
+FA3_KERNEL_PREFIX = "_ZN9SplitFuse7FAInfer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +117,126 @@ def sample_record(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class DeviceKernelWindow:
+    tag: str
+    stream: int
+    start_ns: int
+    end_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceKernelSpan:
+    name: str
+    stream: int
+    start_ns: int
+    end_ns: int
+
+
+def extract_fa3_kernel_durations(
+    expected_counts: Mapping[int, int],
+    windows: Sequence[DeviceKernelWindow],
+    kernels: Sequence[DeviceKernelSpan],
+) -> dict[int, list[int]]:
+    expected_tags = {
+        f"fa3:{plan_index}:{repeat}"
+        for plan_index, repeats in expected_counts.items()
+        for repeat in range(repeats)
+    }
+    by_tag: dict[str, DeviceKernelWindow] = {}
+    by_stream: dict[int, list[DeviceKernelWindow]] = defaultdict(list)
+
+    for window in windows:
+        if window.start_ns > window.end_ns:
+            raise RuntimeError(f"invalid FA3 profiler window interval for {window.tag}")
+        if window.tag in by_tag:
+            raise RuntimeError(f"duplicate FA3 profiler window tag: {window.tag}")
+        by_tag[window.tag] = window
+        by_stream[window.stream].append(window)
+
+    if by_tag.keys() != expected_tags:
+        raise RuntimeError(
+            f"FA3 profiler windows mismatch expected repeats ({len(by_tag)} observed vs {len(expected_tags)} expected)"
+        )
+
+    for stream_windows in by_stream.values():
+        stream_windows.sort(key=lambda item: (item.start_ns, item.end_ns))
+        for previous, current in pairwise(stream_windows):
+            if previous.end_ns > current.start_ns:
+                raise RuntimeError(f"overlapping FA3 profiler windows: {previous.tag} and {current.tag}")
+
+    kernels_by_stream: dict[int, list[DeviceKernelSpan]] = defaultdict(list)
+    for kernel in kernels:
+        if not kernel.name.startswith(FA3_KERNEL_PREFIX):
+            continue
+        if kernel.end_ns <= kernel.start_ns:
+            raise RuntimeError(f"non-positive FA3 kernel duration for {kernel.name}")
+        kernels_by_stream[kernel.stream].append(kernel)
+
+    starts_by_stream: dict[int, list[int]] = {}
+    for stream, stream_kernels in kernels_by_stream.items():
+        stream_kernels.sort(key=lambda item: (item.start_ns, item.end_ns))
+        starts_by_stream[stream] = [item.start_ns for item in stream_kernels]
+
+    durations: dict[int, list[int]] = {}
+    for plan_index, repeats in expected_counts.items():
+        samples: list[int] = []
+        for repeat in range(repeats):
+            tag = f"fa3:{plan_index}:{repeat}"
+            window = by_tag[tag]
+            stream_kernels = kernels_by_stream.get(window.stream, ())
+            starts = starts_by_stream.get(window.stream, ())
+            position = bisect_left(starts, window.start_ns)
+            if position > 0 and stream_kernels[position - 1].end_ns > window.start_ns:
+                raise RuntimeError(f"FA3 kernel straddles window start for {tag}")
+
+            total_ns = 0
+            matched = 0
+            while position < len(stream_kernels) and stream_kernels[position].start_ns < window.end_ns:
+                kernel = stream_kernels[position]
+                if kernel.end_ns > window.end_ns:
+                    raise RuntimeError(f"FA3 kernel straddles window end for {tag}")
+                total_ns += kernel.end_ns - kernel.start_ns
+                matched += 1
+                position += 1
+
+            if matched == 0:
+                raise RuntimeError(f"FA3 probe repeat {tag} recorded no SplitFuse::FAInfer kernel")
+            samples.append(total_ns)
+        durations[plan_index] = samples
+
+    return durations
+
+
+def read_fa3_profiler_db(database: Path) -> tuple[list[DeviceKernelWindow], list[DeviceKernelSpan]]:
+    uri = f"{database.resolve().as_uri()}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        windows = [
+            DeviceKernelWindow(tag, stream, start_ns, end_ns)
+            for tag, stream, start_ns, end_ns in connection.execute(
+                "SELECT s.value, t.streamId, t.startNs, t.endNs "
+                "FROM MSTX_EVENTS m "
+                "JOIN STRING_IDS s ON m.message = s.id "
+                "JOIN TASK t ON t.connectionId = m.connectionId "
+                "WHERE s.value LIKE 'fa3:%' "
+                "ORDER BY t.startNs"
+            )
+        ]
+        kernels = [
+            DeviceKernelSpan(name, stream, start_ns, end_ns)
+            for name, stream, start_ns, end_ns in connection.execute(
+                "SELECT s.value, t.streamId, t.startNs, t.endNs "
+                "FROM COMPUTE_TASK_INFO c "
+                "JOIN TASK t ON c.globalTaskId = t.globalTaskId "
+                "JOIN STRING_IDS s ON c.name = s.id "
+                "WHERE s.value GLOB ? "
+                "ORDER BY t.startNs",
+                (f"{FA3_KERNEL_PREFIX}*",),
+            )
+        ]
+    return windows, kernels
+
+
 class NativeProbe:
     def __init__(self, rank: int, *, numa_bound: bool) -> None:
         import torch
@@ -154,15 +279,6 @@ class NativeProbe:
                 operation()
                 self.npu.synchronize()
                 samples.append(perf_counter_ns() - begin)
-            elif timing_basis == "fa3_api_envelope":
-                # Pinned FA3 reads its device metadata synchronously inside the public API.
-                self.sink.copy_(self.eviction)
-                start.record()
-                operation()
-                end.record()
-                end.synchronize()
-                samples.append(round(start.elapsed_time(end) * 1_000_000))
-
             else:
                 self.torch.mm(self.lead[0], self.lead[1], out=self.lead[2])
                 self.torch.mm(self.lead[0], self.lead[1], out=self.lead[2])
@@ -185,6 +301,57 @@ class NativeProbe:
                 return samples
 
         raise RuntimeError("native queue did not supply enough lead-verified windows")
+
+    def measure_fa3_kernels(
+        self, plans: Sequence[tuple[int, PrimitiveProbePlan]], scratch: Path,
+    ) -> dict[int, tuple[dict[str, int], list[int]]]:
+        from torch_npu import profiler
+
+        # Pinned FA3 reads device metadata synchronously inside the public API, draining queued lead ops.
+        # Profile pure NPU hardware kernel durations with 512 MiB cold-L2 eviction before every repeat.
+        self.torch.mm(self.lead[0], self.lead[1], out=self.lead[2])
+        self.sink.copy_(self.eviction)
+        self.npu.synchronize()
+
+        features_by_index: dict[int, dict[str, int]] = {}
+        expected_counts = {index: plan.repeats for index, plan in plans}
+        stream = self.npu.current_stream()
+
+        with TemporaryDirectory(dir=scratch) as profile_root:
+            config = profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level0,
+                aic_metrics=profiler.AiCMetrics.AiCoreNone,
+                export_type=[profiler.ExportType.Db],
+                mstx=True,
+            )
+            with profiler.profile(
+                activities=[profiler.ProfilerActivity.NPU],
+                experimental_config=config,
+                on_trace_ready=profiler.tensorboard_trace_handler(profile_root, analyse_flag=True),
+            ):
+                for index, plan in plans:
+                    operation, features = self.operation(plan)
+                    features_by_index[index] = features
+                    self.sink.copy_(self.eviction)
+                    for _ in range(4):
+                        operation()
+                    self.npu.synchronize()
+
+                    for repeat in range(plan.repeats):
+                        self.sink.copy_(self.eviction)
+                        handle = self.sdk.npu.mstx.range_start(f"fa3:{index}:{repeat}", stream)
+                        try:
+                            operation()
+                        finally:
+                            self.sdk.npu.mstx.range_end(handle)
+                    self.npu.synchronize()
+                    del operation
+
+            (database,) = Path(profile_root).rglob("ascend_pytorch_profiler.db")
+            windows, kernels = read_fa3_profiler_db(database)
+
+        durations = extract_fa3_kernel_durations(expected_counts, windows, kernels)
+        return {index: (features_by_index[index], durations[index]) for index, _ in plans}
 
     def operation(self, plan: PrimitiveProbePlan) -> tuple[Callable[[], Any], dict[str, int]]:
         name, part, g = plan.primitive, plan.partition, plan.geometry
@@ -413,6 +580,10 @@ class NativeProbe:
                 return call, {"payload_bytes": size}
 
 
+def _is_fa3_attention(plan: PrimitiveProbePlan) -> bool:
+    return plan.primitive == "paged_attention" and plan.partition["backend"] == "fa3"
+
+
 def _worker(rank: int, peers: int, plans: tuple[PrimitiveProbePlan, ...], output: Path, rendezvous: str) -> None:
     import torch.distributed as distributed
 
@@ -425,17 +596,29 @@ def _worker(rank: int, peers: int, plans: tuple[PrimitiveProbePlan, ...], output
         distributed.init_process_group("hccl", init_method=rendezvous, rank=rank, world_size=peers)
         barrier = distributed.barrier
 
-    records = []
+    records: list[JsonObject | None] = [None] * len(plans)
+    fa3_plans: list[tuple[int, PrimitiveProbePlan]] = []
     try:
         for index, plan in enumerate(plans):
+            if _is_fa3_attention(plan):
+                fa3_plans.append((index, plan))
+                continue
             operation, features = probe.operation(plan)
             basis = str(plan.partition.get("timing_basis", "device_event"))
             observations = probe.measure(operation, plan.repeats, barrier=barrier, timing_basis=basis)
-            protocol = {"host_wall": "operand_ready_wall", "fa3_api_envelope": "fa3_api_envelope"}.get(
-                basis, "queued_single_v2"
+            protocol = "operand_ready_wall" if basis == "host_wall" else "queued_single_v2"
+            records[index] = sample_record(
+                plan, features, observations, output / "primitive-samples.json", index, protocol
             )
-            records.append(sample_record(plan, features, observations, output / "primitive-samples.json",
-                                         index, protocol))
+
+        if fa3_plans:
+            measured = probe.measure_fa3_kernels(fa3_plans, output)
+            for index, plan in fa3_plans:
+                features, observations = measured[index]
+                records[index] = sample_record(
+                    plan, features, observations, output / "primitive-samples.json", index, "device_kernel_profiler"
+                )
+
         write_json(output / f"rank-{rank}.json", records, replace=False)
     finally:
         if peers > 1:

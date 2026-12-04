@@ -145,10 +145,8 @@ class ThreadService:
                 self.loss.append(thread)
                 continue
 
-            if not switches:
-                continue
             begin, end = row["window_ns"]
-            running = not switches[0][1]
+            running = not switches or not switches[0][1]
             cursor = begin
             intervals = []
 
@@ -162,7 +160,7 @@ class ThreadService:
 
                 running = next_state
 
-            if running:
+            if running and cursor < end:
                 intervals.append((cursor, end))
             self.activity[thread] = (begin, end, intervals)
 

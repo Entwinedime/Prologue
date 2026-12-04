@@ -10,7 +10,7 @@ from prologue.common.capture import CapturedWorkers, JsonObject
 from prologue.common.cost import ServiceSamples, WorkCatalog, cost_features
 from prologue.common.io import read_json, write_json
 from prologue.host.acquisition.options import DeviceSampleOptions
-from prologue.host.acquisition.recording import PublishedCapture, SessionCapture
+from prologue.host.acquisition.recording import PublishedCapture
 from prologue.host.libraries.release import asset_path
 from prologue.host.runtime.docker import ModelingProcess
 from prologue.integrations.frameworks.sglang.shared.lowering import SourceLayout
@@ -19,13 +19,11 @@ from prologue.integrations.platforms.ascend.analysis.observation import AscendOb
 from prologue.integrations.platforms.ascend.host.collectives import CollectiveServices
 from prologue.integrations.platforms.ascend.host.services import AscendTransportProfile, ObservedServices
 
-from .contracts import WorkerDomain, scheduler_batch_rule
+from .contracts import WorkerDomain
 from .host_calls import PdNotificationSamples
 
 
 class CostSamples:
-    batch_rule = scheduler_batch_rule
-
     def __init__(self, production: Path, projection: Path | None, ranks: Sequence[int]) -> None:
         self.production = production.resolve()
         root = projection or production
@@ -76,29 +74,17 @@ class CostSamples:
             write_json(path, report, replace=False)
 
     @classmethod
-    def structural_rank(cls, recording: PublishedCapture) -> int | None:
-        batch = recording.inputs["job"].get("batch")
-
-        # A paired CPU probe also contains one independently observed device cut at this shape.
-        if batch is not None and ("probes" in recording.manifest or recording.inputs["rule"] == cls.batch_rule):
-            return batch.get("rank", 0)
-        return None
-
-    @classmethod
     def product(cls, recording: PublishedCapture, query: JsonObject) -> str | None:
-        rank = WorkerDomain.rank(query["domain"])
-        if query["work"] in {"device", "transfer"}:
-            if cls.structural_rank(recording) == rank:
-                return "derived/device-services"
+        if query["work"] != "collective":
             return None
 
+        rank = WorkerDomain.rank(query["domain"])
         observed = {int(actor) for actor in recording.manifest.get("workers", {"0": "."})}
         peers = query["features"].get("transport", {}).get("members", ())
         physical = recording.inputs["deployment"].get("acquisition_mode", "full") == "full"
         peer_run = "peer_ranks" in recording.inputs["job"].get("batch", {})
 
-        if (query["work"] == "collective" and physical and peer_run and rank in observed
-                and len(peers) > 1 and observed.issuperset(peers)):
+        if physical and peer_run and rank in observed and len(peers) > 1 and observed.issuperset(peers):
             return f"derived/peer-service-{rank}"
         return None
 
@@ -107,31 +93,9 @@ class CostSamples:
         cls, session: Path, recording: PublishedCapture, queries: Sequence[JsonObject], model: ModelingProcess,
         workspace: Path,
     ) -> JsonObject:
-        if queries[0]["work"] != "collective":
-            return cls.batch(session, model, workspace, recording=recording)
-
         with TemporaryDirectory(dir=workspace) as scratch:
             (_, report), = cls.transport(recording, queries, model, Path(scratch))
         return report | {"acquisition_rule": recording.inputs["rule"], "native_recordings": [recording.attempt_id]}
-
-    @classmethod
-    def batch(
-        cls, session: Path, model: ModelingProcess, workspace: Path, *, recording: PublishedCapture | None = None,
-    ) -> JsonObject:
-        recording = recording or SessionCapture(session)
-        rank = cls.structural_rank(recording)
-        worker = WorkerCapture(recording, rank, "structure" if "probes" in recording.manifest else None)
-        services, _ = cls.worker_services(worker, model, workspace)
-        return services | {"acquisition_rule": recording.inputs["rule"], "native_recordings": [recording.attempt_id]}
-
-    @classmethod
-    def worker_services(
-        cls, worker: "WorkerCapture", model: ModelingProcess, workspace: Path,
-    ) -> tuple[JsonObject, str]:
-        # Timing and the graph have one source. A staged rank cannot measure service between peers.
-        facts, catalog = worker.measure(model, workspace)
-        asset = BatchReadback.observed_asset(worker.read("boundary"))
-        return cls.worker_table(facts, catalog), asset
 
     @classmethod
     def worker_table(cls, facts: JsonObject, catalog: WorkCatalog) -> JsonObject:
@@ -210,6 +174,10 @@ class CostSamples:
     def local_samples(catalog: WorkCatalog, services: ObservedServices) -> tuple[ServiceSamples, Counter[str]]:
         samples, absent = ServiceSamples(catalog.domain, catalog.definitions), Counter()
         for piece, definition, interval, features in catalog:
+            work = catalog.definitions[definition]["work"][interval]
+            if work.get("primitives") or "steps" in features:
+                absent["covered_by_physical_primitive"] += 1
+                continue
             duration, copy, collective = services.service(piece)
             if duration is None:
                 absent[piece["kind"]] += 1
@@ -231,22 +199,26 @@ class WorkerCapture:
         self.recording, self.rank = recording, rank
         self.job = recording.inputs["job"]
         self.source, self.manifest = recording.source, recording.manifest
-        if cut is not None:
-            self.descend("calibration", cut)
-            self.job = self.job.copy()
-            self.job["batch"] = self.job.pop("calibration")[cut]
         if part is not None:
             self.descend("probes", part)
         if "workers" in self.manifest:
             self.descend("workers", str(rank))
+        if cut is not None:
+            self.descend("cuts", cut)
+            self.job = self.job.copy()
+            self.job["batch"] = next(batch for batch in self.job["batches"] if batch["name"] == cut)
 
     def descend(self, group: str, key: str) -> None:
         self.source = asset_path(self.source, self.manifest[group][key])
         self.manifest = read_json(self.source / "capture.json")
 
     @classmethod
-    def observed(cls, recording: PublishedCapture) -> list[Self]:
-        return [cls(recording, int(rank)) for rank in recording.manifest.get("workers", {"0": "."})]
+    def observed(cls, recording: PublishedCapture, part: str | None = None) -> list[Self]:
+        source, manifest = recording.source, recording.manifest
+        if part is not None:
+            source = asset_path(source, manifest["probes"][part])
+            manifest = read_json(source / "capture.json")
+        return [cls(recording, int(rank), part) for rank in manifest.get("workers", {"0": "."})]
 
     def read(self, part: str) -> JsonObject:
         return read_json(asset_path(self.source, self.manifest[part]))
@@ -275,10 +247,6 @@ class WorkerCapture:
 
 
 class BatchReadback:
-    @staticmethod
-    def observed_asset(boundary: JsonObject) -> str:
-        return "structure/model.json" if "output" in boundary else "structure/host.json"
-
     @staticmethod
     def geometry(members: list[JsonObject]) -> list[JsonObject]:
         return [{key: member[key] for key in ("id", "phase", "context_tokens", "new_tokens")} for member in members]

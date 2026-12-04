@@ -141,6 +141,13 @@ class TensorBoundaries(TorchDispatchMode):
 
             return result
 
+    def reset(self) -> None:
+        self.tensors.clear()
+        self.shapes.clear()
+        self.storages.clear()
+        self.storage_ids = count()
+        self.value_ids = count()
+
     def retire(self) -> None:
         # Captured ports contain plain metadata; only live native storage needs mutation tracking between calls.
         self.storages = {identity: state for identity, state in self.storages.items() if not state.lifetime.expired()}

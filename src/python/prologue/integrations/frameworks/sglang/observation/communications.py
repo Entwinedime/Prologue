@@ -219,6 +219,11 @@ class NativeCommunications:
         self.action = None
         self.pending_reductions = []
 
+    def reset(self) -> None:
+        self.orders.clear()
+        self.action = None
+        self.pending_reductions.clear()
+
     @property
     def enabled(self) -> bool:
         return self.observation.active and self.observation.selected

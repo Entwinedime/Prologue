@@ -29,7 +29,7 @@
 
 ## 独立测量
 
-微探针逐个执行物理原语，以 512 MiB 驱逐工作集构造冷设备缓存。设备操作采用 `queued_single_v2`，通过前导队列和设备事件区分提交后的操作时长。FA3 的公开 API 同步读取设备元数据，`fa3_api_envelope` 保留该封装计时边界，不能精确拆成单个设备 kernel 或独立的主机准备服务。Host 拷贝采用相应 `host_wall` 口径时保留主机可见时长。可分页内存测量使用 `MPOL_BIND` 确认同 NUMA，pinned 内存保留其独立分区。
+微探针逐个执行物理原语，以 512 MiB 驱逐工作集构造冷设备缓存。常规设备操作采用 `queued_single_v2`，通过前导队列和设备事件区分提交后的操作时长；FA3 公开 API 会同步读取设备元数据并排空前导队列，因此采用仅采集 NPU 活动的 `device_kernel_profiler` 并在每轮冷 L2 驱逐后由流上硬件范围标记提取纯 `_ZN9SplitFuse7FAInfer*` 设备核时长，不混入任何 CPU 准备或同步空隙。Host 拷贝采用相应 `host_wall` 口径时保留主机可见时长。可分页内存测量使用 `MPOL_BIND` 确认同 NUMA，pinned 内存保留其独立分区。
 
 `capture run --performance-timing` 记录调度器延迟与 NPU-only Level0 设备活动，作为轻量性能证据。结构图与 Host 区间分别由相应采集模式取得，保留时间来源及录制身份。样本的 `primitive_training` 与 `sample_recordings` 供独立验证核对训练来源。
 

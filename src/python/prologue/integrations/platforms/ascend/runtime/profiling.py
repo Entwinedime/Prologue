@@ -521,6 +521,15 @@ class AscendMarkers:
             event.record(stream)
         return identity
 
+    def reset(self) -> None:
+        with self.lock:
+            self.points.clear()
+            self.stream_events.clear()
+        self.clock_samples.clear()
+        self.intervals.clear()
+        self.observing = False
+        self.enable_native(0)
+
     def release(self) -> None:
         with self.scope("prologue.observer"), self.lock:
             self.stream_events.clear()

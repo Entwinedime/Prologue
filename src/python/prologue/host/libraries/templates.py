@@ -30,25 +30,29 @@ class TemplatePublication:
         self.added, self.initialized = [], set()
 
     def observe(self, identity: str, facts: dict, queries: Iterable[dict]) -> None:
+        query_list = list(queries)
+        initializing = any(query.get("status") == "missing_worker_binding" for query in query_list)
         if "participants" in facts:
             for worker in facts["participants"]:
                 rank = worker["environment"]["parallel"]["rank"]
-                self.observe(f"{identity}-{rank}", worker, queries)
+                self.observe(f"{identity}-{rank}", worker, query_list)
 
             return
 
-        shards = self.observation["shards"]
-        shard = next((row for row in shards if row["product"] == identity), None)
+        is_bound_origin = any(binding["workers"] == self.origin for binding in self.index["bindings"])
+        bucket_name = "fragments" if (not initializing and is_bound_origin) else "shards"
+        bucket = self.observation.setdefault(bucket_name, [])
+        shard = next((row for row in bucket if row["product"] == identity), None)
         if shard is None:
             template = self.compile(self.model, self.scratch, identity, facts, self.template_resources)
             shard = self.catalog.write_shard(self.directory, f"observed/{identity}.json", template)
             shard["product"] = identity
-            shards.append(shard)
-            self.added.append((self.origin, shard))
+            bucket.append(shard)
+            self.added.append((self.origin, bucket_name, shard))
 
         # Only a qualified initialization can introduce serving participants. A leaf can be stored before its
         # worker exists.
-        for query in queries:
+        for query in query_list:
             if query.get("status") != "missing_worker_binding":
                 continue
 
@@ -88,14 +92,18 @@ class TemplatePublication:
 
         if domain in self.initialized:
             fragments = [
-                (origin, shard) for origin, observation in self.observations.items() for shard in observation["shards"]
+                (origin, bucket, shard)
+                for origin, observation in self.observations.items()
+                for bucket in ("shards", "fragments")
+                for shard in observation.get(bucket, ())
             ]
 
         mode = workers["deployment"]["acquisition_mode"]
         fragments = [
             (origin, shard)
-            for origin, shard in fragments
-            if origin != binding["workers"] and self.observations[origin]["deployment"]["acquisition_mode"] == mode
+            for origin, bucket, shard in fragments
+            if (origin != binding["workers"] or bucket == "fragments")
+            and self.observations[origin]["deployment"]["acquisition_mode"] == mode
         ]
         effective = list(binding.get("compiled", workers["shards"]))
 
@@ -110,10 +118,10 @@ class TemplatePublication:
                 joined = self.scratch / "joined.json"
                 self.model.run_model("join-observation", joined, current, observed)
                 joined.replace(current)
-                sources = binding.setdefault("sources", [])
-
-                if origin not in sources:
-                    sources.append(origin)
+                if origin != binding["workers"]:
+                    sources = binding.setdefault("sources", [])
+                    if origin not in sources:
+                        sources.append(origin)
 
             effective[position] = self.catalog.write_shard(
                 self.directory, f"workers/{domain}/{position}.json", read_json(current)

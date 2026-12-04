@@ -20,14 +20,12 @@ class QualificationOptions:
     binary: Path | None
     modeling_image: str
     timeout: float
-    structure_session: Sequence[Path] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LocalAcquisitionOptions(CaptureOptions):
     binary: Path | None
     modeling_image: str
-    structure_session: Sequence[Path] = ()
     storage_bytes: int | None = None
     card_budget_ns: int | None = None
     preparation_seconds: float | None = None

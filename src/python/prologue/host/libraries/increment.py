@@ -133,7 +133,13 @@ class LocalLibraryIncrement:
                     native.inputs["deployment"],
                     self.qualifier.template_resources,
                 )
-                for name, facts in structure.items():
+                ordered = sorted(
+                    structure.items(),
+                    key=lambda item: (
+                        not any(q.get("status") == "missing_worker_binding" for q in self.questions[item[0]].values())
+                    ),
+                )
+                for name, facts in ordered:
                     update.observe(self.identities[name], facts, self.questions[name].values())
                 update.publish()
 

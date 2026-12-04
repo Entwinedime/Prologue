@@ -30,7 +30,6 @@ __all__ = [
     "WorkerDomain",
     "batch_cost_axes",
     "is_physical_primitive",
-    "scheduler_batch_rule",
 ]
 
 
@@ -256,6 +255,3 @@ class LocalRule:
         options = self.arguments
         return ModelingProcess(self.binary(), options.modeling_image,
                                options.timeout if seconds is None else min(options.timeout, seconds))
-
-
-scheduler_batch_rule = "sglang.ascend.scheduler_batch"

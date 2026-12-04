@@ -174,8 +174,7 @@ def _attention_partition(
     phase: AttentionPhase, backend: AttentionBackend, page_size: int, hq: int, hkv: int, head_dim: int,
 ) -> dict[str, PartitionValue]:
     return {"backend": backend, "phase": phase, "page_size": page_size,
-            "head_geometry": f"{hq}:{hkv}:{head_dim}",
-            "timing_basis": "fa3_api_envelope" if backend == "fa3" else "device_event"}
+            "head_geometry": f"{hq}:{hkv}:{head_dim}"}
 
 
 def evaluate(expression: ShapeRule, variables: dict[str, int]) -> int:
