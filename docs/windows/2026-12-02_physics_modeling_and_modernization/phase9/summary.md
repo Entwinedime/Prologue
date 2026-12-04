@@ -70,4 +70,4 @@ Phase 9 三轮串行优化均由双独立 `gemini-4-neon-xhigh` 审查员与第�
 
 ## 四、向 Phase 10 移交说明
 
-Phase 9 已完整收敛并停在 **Phase 10 停止屏障之前**。全仓库现具备干净、统一、零历史包袱且经双运行时/三 Sanitizer/三镜像隔离全量验证的代码底座；待用户确认放行后，可直接启动 **Phase 10（[phase-10-large-scale-validation.md](../phases/phase-10-large-scale-validation.md)）** 的大范围真机与跨配置实证（同时记住 Phase 7B 交接的 FA3 `fa3_api_envelope` 前置 Host 准备段双计收口备忘，在 Phase 10 实证前视实测对账显式处理）。
+Phase 9 已完整收敛并停在验证启动前。全仓库现具备干净、统一、零历史包袱且经双运行时/三 Sanitizer/三镜像隔离全量验证的代码底座；经用户确认后，后续验证已拆分为 **Phase 10–14 动态五阶段实证脉络**（自 [phase-10-cold-start-closure-diagnosis.md](../phases/phase-10-cold-start-closure-diagnosis.md) 冷启动闭环与 FA3 双计核验起步）。

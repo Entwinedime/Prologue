@@ -2,7 +2,7 @@
 
 **更新日期**　2026-12-04
 
-**进度**　**Phase 1–9 均已通过独立审查并裁决 PASS**（Phase 5–8 全仓逐闭包重建 + Phase 9 三轮串行独立代码质量优化 `Iter 1/2/3` 全部首轮 `PASS` 收敛，详见 [phase9/summary.md](phase9/summary.md)）。现已严格停止于 **Phase 10（大范围实验验证与跨配置实证）** 之前并向用户汇报，待用户放行后再启动 Phase 10。
+**进度**　**Phase 1–9 均已通过独立审查并裁决 PASS**（[phase9/summary.md](phase9/summary.md)），并已基于最新 `HEAD` 重建干净三镜像（`prologue-sglang:ubuntu22.04`、`prologue-control:ubuntu22.04`、`prologue-modeling:ubuntu24.04`）。现已按用户确认将后续实证拆分为 **Phase 10–14 动态五阶段验证脉络（Impl 全部使用 `gemini-4-carbon-high`）**，正在启动 **Phase 10（冷启动最小全链路闭环与物理对齐诊断）**。
 
 **当前交接**　由权威 Agent（`gemini-4-neon-xhigh`）长期维护本窗口；按 [swarm-workflow.md](swarm-workflow.md) 逐 Phase 独立规划、实施、审查并显式 `commit + push`。
 
@@ -18,4 +18,8 @@
 | **Phase 7B** | SGLang 观察层 18 原语贯通与采集配方重建 | `sglang/{observation,acquisition}` + `sglang` Dockerfile | [phase-7b](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | [phase7b/plan.md](phase7b/plan.md) · [review-r3.md](phase7b/reviews/review-r3.md) | **已完成（PASS）** |
 | **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · [review-r2.md](phase8/reviews/review-r2.md) | **已完成（PASS）** |
 | **Phase 9** | 全仓库串行代码质量优化（≥3 轮，Phase 5–8 收尾） | 全仓库（`src/` + `tests/` + `example/` + `docker/` + `docs/design/`；Impl=`carbon-high`） | [phase-9](phases/phase-9-repo-quality-polish.md) | [iter-1](phase9/iter-1/reviews/review-r1.md) · [iter-2](phase9/iter-2/reviews/review-r1.md) · [iter-3](phase9/iter-3/reviews/review-r1.md) · [summary.md](phase9/summary.md) | **已完成（PASS · 收敛）** |
-| **Phase 10** | 大范围实验验证与跨配置实证 | 全系统实证收官（*位于停止屏障之后*） | [phase-10](phases/phase-10-large-scale-validation.md) | [phase10/plan.md](phase10/plan.md) · `phase10/reviews/` | 待做（已停于停止屏障，待用户放行） |
+| **Phase 10** | 冷启动最小全链路闭环与物理对齐诊断 | 诊断轨（单配置空库闭环 + FA3 核验；Impl=`carbon-high`） | [phase-10](phases/phase-10-cold-start-closure-diagnosis.md) | [phase10/plan.md](phase10/plan.md) · `phase10/reviews/` | **进行中（规划）** |
+| **Phase 11** | 复杂调度、长流压力与轻量探针诊断 | 诊断轨（长流/驱逐/分块/Host 粗化；收官冻结 SHA；Impl=`carbon-high`） | [phase-11](phases/phase-11-complex-scheduling-stress-diagnosis.md) | `phase11/plan.md` · `phase11/reviews/` | 待做（随 Phase 10 结果动态规划） |
+| **Phase 12** | 同配置“以小搏大”外推与风险诚实度盲测 | 冻结盲测轨（并发/KV/分块/长度扫描；Impl=`carbon-high`） | [phase-12](phases/phase-12-single-config-extrapolation-blind-test.md) | `phase12/plan.md` · `phase12/reviews/` | 待做（随 Phase 11 冻结后动态规划） |
+| **Phase 13** | 跨模型、跨拓扑选型排序与三档共享降本 | 短流排雷 → 冻结盲测（TP4/Mistral/PP/PD/MoE-EP；Impl=`carbon-high`） | [phase-13](phases/phase-13-multi-topology-shared-library-blind-test.md) | `phase13/plan.md` · `phase13/reviews/` | 待做（随 Phase 12 结果动态规划） |
+| **Phase 14** | 对照 `4bd4bca` 基线总账与窗口收官 | 冻结轨（全维度汇总与关窗；Impl=`carbon-high`） | [phase-14](phases/phase-14-baseline-ledger-and-closure.md) | `phase14/plan.md` · `phase14/reviews/` | 待做（随 Phase 13 结果动态规划） |

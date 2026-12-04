@@ -146,7 +146,7 @@
 
 ## 2026-12-03 — 路线增补：插入 Phase 9 全仓库串行独立代码质量优化（≥3 轮，Impl=`gemini-4-carbon-high`）
 
-**改动：** 按用户指示在 Phase 8 与大范围实验验证之间插入 **Phase 9（[phase-9-repo-quality-polish.md](phases/phase-9-repo-quality-polish.md)）**，原大范围实证顺延为 **Phase 10（[phase-10-large-scale-validation.md](phases/phase-10-large-scale-validation.md)）**；同步更新 [outline.md](outline.md)、[status.md](status.md)、[swarm-workflow.md](swarm-workflow.md) 与 `phase9/iter-{1,2,3}/`、`phase10/` 执行目录。Phase 9 严格执行至少 3 轮串行独立的全局代码质量优化，作为 Phase 5–8 重构的收尾总结，沿用双独立 `gemini-4-neon-xhigh` + 仲裁的 Plan/Review 架构，**Step 3 实现改由 `gemini-4-carbon-high` 执行**（不使用 GPT）。当前仍保持暂停于 Phase 7B 之前，等待用户放行。
+**改动：** 按用户指示在 Phase 8 与大范围实验验证之间插入 **Phase 9（[phase-9-repo-quality-polish.md](phases/phase-9-repo-quality-polish.md)）**，原大范围实证顺延为 Phase 10（后拆分为 Phase 10–14）；同步更新 [outline.md](outline.md)、[status.md](status.md)、[swarm-workflow.md](swarm-workflow.md) 与 `phase9/iter-{1,2,3}/`、`phase10/` 执行目录。Phase 9 严格执行至少 3 轮串行独立的全局代码质量优化，作为 Phase 5–8 重构的收尾总结，沿用双独立 `gemini-4-neon-xhigh` + 仲裁的 Plan/Review 架构，**Step 3 实现改由 `gemini-4-carbon-high` 执行**（不使用 GPT）。当前仍保持暂停于 Phase 7B 之前，等待用户放行。
 
 ## 2026-12-04 — Phase 7B 收官（PASS，三轮收敛）：SGLang 观察层 18 原语直出、采集配方重建与统一测试根治理确立
 
@@ -226,3 +226,9 @@
 ## 2026-12-04 — Phase 9 全面收官（PASS · 收敛）：产出 `phase9/summary.md` 总账并停于 Phase 10 停止屏障
 
 **汇总：** 完成 [phase9/summary.md](phase9/summary.md) 全仓库跨阶段演进总账（经独立容器 `git archive` 精确复测对比 `4bd4bca` → `54b2658` → `131efd5` → `4184610`）：生产源码 `src/` 收口至 `223` 文件 / `46,357` LOC（较 `4bd4bca` 净减 `-20.0%` / `-11,564` 行，较 `54b2658` 净减 `-28.3%` / `-18,302` 行），C++ 生产 `throw` `563→169`（`-70.0%`），Python 生产 `raise` `1,061→318`（`-70.0%`），`isinstance` `182→51`，`type() is` / `from __future__` / 未标注函数 / `src/` 内测试文件均归零，全仓 `MaxNB <= 28`，统一根 `tests/`（13 文件 / 3,954 LOC）全矩阵通过。Phase 9 三轮串行独立优化（`gemini-4-carbon-high` 实施）全部首轮 `PASS`。现显式提交推送并停止于 **Phase 10 之前**，等待用户审阅与放行。
+
+## 2026-12-04 — 镜像套件重建清理与验证脉络拆分为 Phase 10–14（全部采用 `gemini-4-carbon-high` 实施）
+
+**改动：**
+- **镜像冻结与空间清理**：将共用底座 `prologue-topology-m5-r12-sglang-env:ubuntu22.04` 标记为 `prologue-sglang-env:ubuntu22.04`；基于 `HEAD = b6527a2` 重建并通过无卡隔离冒烟校验 `prologue-sglang:ubuntu22.04`（`20b39fbb50e7`）与 `prologue-control:ubuntu22.04`（`50df75df3211`）；精准清理 40 个历史退出/占位容器、11 个过时标签、39 个悬空镜像与 40.18 GB Build Cache，净释放约 49.9 GB 磁盘空间（k8s 集群容器与系统镜像零触碰）。
+- **验证路线重构为 5 个独立动态 Phase（Phase 10–14）**：按用户指示将原单一 Phase 10 拆分为诊断轨（[phase-10](phases/phase-10-cold-start-closure-diagnosis.md) 冷启动最小闭环与 FA3 双计核验 → [phase-11](phases/phase-11-complex-scheduling-stress-diagnosis.md) 复杂调度/长流/轻量探针压力与封版冻结）+ 盲测与收官轨（[phase-12](phases/phase-12-single-config-extrapolation-blind-test.md) 同配置外推 → [phase-13](phases/phase-13-multi-topology-shared-library-blind-test.md) 跨模型/跨拓扑选型与三档共享降本 → [phase-14](phases/phase-14-baseline-ledger-and-closure.md) 对照 `4bd4bca` 基线总账），确立 Class 1/2/3 动态问题分流纪律，并将 **Phase 10–14 的 Step 3 实现全部绑定至原生 `gemini-4-carbon-high`**。立即启动 **Phase 10** 规划与实施。

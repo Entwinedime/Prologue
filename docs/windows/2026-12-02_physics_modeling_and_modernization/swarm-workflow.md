@@ -25,11 +25,15 @@ docs/windows/2026-12-02_physics_modeling_and_modernization/
 │   ├── phase-7b-sglang-observation-acquisition-rebuild.md
 │   ├── phase-8-host-orchestration-docs-closure.md
 │   ├── phase-9-repo-quality-polish.md
-│   └── phase-10-large-scale-validation.md
+│   ├── phase-10-cold-start-closure-diagnosis.md
+│   ├── phase-11-complex-scheduling-stress-diagnosis.md
+│   ├── phase-12-single-config-extrapolation-blind-test.md
+│   ├── phase-13-multi-topology-shared-library-blind-test.md
+│   └── phase-14-baseline-ledger-and-closure.md
 ├── phase1/
 │   ├── plan.md                # 各 Phase 详细执行计划（双独立 Gemini 起草 → 第三独立 Gemini 仲裁合入并删草稿）
 │   └── reviews/               # 各轮定稿审查报告（review-rN.md；双独立 Gemini 审查草稿仲裁合入后即删）
-├── phase2/ .. phase10/        # 每个 Phase 独立子目录（含 phase7a/、phase7b/ 及 phase9/iter-{1,2,3}/）
+├── phase2/ .. phase14/        # 每个 Phase 独立子目录（含 phase7a/、phase7b/ 及 phase9/iter-{1,2,3}/）
 ```
 
 ---
@@ -39,17 +43,17 @@ docs/windows/2026-12-02_physics_modeling_and_modernization/
 本工作流采用清晰的**职责分工 + 短命用完即毁（Use-and-Destroy）**生命周期，确保零上下文污染、零个人会话残留：
 
 - **Gemini 引擎（`gemini-4-neon-xhigh`，原生 AGY Swarm Worker）**：全权负责**所有规划（双独立起草 + 仲裁合入）**、**所有审查（双独立审查 + 仲裁合入）**与长期 `coordinator` 调度裁决；
-- **GPT 引擎（`gpt-6.2-sol`，`model_reasoning_effort=xhigh`）**：**只负责常规 Phase（Phase 1–8 及 Phase 10）的代码实现（Step 3）**，彻底移出 Plan 与 Review。由 AGY 最低档轻量壳 `gemini-4-hydrogen-low` 薄壳调用一次性无盘 Codex CLI：
+- **GPT 引擎（`gpt-6.2-sol`，`model_reasoning_effort=xhigh`）**：**历史常规闭包 Phase 1–8 的代码实现（Step 3）**，已移出 Plan 与 Review。由 AGY 最低档轻量壳 `gemini-4-hydrogen-low` 薄壳调用一次性无盘 Codex CLI：
   - `codex exec --ephemeral --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_reasoning_effort=xhigh ...`
   - **严禁 `codex exec resume`**；跨步上下文一律通过仓库权威文件（`plan.md`、`reviews/*.md`、`git diff`）交接。
-- **Carbon 引擎（`gemini-4-carbon-high`，原生 AGY Swarm Worker）**：**专职 Phase 9（≥3 轮串行独立全仓库代码质量优化）的 Step 3 实现（`p9-k-impl-rN`）**，替代 GPT，其余 Plan / Review 仍沿用双独立 `gemini-4-neon-xhigh` + 第三独立 `gemini-4-neon-xhigh` 仲裁。
+- **Carbon 引擎（`gemini-4-carbon-high`，原生 AGY Swarm Worker）**：**专职 Phase 9（≥3 轮全仓质量优化）及 Phase 10–14（动态递进验证与收官）的 Step 3 实现（`p9-k-impl-rN` / `p10..14-impl-rN`）**，替代 GPT；Plan / Review 仍沿用双独立 `gemini-4-neon-xhigh` + 第三独立 `gemini-4-neon-xhigh` 仲裁。
 
 | 角色（Swarm 命名约定） | 所属引擎 | 生命周期 | 核心职责 | 写权限边界 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`coordinator`**（权威 Agent） | `gemini-4-neon-xhigh` | **长期常驻** | 长期维护窗口 `outline.md` / `status.md` / `log.md`，中立调度每步短命 Worker（**派单严禁夹带自身对项目的技术看法或引导结论**）、汇总裁决 PASS / REDO、执行阶段显式 `git commit` 与 `git push` 并决定进入下一 Phase | 窗口治理文档与 `git commit`/`push`（不直接代写大段业务代码） |
 | **`pX-plan-a` / `pX-plan-b`** | `gemini-4-neon-xhigh` | 并行短命，完即 `kill` | 两个**相互独立**的规划 Agent 并行基于宏观指导 `phases/phase-X-*.md`、当前实时源码与四层宪法，互不偷看对方草稿，各自起草 `phaseX/plan.a.md` 与 `phaseX/plan.b.md` | 仅写各自草稿 `plan.a.md` / `plan.b.md` |
 | **`pX-plan-merge`** | `gemini-4-neon-xhigh` | 单步短命，完即 `kill` | 第三位独立仲裁者：对照实时源码与四层宪法核验并仲裁 `plan.a.md` 与 `plan.b.md` 的方案分歧，取长补短合成定稿 `phaseX/plan.md`，随后**删除临时草稿 `plan.a.md` 与 `plan.b.md`** | 写 `phaseX/plan.md` 并删临时草稿 |
-| **`pX-impl-gpt-rN`**（Phase 9 为 **`p9-k-impl-rN`**） | `gpt-6.2-sol` (`xhigh`)（**Phase 9 改用 `gemini-4-carbon-high`**） | 单轮短命，完即 `kill` | 严格按定稿 `phaseX/plan.md`（Phase 9 为 `phase9/iter-k/plan.md`，重做结合终版 `review-r(N-1).md`）与四层宪法完成实现、构建与实证自检 | 仓库源码/实验资产（**严禁自行 `git commit`/`push`**） |
+| **`pX-impl-rN`**（Phase 1–8 为 `pX-impl-gpt-rN`） | **Phase 9–14：`gemini-4-carbon-high`**（Phase 1–8：`gpt-6.2-sol xhigh`） | 单轮短命，完即 `kill` | 严格按定稿 `phaseX/plan.md`（Phase 9 为 `phase9/iter-k/plan.md`，重做结合终版 `review-r(N-1).md`）与四层宪法完成实现、构建、实验与自检 | 仓库源码/实验资产（**严禁自行 `git commit`/`push`**） |
 | **`pX-rev-a-rN` / `pX-rev-b-rN`** | `gemini-4-neon-xhigh` | 并行短命，完即 `kill` | 两个**相互独立**的审查 Agent 并行按四层宪法穿透审查代码改动与验证证据，互不偷看对方稿件，各自输出 `phaseX/reviews/review-rN.a.md` 与 `phaseX/reviews/review-rN.b.md` | 源码只读；仅写各自草稿 `review-rN.{a,b}.md` |
 | **`pX-rev-merge-rN`** | `gemini-4-neon-xhigh` | 单轮短命，完即 `kill` | 第三位独立仲裁者：对照源码与四层宪法逐条核验并仲裁两份审查草稿（剔除安全审计式反例、历史兼容与多余防御要求），产出权威定稿 `phaseX/reviews/review-rN.md`，随后**删除 `review-rN.a.md` 与 `review-rN.b.md`** | 源码只读；写 `review-rN.md` 并删临时草稿 |
 
@@ -143,7 +147,7 @@ Step 6 [权威 Coordinator (Gemini)]           依据终版 phaseX/reviews/revie
 2. **并行** `swarm add` 派生 `pX-plan-a` 与 `pX-plan-b`（均为 `gemini-4-neon-xhigh`），各自独立输出 `phaseX/plan.a.md` 与 `phaseX/plan.b.md`；两者均完成后立即 `swarm kill`；
 3. `swarm add` 派生 `pX-plan-merge`（`gemini-4-neon-xhigh`），独立核验并仲裁合入定稿 `phaseX/plan.md`，然后删除临时草稿；完成后 `swarm kill`；
 4. 进入实现-审查循环（`N = 1, 2, ...`）：
-   - 派生 `pX-impl-gpt-rN`（`gemini-4-hydrogen-low` 薄壳调用一次性 `gpt-6.2-sol xhigh`）按定稿 `plan.md`（及重做时终版 `review-r(N-1).md`）实施并自检 → 完成后 `swarm kill`；
+   - 派生 `pX-impl-rN`（Phase 9–14 原生 `gemini-4-carbon-high`；Phase 1–8 曾用 `gpt-6.2-sol xhigh` 薄壳）按定稿 `plan.md`（及重做时终版 `review-r(N-1).md`）实施并自检 → 完成后 `swarm kill`；
    - **并行**派生 `pX-rev-a-rN` 与 `pX-rev-b-rN`（均为 `gemini-4-neon-xhigh`）各自独立审查并输出 `phaseX/reviews/review-rN.{a,b}.md` → 两者均完成后 `swarm kill`；
    - 派生 `pX-rev-merge-rN`（`gemini-4-neon-xhigh`）独立核验并仲裁定稿 `phaseX/reviews/review-rN.md`，然后删除两份临时草稿 → 完成后 `swarm kill`；
 5. `coordinator` 核验无残留临时草稿，审阅终版 `phaseX/reviews/review-rN.md`：若 `REDO` 则递增 `N` 回到第 4 步（触发止损则停机汇报）；若 `PASS` 则更新 `status.md` 与 `log.md`，执行阶段显式 `git commit` 与 `git push`，推进至 `phase(X+1)`。

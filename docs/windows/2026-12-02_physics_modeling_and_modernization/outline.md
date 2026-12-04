@@ -13,12 +13,12 @@
 
 ---
 
-## 二、十阶段宏观路线与全仓 100% 闭包矩阵
+## 二、十四阶段宏观路线与全仓 100% 闭包矩阵
 
 - **Phase 1–4（已完成 PASS，基线 `54b2658`）**：完成 910B 物理摸底、性能层与 Host 粗化核心能力落地、探针硬化与 C++ 核心零 JSON 框架搭建；
-- **Phase 5–8（2026-12-03 按四层宪法重建，覆盖完整 `src/` + `example/` + `docker/` + `docs/design/`）**：先清最上层历史验证与示例旧轨（Phase 5），再做 C++ 全量去防御瘦身与 18 原语接缝准备（Phase 6），接着分 `7A`/`7B` 两块清爽粒度重塑 Python 底座/平台与 SGLang（打通 18 原语直出），最后收口 Host 编排与 `--collect-gaps` 批量三档补采（Phase 8）；
-- **Phase 9（全仓库串行 ≥3 轮独立代码质量优化，Phase 5–8 收尾总结）**：在全仓逐闭包重建完成后，串行开展至少 3 轮独立全仓库质量提纯（Plan / Review 维持双独立 `gemini-4-neon-xhigh` + 仲裁，**Impl 改用 `gemini-4-carbon-high`**，每轮独立起盘、`PASS` 后 `commit + push`）；
-- **Phase 10（大范围实证收官，位于停止屏障之后）**。
+- **Phase 5–8（已完成 PASS，基线 `131efd5`）**：按四层宪法完成全仓 `src/` + `example/` + `docker/` + `docs/design/` 逐闭包重塑（Phase 5 验证与示例清场 → Phase 6 C++/探针瘦身 → Phase 7A/7B Python 底座/控制面/18 原语直出 → Phase 8 Host 批量 `--collect-gaps` 补采与文档收口）；
+- **Phase 9（已完成 PASS 收敛，基线 `b6527a2`）**：完成 3 轮串行独立全仓库四层提纯与统一根 `tests/` 改造（Impl 改用 `gemini-4-carbon-high`，三轮全部首轮 `PASS`）；
+- **Phase 10–14（动态递进实证与窗口收官，Impl 统一使用 `gemini-4-carbon-high`）**：拆分为“先诊断轨可修（Phase 10 冷启动闭环 → Phase 11 复杂调度与长流压力 → 冻结 SHA）→ 后冻结盲测与收官（Phase 12 同配置外推 → Phase 13 跨模型/跨拓扑与三档共享降本 → Phase 14 对照 `4bd4bca` 基线总账）”五阶段；每阶段独立起盘、按 Class 1/2/3 问题分流处置，完成后暂停复盘再动态规划下一阶段。
 
 | Phase | 独立宏观指导 | 执行子目录 | 负责的逻辑代码闭包 | 核心产出 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -32,7 +32,11 @@
 | **Phase 7B** | [SGLang 观察层 18 原语与采集配方重建](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | `phase7b/` | `sglang/{observation,acquisition}` + `sglang` Dockerfile | **打通 18 原语原生直出**；删旧 attention/embedding/copy 配方与碎目录；**保留并精简 `--local-shards` 单卡模拟能力** |
 | **Phase 8** | [宿主编排、批量补采与静态文档收口](phases/phase-8-host-orchestration-docs-closure.md) | `phase8/` | `host/`（全量含 `host/performance/` 润色）+ `prologue/__main__` + `docs/design/` | 贯通 `--collect-gaps` 三档批量补采；删 `host/registry.py`、`local_core` 与双库自查；同步静态设计文档 |
 | **Phase 9** | [全仓库串行代码质量优化（≥3 轮）](phases/phase-9-repo-quality-polish.md) | `phase9/` | *全仓库全局收尾总结（`src/` + `example/` + `docker/` + `docs/design/`）* | 至少 3 轮串行独立全仓四层提纯（Impl 改用 `gemini-4-carbon-high`），清跨闭包毛刺并产出 Phase 5–9 质量总账 |
-| **Phase 10** | [大范围实验验证与跨配置实证](phases/phase-10-large-scale-validation.md) | `phase10/` | *全系统实证收官（停止屏障之后）* | 真实生产长流、多维参数外推扫描、跨模型/跨拓扑选型排序与全维度瘦身总账 |
+| **Phase 10** | [冷启动最小全链路闭环与物理对齐诊断](phases/phase-10-cold-start-closure-diagnosis.md) | `phase10/` | *诊断轨（单配置空库闭环，可修 Bug/机制）* | 空库自动补采全闭环、15 原语反演/微探针首验、FA3 双计核验与 Class 1/2 问题根治 |
+| **Phase 11** | [复杂调度、长流压力与轻量探针诊断](phases/phase-11-complex-scheduling-stress-diagnosis.md) | `phase11/` | *诊断轨（封版前终审，可修抽象/代码）* | 长流/并发/驱逐/分块压力、因果 Host 粗化与轻量探针验证；收官冻结 SHA 与三镜像 |
+| **Phase 12** | [同配置“以小搏大”外推与风险诚实度盲测](phases/phase-12-single-config-extrapolation-blind-test.md) | `phase12/` | *冻结盲测轨（零改代码）* | 极少锚点横扫并发/KV/分块/长度放大，离线封存盲测对比 3× 无插桩参考与外推倍率诚实度 |
+| **Phase 13** | [跨模型、跨拓扑选型排序与三档共享降本](phases/phase-13-multi-topology-shared-library-blind-test.md) | `phase13/` | *短流排雷 → 冻结盲测轨* | 覆盖 TP4/Mistral/PP/PD/MoE-EP 帕累托排序一致性、Tier 1/2 共享降本量化与 `--local-shards` 实证 |
+| **Phase 14** | [对照 `4bd4bca` 基线总账与窗口收官](phases/phase-14-baseline-ledger-and-closure.md) | `phase14/` | *冻结轨（纯汇总与关窗）* | 对比 `4bd4bca` 全维度能力/机制/效率/工程瘦身总账与边界清单，完成本窗口关窗 |
 
 ---
 
