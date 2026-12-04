@@ -2,7 +2,7 @@
 
 **更新日期**　2026-12-04
 
-**进度**　**Phase 1–8 均已通过独立审查并裁决 PASS**（全仓 `src/` + `example/` + `docker/` + `docs/design/` 逐闭包重建圆满收官：[phase8/plan.md](phase8/plan.md)、[phase8/reviews/review-r2.md](phase8/reviews/review-r2.md)）。现正进入 **Phase 9（≥3 轮串行独立全仓库代码质量优化，Impl=`gemini-4-carbon-high`）**，并于 **Phase 9 PASS 后停止汇报**（不自动启动 Phase 10）。
+**进度**　**Phase 1–9 均已通过独立审查并裁决 PASS**（Phase 5–8 全仓逐闭包重建 + Phase 9 三轮串行独立代码质量优化 `Iter 1/2/3` 全部首轮 `PASS` 收敛，详见 [phase9/summary.md](phase9/summary.md)）。现已严格停止于 **Phase 10（大范围实验验证与跨配置实证）** 之前并向用户汇报，待用户放行后再启动 Phase 10。
 
 **当前交接**　由权威 Agent（`gemini-4-neon-xhigh`）长期维护本窗口；按 [swarm-workflow.md](swarm-workflow.md) 逐 Phase 独立规划、实施、审查并显式 `commit + push`。
 
@@ -17,5 +17,5 @@
 | **Phase 7A** | Python 底座、平台底层与 SGLang 控制面重建 | `common` + `workers` + `integrations/{bindings,platforms,runtimes}` + `sglang/{abi,shared,control}` + `control` Dockerfile | [phase-7a](phases/phase-7a-python-core-platform-control-rebuild.md) | [phase7a/plan.md](phase7a/plan.md) · [review-r2.md](phase7a/reviews/review-r2.md) | **已完成（PASS）** |
 | **Phase 7B** | SGLang 观察层 18 原语贯通与采集配方重建 | `sglang/{observation,acquisition}` + `sglang` Dockerfile | [phase-7b](phases/phase-7b-sglang-observation-acquisition-rebuild.md) | [phase7b/plan.md](phase7b/plan.md) · [review-r3.md](phase7b/reviews/review-r3.md) | **已完成（PASS）** |
 | **Phase 8** | 宿主编排、批量三档补采闭环与静态文档收口 | `host/`（全量含 `host/performance`）+ `prologue/__main__` + `docs/design/` | [phase-8](phases/phase-8-host-orchestration-docs-closure.md) | [phase8/plan.md](phase8/plan.md) · [review-r2.md](phase8/reviews/review-r2.md) | **已完成（PASS）** |
-| **Phase 9** | 全仓库串行代码质量优化（≥3 轮，Phase 5–8 收尾） | 全仓库（`src/` + `tests/` + `example/` + `docker/` + `docs/design/`；Impl=`carbon-high`） | [phase-9](phases/phase-9-repo-quality-polish.md) | [iter-1](phase9/iter-1/reviews/review-r1.md) · [iter-2](phase9/iter-2/reviews/review-r1.md) · [iter-3](phase9/iter-3/reviews/review-r1.md) · `summary.md` | **进行中（Iter 3 PASS → 撰写收尾总账）** |
-| **Phase 10** | 大范围实验验证与跨配置实证 | 全系统实证收官（*位于停止屏障之后*） | [phase-10](phases/phase-10-large-scale-validation.md) | [phase10/plan.md](phase10/plan.md) · `phase10/reviews/` | 待做 |
+| **Phase 9** | 全仓库串行代码质量优化（≥3 轮，Phase 5–8 收尾） | 全仓库（`src/` + `tests/` + `example/` + `docker/` + `docs/design/`；Impl=`carbon-high`） | [phase-9](phases/phase-9-repo-quality-polish.md) | [iter-1](phase9/iter-1/reviews/review-r1.md) · [iter-2](phase9/iter-2/reviews/review-r1.md) · [iter-3](phase9/iter-3/reviews/review-r1.md) · [summary.md](phase9/summary.md) | **已完成（PASS · 收敛）** |
+| **Phase 10** | 大范围实验验证与跨配置实证 | 全系统实证收官（*位于停止屏障之后*） | [phase-10](phases/phase-10-large-scale-validation.md) | [phase10/plan.md](phase10/plan.md) · `phase10/reviews/` | 待做（已停于停止屏障，待用户放行） |

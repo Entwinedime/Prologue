@@ -222,3 +222,7 @@
 - 全仓 Gate 1–5 + 独立超集审计 100% 全绿：GCC 13.3 Release/ASan+UBSan/TSan 5/5 CTest、`-Wmissing-declarations -Werror` `[55/55]` 0 告警、33/33 域头零 JSON、42+2 头文件独立 `-Werror`、GCC 11.4 探针三矩阵 2/2 CTest、`clang-format 18`（98/98）、`ruff py311` 默认与 14 项扩展规则全 0 告警、Py3.12 + Py3.11 互补 38/38 单测、离线 wheel、三镜像隔离与 29/29 文档链接全通。
 
 **结论与交接：** Phase 9 Iter 3 显式提交并推送 `physics-modeling-and-modernization`，随即生成 [phase9/summary.md](phase9/summary.md) 完成 Phase 9 最终关口并停止于 Phase 10 之前汇报用户。
+
+## 2026-12-04 — Phase 9 全面收官（PASS · 收敛）：产出 `phase9/summary.md` 总账并停于 Phase 10 停止屏障
+
+**汇总：** 完成 [phase9/summary.md](phase9/summary.md) 全仓库跨阶段演进总账（经独立容器 `git archive` 精确复测对比 `4bd4bca` → `54b2658` → `131efd5` → `4184610`）：生产源码 `src/` 收口至 `223` 文件 / `46,357` LOC（较 `4bd4bca` 净减 `-20.0%` / `-11,564` 行，较 `54b2658` 净减 `-28.3%` / `-18,302` 行），C++ 生产 `throw` `563→169`（`-70.0%`），Python 生产 `raise` `1,061→318`（`-70.0%`），`isinstance` `182→51`，`type() is` / `from __future__` / 未标注函数 / `src/` 内测试文件均归零，全仓 `MaxNB <= 28`，统一根 `tests/`（13 文件 / 3,954 LOC）全矩阵通过。Phase 9 三轮串行独立优化（`gemini-4-carbon-high` 实施）全部首轮 `PASS`。现显式提交推送并停止于 **Phase 10 之前**，等待用户审阅与放行。
