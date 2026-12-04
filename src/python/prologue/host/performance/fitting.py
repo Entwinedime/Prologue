@@ -415,7 +415,7 @@ def merge_fitted_costs(
 
 
 class FittedCosts:
-    """Keep the ordered sample tables and shared models in one v2 snapshot."""
+    """Keep the ordered sample tables and shared models in one versioned snapshot."""
 
     def __init__(
         self,
@@ -443,8 +443,9 @@ class FittedCosts:
     @staticmethod
     def publish(directory: Path, asset: Path | None) -> None:
         fitted = cost_asset() if asset is None else read_json(asset)
-        if fitted["schema_version"] != load_catalog().version:
-            raise ValueError("publication requires a v2 costs snapshot")
+        version = load_catalog().version
+        if fitted["schema_version"] != version:
+            raise ValueError(f"publication requires a v{version} costs snapshot")
         if asset is not None:
             names = {}
             for index, (name, recordings) in enumerate(

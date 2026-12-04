@@ -1,11 +1,10 @@
 #include "tools/execution_trace.hpp"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <utility>
-#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/contracts/json_io.hpp"
 #include "core/graph/graph_io.hpp"
@@ -150,12 +149,12 @@ void ExecutionTrace::input_read(const CanonicalJson & identity, std::span<const 
     auto observed = parse_json(identity.raw);
     ContextValues::substitute(observed, [this](const auto & value) { return context_value(value); });
     stream_ << nlohmann::json{
-        { "kind", "input_read" },
-        { "identity", std::move(observed) },
-        { "time_ns", time_ns },
-        { "in_flow", in_flow },
+        {             "kind",                                                   "input_read" },
+        {         "identity",                                            std::move(observed) },
+        {          "time_ns",                                                        time_ns },
+        {          "in_flow",                                                        in_flow },
         { "poll_deadline_ns", poll_deadline_ns ? nlohmann::json(*poll_deadline_ns) : nullptr },
-        { "request_indices", std::vector<std::size_t>(requests.begin(), requests.end()) }
+        {  "request_indices",                                                       requests }
     } << '\n';
 }
 

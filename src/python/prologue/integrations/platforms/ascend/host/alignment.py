@@ -117,7 +117,7 @@ class AscendHostAlignment:
         filtered = []
 
         for command in commands:
-            name, enqueue, dequeue = command
+            _, enqueue, dequeue = command
             entered = Interval(enqueue[1], enqueue[2], enqueue[0], {})
             if excluded.enclosing(entered) is not None:
                 auxiliary.append(Interval(dequeue[1], dequeue[2], dequeue[0], {}))
@@ -252,11 +252,11 @@ class AscendHostAlignment:
             if scope in self.posts:
                 self.submission_cuts(result, self.posts[scope], measured)
 
-            for source, target in enqueues:
-                result.anchors(source, target)
+            for source, matched in enqueues:
+                result.anchors(source, matched)
             for matches in runtime:
-                for source, target in matches:
-                    result.runtime_call(source, target)
+                for source, matched in matches:
+                    result.runtime_call(source, matched)
 
         for query in queries:
             scope = query["scope"]

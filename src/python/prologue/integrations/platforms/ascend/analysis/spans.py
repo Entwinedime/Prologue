@@ -508,11 +508,10 @@ class ObservedSpans:
                 self.span(source.scope, resource, task.begin, task.end, "wait")
                 pending = None
                 continue
-            else:
-                if source.service is not None or self.trace.auxiliary(source) or self.trace.outside_window(source):
-                    continue
-                api = self.trace.apis.get(source.record.connection_id)
-                owner = None if api is None else self.trace.owner(self.trace.origin(api))
+            if source.service is not None or self.trace.auxiliary(source) or self.trace.outside_window(source):
+                continue
+            api = self.trace.apis.get(source.record.connection_id)
+            owner = None if api is None else self.trace.owner(self.trace.origin(api))
 
             stream = task.stream
             if self.device_index.enclosing(Interval(task.begin, task.end, stream, {})) is not None:

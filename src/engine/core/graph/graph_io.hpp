@@ -4,7 +4,6 @@
 #include <span>
 
 #include "core/contracts/json_io.hpp"
-
 #include "core/graph/projection.hpp"
 
 namespace prologue {

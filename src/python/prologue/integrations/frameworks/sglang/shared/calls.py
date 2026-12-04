@@ -59,7 +59,7 @@ class CallFrame:
 
     @property
     def host_fragment(self) -> bool:
-        return self.host_only or self.device_tail and not self.terminal
+        return self.host_only or (self.device_tail and not self.terminal)
 
     @property
     def observed_condition(self) -> dict:

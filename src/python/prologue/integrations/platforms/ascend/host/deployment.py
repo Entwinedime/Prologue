@@ -42,7 +42,7 @@ class AscendDeployment:
         devices = source["physical_devices"]
         if any(not is_integer(device) or device < 0 for device in devices) or devices != sorted(set(devices)):
             raise ValueError("Ascend physical_devices must be distinct nonnegative integers in increasing order")
-        if self.single_device and len(devices) != 1 or not self.single_device and len(devices) < workers:
+        if (self.single_device and len(devices) != 1) or (not self.single_device and len(devices) < workers):
             required = "exactly one" if self.single_device else f"at least {workers}"
             raise ValueError(f"Ascend capture requires {required} physical devices")
 

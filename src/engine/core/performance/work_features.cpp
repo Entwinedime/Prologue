@@ -253,7 +253,7 @@ const TensorObservation * communication_operand(const GraphScope & scope, Direct
 
 std::optional<double> payload_bytes(const TensorObservation & operand, std::string_view dtype, std::int64_t divisor = 1) {
     const auto width = std::ranges::find(kDtypeBytes, dtype, &std::pair<std::string_view, int>::first);
-    if (width == std::ranges::end(kDtypeBytes)) return {};
+    if (width == kDtypeBytes.end()) return {};
     std::int64_t bytes = width->second;
     for (const auto extent : operand.shape) {
         if (__builtin_mul_overflow(bytes, extent, &bytes)) throw std::overflow_error("communication operand byte count exceeds the supported range");
@@ -330,7 +330,7 @@ std::optional<WorkDescriptor> describe_communication(const GraphWork & work, con
     }
 
     if (backend != CollectiveBackend::Hccl) return {};
-    for (std::size_t i = 0; i < std::size(kPrimitives); ++i) {
+    for (std::size_t i = 0; i < kPrimitives.size(); ++i) {
         const auto & spec = kPrimitives[i];
         if (spec.byte_source != "input" || spec.operation != operation) continue;
         const auto bytes = payload_bytes(*operand, dtype, spec.divide_by_group ? size : 1);

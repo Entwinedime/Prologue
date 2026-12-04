@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <limits>
 #include <string>
 
@@ -79,7 +80,7 @@ void serial_composition() {
          { "startup_ns", 0x1p62 } },
     });
     const auto library = decode_cost_library({
-        { "schema_version",                                                                     2 },
+        { "schema_version",                                             kPerformanceSchemaVersion },
         {        "domains",                                                         Json::array() },
         {  "shared_models", { { "hardware_global", shared }, { "topology_link", Json::array() } } }
     });
@@ -269,7 +270,7 @@ void declared_primitives() {
     const auto & step = descriptor.steps[static_cast<std::size_t>(PrimitiveId::PagedAttention)];
     require(step.features.at("attention_pairs") == 23 && step.features.at("query_tokens") == 3 && step.features.at("max_context_tokens") == 9,
             "attention geometry comes from the admitted batch");
-    require(std::ranges::find(step.partition, PartitionValue(std::string("decode"))) != step.partition.end(), "batch phase supplies the partition");
+    require(std::ranges::contains(step.partition, PartitionValue(std::string("decode"))), "batch phase supplies the partition");
     require(std::get<std::string>(step.partition.back()) == "skew", "mixed context or query sizes select skew");
     auto & moe = work.primitives[static_cast<std::size_t>(PrimitiveId::MoeGroupedGemm)];
     moe.features.emplace("max_expert_load", Expression("expert_max_load"));
@@ -289,7 +290,7 @@ void declared_primitives() {
     described = describe_work(graph, 0, context).value();
     const auto & uniform = described.steps[static_cast<std::size_t>(PrimitiveId::PagedAttention)].partition;
     require(std::get<std::string>(uniform.back()) == "uniform", "equal contexts and query sizes select uniform");
-    require(std::ranges::find(uniform, PartitionValue(std::string("extend"))) != uniform.end(), "prefill normalizes to extend");
+    require(std::ranges::contains(uniform, PartitionValue(std::string("extend"))), "prefill normalizes to extend");
     require(std::get<std::string>(described.steps[static_cast<std::size_t>(PrimitiveId::MoeGroupedGemm)].partition.back()) == "uniform",
             "balanced per-expert load selects uniform");
     context.attributes.erase("dtype");

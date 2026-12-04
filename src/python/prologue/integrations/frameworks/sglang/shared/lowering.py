@@ -199,6 +199,7 @@ class BatchOperands:
         for context in contexts:
             if all(name in context for name in cls.queues):
                 return {name: context[name] for name in cls.queues}
+        return None
 
     @staticmethod
     def result_geometry(progress: Sequence[dict]) -> Sequence[dict]:
@@ -270,6 +271,7 @@ class BatchOperands:
         # Nested decisions carry the queue at entry to native selection. A request may also be in the previous batch.
         if (queues := cls.queue_input(query)) is not None:
             return cls.queue_cut(queues)
+        return None
 
     @classmethod
     def bind(cls, query: dict, serving: ServingInput, domain: dict) -> bool:

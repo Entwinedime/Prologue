@@ -327,7 +327,6 @@ TemplateFrame read_frame(const Json & source, const std::map<std::size_t, std::s
     for (const auto & child : source.at("children")) result.children.push_back(read_frame(child, definitions, entry, domain));
     return result;
 }
-} // namespace
 
 Json template_document(const TemplateFrame & record) {
     Json result{
@@ -349,8 +348,6 @@ Json template_document(const TemplateFrame & record) {
     for (const auto & child : record.children) result["children"].push_back(template_document(child));
     return result;
 }
-
-namespace {
 
 LocalContract read_local_contract(const Json & source) {
     LocalContract result{ read_interface(source.at("interface")), canonical_json(source.at("bindings")), read_parameters(source.at("constants")), {}, {} };

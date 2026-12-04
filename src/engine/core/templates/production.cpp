@@ -209,7 +209,7 @@ private:
         if (tensor.writer) {
             writer.emplace();
             for (auto scope = *tensor.writer; scope != 0; scope = *source_.scopes[scope].info.parent) writer->push_back(child_positions_[scope]);
-            std::reverse(writer->begin(), writer->end());
+            std::ranges::reverse(*writer);
         }
         return { values_.at(tensor.value),           storage_.at(tensor.storage), tensor.version - versions_.at(tensor.storage),
                  external_.contains(tensor.storage), std::move(writer),           external_.contains(tensor.storage) ? tensor.buffer : std::string{} };

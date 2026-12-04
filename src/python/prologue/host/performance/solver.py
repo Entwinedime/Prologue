@@ -49,7 +49,7 @@ def measurements(rows: list[tuple[Axes, tuple[int, ...]]]) -> list[Point]:
 
 
 def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None:
-    equations = [row + [value] for row, value in zip(matrix, target, strict=True)]
+    equations = [[*row, value] for row, value in zip(matrix, target, strict=True)]
     size = len(equations)
     for column in range(size):
         pivot = max(range(column, size), key=lambda row: abs(equations[row][column]))

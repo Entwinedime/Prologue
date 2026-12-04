@@ -334,9 +334,6 @@ private:
     void validate_frame_schedule(const TemplateFrame & root, const TemplateFrame * replacement_frame = nullptr, std::size_t replacement = 0) const;
 };
 
-std::expected<std::optional<std::size_t>, Resource> match_template_resource(const Resource & lane, std::span<const Resource> observed,
-                                                                            std::span<const Resource> known);
-
 class TemplateLeafImports {
 public:
     explicit TemplateLeafImports(TemplateLibrary & target);

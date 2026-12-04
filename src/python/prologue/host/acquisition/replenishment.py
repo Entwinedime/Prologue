@@ -352,8 +352,8 @@ class Replenishment:
         try:
             updated, concurrent = self.reuse_measurements(pending, release)
         except AllowanceExhausted as failure:
-            result = {"status": "allowance_exhausted", "detail": str(failure)}
-            answers.update(dict.fromkeys(pending, result))
+            detail = str(failure)
+            answers.update({key: {"status": "allowance_exhausted", "detail": detail} for key in pending})
             return self.store.open(), False
 
         if concurrent:
@@ -361,6 +361,6 @@ class Replenishment:
         if updated.identity != release.identity:
             for product in read_json(updated.directory / "evidence.json").values():
                 if product["deployment"] == self.deployment:
-                    answers.update(dict.fromkeys(pending.keys() & set(product["queries"]), {"status": "qualified"}))
+                    answers.update({key: {"status": "qualified"} for key in pending.keys() & set(product["queries"])})
 
         return self.wave(queries, updated, answers)

@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
-from itertools import chain
+from itertools import chain, pairwise
 from math import prod
 from operator import attrgetter
 from pathlib import Path
@@ -159,7 +159,7 @@ class ServiceExecutions:
                 grouped[task.stream].append(task)
 
         for stream, submissions in self.submissions.items():
-            if any(left[0].end > right[0].begin for left, right in zip(submissions, submissions[1:], strict=False)):
+            if any(left[0].end > right[0].begin for left, right in pairwise(submissions)):
                 raise ValueError("concurrent private-queue submissions have no established order")
 
             # Driver submission sizes define correspondence, independently of CPU/device clock calibration.

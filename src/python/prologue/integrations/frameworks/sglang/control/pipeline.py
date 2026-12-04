@@ -94,11 +94,13 @@ class PipelineSignals:
         if not self.scheduler.calls.enabled or not hasattr(event, "_prologue_signal"):
             return original(event)
         self.wait(event, device=False)
+        return None
 
     def wait_event(self, original: Callable[..., Any], stream: Any, event: Any) -> Any:
         if not self.scheduler.calls.enabled or not hasattr(event, "_prologue_signal"):
             return original(stream, event)
         self.wait(event, device=True, stream=stream)
+        return None
 
     def install(self) -> None:
         HookTable.around("torch.cpu.Event.query", self.query)

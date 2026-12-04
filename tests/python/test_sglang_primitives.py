@@ -99,7 +99,7 @@ def raw_features(campaign: str, row: JsonObject) -> primitives.PrimitiveStep | N
             },
         }
 
-    if campaign.startswith("r2-d2d-") or campaign.startswith("copy-") or campaign.startswith("p2p-"):
+    if campaign.startswith(("r2-d2d-", "copy-", "p2p-")):
         name = (
             "local_d2d"
             if campaign.startswith("r2-d2d-")

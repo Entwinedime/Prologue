@@ -186,7 +186,7 @@ class NativeServingInstance:
         self, mode: str, passes: dict[str, EngineSubmissions], rendezvous: dict[str, str],
         capture: EngineSubmissions, count: int,
     ) -> JsonObject:
-        session = {
+        return {
             "output": str(self.output),
             "instance_directory": str(self.directory),
             "mode": mode,
@@ -210,7 +210,6 @@ class NativeServingInstance:
             "request_groups": {phase: submissions.request_groups() for phase, submissions in passes.items()},
             "serving_input": {"configuration": self.configuration, **self.workload},
         }
-        return session
 
     def engine_configuration(
         self, mode: str, bootstrap: JsonObject | None, rendezvous: dict[str, str],

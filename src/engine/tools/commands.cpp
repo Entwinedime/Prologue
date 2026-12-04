@@ -1,5 +1,3 @@
-#include "core/graph/graph_io.hpp"
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -21,6 +19,7 @@
 #include "adapters/sglang/templates_io.hpp"
 #include "core/contracts/json_io.hpp"
 #include "core/contracts/serving.hpp"
+#include "core/graph/graph_io.hpp"
 #include "core/graph/observation.hpp"
 #include "core/graph/projection.hpp"
 #include "core/graph/types.hpp"
@@ -162,7 +161,8 @@ Result action_layouts(const Arguments & args) {
 
 Result link_templates(const Arguments & args) {
     std::vector<prologue::TemplateLibrary> libraries;
-    for (const auto & path : read_json(args.files[0])) libraries.push_back(prologue::read_template_library(JsonFile(path.get<std::string>()).root()));
+    for (const auto & path : read_json(args.files[0]))
+        libraries.push_back(prologue::read_template_library(JsonFile(path.get_ref<const std::string &>()).root()));
     if (libraries.empty()) throw std::invalid_argument("template linking requires a source library set");
     std::vector<prologue::TemplateLibrary *> sources;
     for (auto & library : libraries) sources.push_back(&library);
@@ -294,9 +294,6 @@ std::string usage() {
     for (const auto & command : commands) result += help(command);
     return result;
 }
-} // namespace
-
-namespace prologue {
 
 int run_commands(std::span<char * const> words) {
     if (words.empty()) throw std::invalid_argument(usage());
@@ -337,11 +334,11 @@ int run_commands(std::span<char * const> words) {
     else { std::cerr << "Created " << destination << '\n'; }
     return 0;
 }
-} // namespace prologue
+} // namespace
 
 int main(int argc, char ** argv) {
     try {
-        return prologue::run_commands(std::span(argv, static_cast<std::size_t>(argc)).subspan(1));
+        return run_commands(std::span(argv, static_cast<std::size_t>(argc)).subspan(1));
     }
     catch (const prologue::TemplateGap & gap) {
         std::cerr << gap.details() << '\n';

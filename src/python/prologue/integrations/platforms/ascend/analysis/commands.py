@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, replace
+from itertools import pairwise
 
 from prologue.integrations.platforms.ascend.analysis.trace import AscendTrace, DeviceTask
 from prologue.integrations.platforms.ascend.trace_store import (
@@ -175,7 +176,7 @@ class StreamCommands:
                 local.sort(key=lambda call: trace.tasks[call.api.record.connection_id][0].begin)
             else:
                 local.sort(key=lambda call: call.api.begin)
-                if any(left.api.end > right.api.begin for left, right in zip(local, local[1:], strict=False)):
+                if any(left.api.end > right.api.begin for left, right in pairwise(local)):
                     raise ValueError(
                         f"concurrent native stream operations have no established order on stream {stream}"
                     )

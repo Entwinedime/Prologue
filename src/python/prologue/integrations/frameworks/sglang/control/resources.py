@@ -224,10 +224,10 @@ class PageAllocator:
 
     def free(self, indices: torch.Tensor) -> tuple[bool, int] | None:
         if indices.numel() == 0:
-            return
+            return None
         if not self.is_not_in_free_group:
             self.free_group.append(indices)
-            return
+            return None
         pages = torch.unique(PoolCoordinates.page(indices, self.page_size)).tolist()
         destination_empty = self.peer.call("release_pages", pages=pages)
         return destination_empty, len(pages)

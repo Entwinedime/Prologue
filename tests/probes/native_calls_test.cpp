@@ -1,5 +1,3 @@
-#include <driver/ascend_hal.h>
-
 #include <barrier>
 #include <cstdlib>
 #include <filesystem>
@@ -9,8 +7,10 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include <driver/ascend_hal.h>
 #include <unistd.h>
 
 extern "C" int prologue_set_runtime_enabled(int enabled) noexcept;

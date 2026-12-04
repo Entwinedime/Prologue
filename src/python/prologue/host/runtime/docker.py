@@ -32,7 +32,9 @@ class OwnedContainers:
         remaining = self.remaining()
         if not remaining:
             return
-        result = subprocess.run(["docker", "rm", "--force", *sorted(remaining)], capture_output=True, text=True)
+        result = subprocess.run(
+            ["docker", "rm", "--force", *sorted(remaining)], capture_output=True, text=True, check=False
+        )
         if result.returncode:
             # An --rm container may disappear between listing and removal; daemon failures must remain failures.
             remaining = self.remaining()

@@ -356,6 +356,7 @@ class BatchSelection:
     def preparation(self, batch: Any) -> dict[str, Any] | None:
         if self.prepared is not None and self.prepared[0] is batch:
             return self.prepared[1]
+        return None
 
     def prepare(self, original: Callable[..., Any], batch: Any) -> Any:
         if not self.calls.enabled:
@@ -400,7 +401,7 @@ class BatchSelection:
     ) -> Any:
         parent = self.calls.current.get()
         if (not self.calls.enabled or parent is None
-                or parent.host_only and BatchTransform.private(operation, len(batch.reqs))):
+                or (parent.host_only and BatchTransform.private(operation, len(batch.reqs)))):
             return original(batch, *arguments, **keywords)
 
         boundary = BatchTransform(self.calls, operation, batch, other)

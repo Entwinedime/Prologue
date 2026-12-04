@@ -260,9 +260,9 @@ TemplateDeclarations NativeTemplates::describe(CoarseGraph graph) {
         if (info.role == "signal_wait") {
             const bool device = bindings.at("device_wait").get<bool>();
             condition["device_wait"] = device;
-            if (device) condition["stream"] = graph_json(*info.work).at("context").at("wait_stream").get<std::string>();
+            if (device) condition["stream"] = graph_json(*info.work).at("context").at("wait_stream").get_ref<const std::string &>();
         }
-        if (info.role == "signal_record") condition["stream"] = graph_json(*info.work).at("context").at("record_stream").get<std::string>();
+        if (info.role == "signal_record") condition["stream"] = graph_json(*info.work).at("context").at("record_stream").get_ref<const std::string &>();
         if (info.role == "stream_wait") condition["streams"] = bindings.at("streams");
         if (info.role == "gather") condition["collective"] = bindings.at("collective");
         if (info.role == "transfer_send" || info.role == "transfer_receive") condition["dtype"] = bindings.at("dtype");
@@ -338,7 +338,7 @@ CanonicalJson NativeTemplates::condition(std::string_view action, JsonValue fact
     // Scalar reads use their declared read contract; serving phase remains in the caller's work identity.
     if (action == "query" && fields.contains("read")) fields.erase("phase");
     if (action == "segment") {
-        const auto & owner = fields.at("owner").text();
+        const auto owner = fields.at("owner").text();
 
         // Result reads, resource calls and publication are separate actions; the residual has only CPU work.
         if (owner == "result") {
@@ -347,7 +347,7 @@ CanonicalJson NativeTemplates::condition(std::string_view action, JsonValue fact
         }
 
         // These resource ABIs consume request/pool inputs, not the caller batch's forward mode.
-        if (std::ranges::find(resource_calls, owner) != resource_calls.end()) fields.erase("phase");
+        if (std::ranges::contains(resource_calls, owner)) fields.erase("phase");
     }
     if (action != "batch_transform") return canonical_object(fields);
     auto transformation = fields.at("transformation").object();

@@ -255,6 +255,7 @@ class FlowExecution(CallSegments):
         work = original(**{**arguments, "async_op": True})
         self.suspend(frame, "call.return")
         work.wait()
+        return None
 
     def clock_sample(self, original: Callable[[], float], query: dict | None) -> tuple[float, int]:
         time_ns = self.scheduler.peer.call("clock") if query is None else query["time_ns"]

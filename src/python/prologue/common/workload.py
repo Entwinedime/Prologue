@@ -4,13 +4,13 @@ from array import array
 from collections import defaultdict, deque
 from collections.abc import Iterator, Sequence
 from itertools import pairwise
-from typing import Any, NotRequired, TypeAlias, TypedDict
+from typing import Any, NotRequired, TypeAlias, TypedDict, TypeGuard
 
 Record: TypeAlias = dict[str, Any]
 RouteSegment: TypeAlias = tuple[int, int, list[int]]
 
 
-def is_integer(value: object) -> bool:
+def is_integer(value: object) -> TypeGuard[int]:
     match value:
         case bool():
             return False

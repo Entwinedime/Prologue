@@ -371,7 +371,7 @@ class LocalSchedulerBatch(LocalRule):
                         or (phase == "prefill" and (member["context_tokens"], member["new_tokens"]) != (0, prompt))):
                     raise EvidenceGap("unbound_batch_progress", required="native_prompt_and_context")
 
-            if not 0 <= produced <= row["output_tokens"] or phase == "decode" and produced == row["output_tokens"]:
+            if not 0 <= produced <= row["output_tokens"] or (phase == "decode" and produced == row["output_tokens"]):
                 raise EvidenceGap("unbound_batch_progress", required="reachable_local_generation")
             if produced:
                 arrivals[produced, member["id"] in right].append(member["id"])

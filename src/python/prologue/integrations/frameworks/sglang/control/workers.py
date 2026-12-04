@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
@@ -234,10 +234,8 @@ class NativeWorkers:
             # Apply once after every serving adapter registers; early application silently skips later hooks.
             HookTable.apply(indexed=True)
             peer.send({"kind": "ready"})
-            try:
+            with suppress(NativeStopped):
                 scheduler.run_event_loop()
-            except NativeStopped:
-                pass
 
             peer.send({"kind": "stopped"})
         finally:

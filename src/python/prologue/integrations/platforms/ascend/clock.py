@@ -52,10 +52,6 @@ class HostClockCalibration:
         b1, b2 = b * right.begin_raw_ns, b * right.end_raw_ns
         return min(a1, a2) + min(b1, b2), max(a1, a2) + max(b1, b2), right.counter - left.counter
 
-    def bracket(self, counter: int) -> tuple[Fraction, Fraction]:
-        lower, upper, ticks = self.weighted_bounds(counter)
-        return Fraction(lower, ticks), Fraction(upper, ticks)
-
     def bounds(self, counter: int) -> tuple[int, int]:
         lower, upper, ticks = self.weighted_bounds(counter)
         return lower // ticks, -(-upper // ticks)

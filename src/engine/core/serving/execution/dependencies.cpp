@@ -104,7 +104,7 @@ void GraphDependencies::bind_data_ports(Invocation & binding, const CoarseGraph 
         const auto & tensor = *port.tensor;
 
         // Empty views carry a shape and storage identity, but read or overwrite no contents.
-        if (std::ranges::find(tensor.shape, 0) != tensor.shape.end()) continue;
+        if (std::ranges::contains(tensor.shape, 0)) continue;
         if (tensor.allocation && !binding.exposed.contains(tensor.storage)) continue;
         auto & contents = tensors_[tensor.storage];
         const auto resource = graph.events[port.event].resource;

@@ -65,7 +65,6 @@ class Primitive:
 class PerformanceCatalog:
     version: int
     primitives: dict[str, Primitive]
-    dtype_bytes: dict[str, int]
 
 
 @cache
@@ -85,7 +84,7 @@ def load_catalog() -> PerformanceCatalog:
             tuple(row.get("diagnostic_axes", ())),
             row.get("dynamic_axes", False),
         )
-    return PerformanceCatalog(document["schema_version"], primitives, document["dtype_bytes"])
+    return PerformanceCatalog(document["schema_version"], primitives)
 
 
 @dataclass(frozen=True, slots=True)

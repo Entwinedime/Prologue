@@ -19,7 +19,7 @@ class DeviceClockSample(TypedDict):
 class ThreadActivity(TypedDict):
     thread: int
     switches: list[tuple[int, bool]]
-    lost: int
+    lost: bool
     window_ns: tuple[int, int]
 
 

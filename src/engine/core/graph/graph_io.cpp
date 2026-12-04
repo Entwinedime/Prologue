@@ -150,10 +150,12 @@ Json graph_json(const RowPacking & record, const std::map<std::string, Expressio
 }
 
 KvAccess read_kv_access(const Json & source) {
-    KvAccess result{
-        source.at("pool").get<std::string>(), read_nonnegative_integer(source.at("layer"), "layer"), state_access(source.at("access").get<std::string>()),
-        source.at("slice").get<KvSlice>(),    source.at("regions").get<std::vector<TokenRegion>>(),  {}
-    };
+    KvAccess result{ source.at("pool").get<std::string>(),
+                     read_nonnegative_integer(source.at("layer"), "layer"),
+                     state_access(source.at("access").get_ref<const std::string &>()),
+                     source.at("slice").get<KvSlice>(),
+                     source.at("regions").get<std::vector<TokenRegion>>(),
+                     {} };
     if (source.contains("rule")) result.rule = read_token_range_rule(source.at("rule"));
     return result;
 }
@@ -174,7 +176,7 @@ Json graph_json(const KvAccess & record) {
 SlotAccess read_slot_access(const Json & source) {
     return { source.at("pool").get<std::string>(),
              source.at("field").get<std::string>(),
-             state_access(source.at("access").get<std::string>()),
+             state_access(source.at("access").get_ref<const std::string &>()),
              source.at("members").get<std::string>(),
              source.at("requests").get<std::vector<std::string>>(),
              source.value("publication", std::string{}) };
@@ -201,7 +203,7 @@ std::span<const Json> admitted_members(const Json & work) {
 }
 
 ResourceClass read_resource_class(const Json & source) {
-    return { resource_kind(source.at("kind").get<std::string>()), source.at("role").get<std::string>(), source.at("serial").get<bool>() };
+    return { resource_kind(source.at("kind").get_ref<const std::string &>()), source.at("role").get<std::string>(), source.at("serial").get<bool>() };
 }
 
 Json graph_json(const ResourceClass & record) {
@@ -366,7 +368,7 @@ void to_json(Json & destination, const PayloadAgreement & field) {
 }
 
 void from_json(const Json & source, PayloadAgreement & field) {
-    field = { source.at("port").get<std::string>(), direction_kind(source.at("direction").get<std::string>()), source.at("shape").get<bool>() };
+    field = { source.at("port").get<std::string>(), direction_kind(source.at("direction").get_ref<const std::string &>()), source.at("shape").get<bool>() };
 }
 
 CommunicationGroup read_communication_group(const Json & source) {

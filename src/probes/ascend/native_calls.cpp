@@ -1,9 +1,5 @@
-#include <acl/acl_rt.h>
-#include <driver/ascend_hal.h>
-
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +14,9 @@
 #include <string_view>
 #include <utility>
 
+#include <acl/acl_rt.h>
 #include <dlfcn.h>
+#include <driver/ascend_hal.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -342,17 +340,6 @@ aclError observe_copy(const char * name, void * destination, std::size_t capacit
     return observe_runtime<Hook>(name, operands, destination, capacity, source, bytes, direction, stream...);
 }
 
-} // namespace
-
-extern "C" int prologue_sample_host(std::uint64_t * values) noexcept {
-    if (!values) return -1;
-    const auto sample = host_timestamp();
-    if (sample.raw_ns < 0) return -1;
-    values[0] = sample.counter;
-    values[1] = static_cast<std::uint64_t>(sample.raw_ns);
-    return 0;
-}
-
 // Only the counter read constrains the offset to the host clock.
 template <class Counter> int bracket_counter(std::uint64_t * values, int attempts, Counter read_counter) noexcept {
     auto narrowest = std::numeric_limits<std::int64_t>::max();
@@ -369,6 +356,17 @@ template <class Counter> int bracket_counter(std::uint64_t * values, int attempt
         values[1] = static_cast<std::uint64_t>(begin);
         values[2] = static_cast<std::uint64_t>(end);
     }
+    return 0;
+}
+
+} // namespace
+
+extern "C" int prologue_sample_host(std::uint64_t * values) noexcept {
+    if (!values) return -1;
+    const auto sample = host_timestamp();
+    if (sample.raw_ns < 0) return -1;
+    values[0] = sample.counter;
+    values[1] = static_cast<std::uint64_t>(sample.raw_ns);
     return 0;
 }
 

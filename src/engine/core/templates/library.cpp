@@ -312,7 +312,7 @@ constexpr std::array<std::string_view, 6> batch_variables{ "batch.members",     
 
 void check_variables(const auto & expression, const std::set<std::string> & parameters, bool primitive = false) {
     for (const auto & name : expression.variables()) {
-        if (!parameters.contains(name) && (!primitive || std::ranges::find(batch_variables, name) == batch_variables.end()))
+        if (!parameters.contains(name) && (!primitive || !std::ranges::contains(batch_variables, name)))
             throw std::invalid_argument("template expression uses an undeclared parameter: " + name);
     }
 }
@@ -364,6 +364,8 @@ void TemplateLibrary::validate_schedules() const {
     }
 }
 
+namespace {
+
 std::expected<std::optional<std::size_t>, Resource> match_template_resource(const Resource & lane, std::span<const Resource> observed,
                                                                             std::span<const Resource> known) {
     const auto equivalent = [&](const Resource & other) {
@@ -380,8 +382,6 @@ std::expected<std::optional<std::size_t>, Resource> match_template_resource(cons
     if (std::ranges::count_if(known, equivalent) != 1 || std::ranges::count_if(observed, equivalent) != 1) return std::unexpected(lane);
     return std::optional(static_cast<std::size_t>(found - known.begin()));
 }
-
-namespace {
 
 void relocate(TemplateFrame & frame, const std::vector<std::size_t> & definitions, const std::vector<std::size_t> & lanes) {
     frame.definition = definitions.at(frame.definition);

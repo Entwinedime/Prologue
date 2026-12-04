@@ -12,7 +12,7 @@ from typing import TypedDict
 
 class Workload(TypedDict):
     id: str
-    prefixes: list[dict[str, str]]
+    prefixes: list[dict[str, int | str | None]]
     requests: list[dict[str, int | str]]
 
 

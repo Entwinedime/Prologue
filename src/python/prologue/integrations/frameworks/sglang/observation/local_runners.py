@@ -794,8 +794,7 @@ class WorkerProbes:
     def run(self, request: Path, output: Path, mode: str) -> JsonObject:
         subprocess.run([sys.executable, "-m", "prologue.workers.capture", "capture", "--input", str(request),
                         "--output", str(output), mode], check=True)
-        manifest = read_json(output / "capture.json")
-        return manifest
+        return read_json(output / "capture.json")
 
     def pair(
         self, request: Path, output: Path, structure: str = "--local-worker", timing: str = "--local-host",

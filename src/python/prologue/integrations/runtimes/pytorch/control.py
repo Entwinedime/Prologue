@@ -145,6 +145,7 @@ class CpuCollectives:
         if async_op:
             return work
         work.wait()
+        return None
 
     def broadcast(
         self, tensor: torch.Tensor, src: int | None = None, group: distributed.ProcessGroup | None = None,

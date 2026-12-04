@@ -299,9 +299,11 @@ class NativeProbe:
                            sparse_mode=3, actual_seq_qlen=list(accumulate(query)), actual_seq_kvlen=lengths)
         if not decode:
             q = q.flatten(1)
-        options = dict(query=q, key_cache=keys, value_cache=values, num_heads=hq, num_kv_heads=hkv,
-                       scale_value=scale, block_table=table, context_lens=torch.tensor(lengths, dtype=torch.int32),
-                       out=torch.empty_like(q))
+        options = {
+            "query": q, "key_cache": keys, "value_cache": values, "num_heads": hq, "num_kv_heads": hkv,
+            "scale_value": scale, "block_table": table, "context_lens": torch.tensor(lengths, dtype=torch.int32),
+            "out": torch.empty_like(q),
+        }
         return (partial(sdk._npu_paged_attention, **options) if decode else
                 partial(sdk._npu_flash_attention_qlens, **options, mask=mask.to(q.dtype),
                         seq_len=torch.tensor(query, dtype=torch.int32)))

@@ -110,15 +110,13 @@ std::string_view JsonValue::text() const { return tree_ ? tree_->get_ref<const s
 
 std::int64_t JsonValue::integer() const {
     if (tree_) {
-        if (tree_->is_number_integer()
-            && (!tree_->is_number_unsigned() || tree_->get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+        if (tree_->is_number_integer() && (!tree_->is_number_unsigned() || std::in_range<std::int64_t>(tree_->get<std::uint64_t>())))
             return tree_->get<std::int64_t>();
     }
     else {
         auto * value = static_cast<yyjson_val *>(wire_);
         if (yyjson_is_sint(value)) return yyjson_get_sint(value);
-        if (yyjson_is_uint(value) && yyjson_get_uint(value) <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-            return static_cast<std::int64_t>(yyjson_get_uint(value));
+        if (yyjson_is_uint(value) && std::in_range<std::int64_t>(yyjson_get_uint(value))) return static_cast<std::int64_t>(yyjson_get_uint(value));
     }
     throw std::invalid_argument("JSON value requires a signed 64-bit integer");
 }

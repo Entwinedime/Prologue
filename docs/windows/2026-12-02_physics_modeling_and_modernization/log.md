@@ -207,3 +207,18 @@
 - 全仓 Gate 1–5 隔离容器复核 100% 全绿：GCC 13.3 Release/ASan+UBSan/TSan `-Werror` 5/5 CTest、42/42 引擎头 + 2/2 探针头独立 `-Werror`、33/33 核心头零 JSON、GCC 11.4 探针全矩阵 2/2 CTest、`clang-format 18`（98/98）、`ruff py311`、Py3.12 + Py3.11 互补 38/38 单测、离线 wheel、三镜像隔离与全部静态门禁全通。
 
 **结论与交接：** Phase 9 Iter 2 显式提交并推送 `physics-modeling-and-modernization`，立即基于最新 `HEAD` 独立起盘 **Phase 9 Iter 3（`iter-3`，终审收官轮）**。
+
+## 2026-12-04 — Phase 9 Iteration 3 收官（PASS，首轮收敛，Phase 9 彻底收敛）：全仓最终提纯、`-Wmissing-declarations` 零告警与 98/98 头序清零
+
+**范围：** 在 Iter 2 已提交基线 `1b3b0c8` 上独立起盘并完成 **Phase 9 Iter 3（`iter-3`）** 全仓最终收敛提纯（精确 46 文件修改，`+113 / -121`，净 `-8` LOC；Impl 仍由原生 `gemini-4-carbon-high` 执行；详见 [phase9/iter-3/plan.md](phase9/iter-3/plan.md) 与 [phase9/iter-3/reviews/review-r1.md](phase9/iter-3/reviews/review-r1.md)）。
+
+**核心改动与最终收敛核验：**
+- **WP-1（SSOT 收尾、残余死符号清零与 C++ 内部链接闭环）**：将 `fitting.py:446` 异常文案与 `tests/engine/performance_test.cpp:83` 统一接入动态 schema 版本号；删除全仓最后 2 个零引用 Python 符号（`PerformanceCatalog.dtype_bytes`、`HostClockCalibration.bracket`）；将 4 处 C++ 外部链接辅助函数（`match_template_resource`、`template_document(TemplateFrame)`、`run_commands`、`bracket_counter`）收归匿名命名空间并移除 `native_calls.cpp` 死包含 `<cerrno>`，实现引擎 `55/55` `-Wmissing-declarations -Werror` 零告警；修正 `ThreadActivity.lost: bool` 与 `azure_workload.py` `Workload.prefixes` 契约标注。
+- **WP-2（C++23 零拷贝/移动、Ranges 与 98/98 四组头序终审）**：升级 `graph_io.cpp` / `templates_io.cpp` / `commands.cpp` 7 处零拷贝 `get_ref`、`templates_io.cpp:341` 按值 `owner`、`performance_io.cpp` 双 `std::move` 与 `execution_trace.cpp` 直接 `std::span` 序列化；全仓最后 5 处 `ranges::find != end()` 统一改 `std::ranges::contains`，同步完成 `std::ranges::reverse`、`std::in_range<std::int64_t>` 与 `std::array` `.end()`/`.size()`；纠偏最后 5 个 C++ 文件四组 `#include` 序，达成 **98/98** 文件四组头序 + 组内字母序零偏差。
+- **WP-3/WP-4（Python 3.11 共享可变字典修复与惯用法终审）**：修复 `host/acquisition/replenishment.py` 两处 `RUF024` `dict.fromkeys` 共享可变字典隐患；`common/workload.py::is_integer` 收窄为 `TypeGuard[int]`；完成全仓 9 处 `RET502/503` 显式 `return None`、3 处 `itertools.pairwise`、4 处混合逻辑括号清晰化与 7 处 Py3.11 直白化微调；全仓防御计数净增 `0`（`throw+raise=499`、`isinstance=51`），`MaxNB <= 28`。
+
+**验证与审查闭环：**
+- 双独立 Gemini 规划（`p9-i3-plan-a` || `p9-i3-plan-b` → `p9-i3-plan-merge`）→ 原生 `gemini-4-carbon-high`（`p9-i3-impl-r1`）首轮实施 → 双独立 Gemini 审查与仲裁（[review-r1.md](phase9/iter-3/reviews/review-r1.md)）**连续第三轮首轮一致裁决 PASS（0 Must Fix）并正式裁决 Phase 9 彻底收敛（CONVERGED，无需 Iter 4）**；
+- 全仓 Gate 1–5 + 独立超集审计 100% 全绿：GCC 13.3 Release/ASan+UBSan/TSan 5/5 CTest、`-Wmissing-declarations -Werror` `[55/55]` 0 告警、33/33 域头零 JSON、42+2 头文件独立 `-Werror`、GCC 11.4 探针三矩阵 2/2 CTest、`clang-format 18`（98/98）、`ruff py311` 默认与 14 项扩展规则全 0 告警、Py3.12 + Py3.11 互补 38/38 单测、离线 wheel、三镜像隔离与 29/29 文档链接全通。
+
+**结论与交接：** Phase 9 Iter 3 显式提交并推送 `physics-modeling-and-modernization`，随即生成 [phase9/summary.md](phase9/summary.md) 完成 Phase 9 最终关口并停止于 Phase 10 之前汇报用户。

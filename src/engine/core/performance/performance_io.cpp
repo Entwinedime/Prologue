@@ -321,9 +321,9 @@ CostLibrary decode_cost_library(const Json & asset) {
             if (definition == model.end()) continue;
             const auto ordinal = static_cast<std::size_t>(read_nonnegative_integer(*definition, "model definition"));
             const auto interval = static_cast<std::size_t>(read_nonnegative_integer(model.at("interval"), "model interval"));
-            const auto phase = model.at("phase").get<std::string>();
-            const auto transport = transport_identity(model.value("transport", Json()));
-            table.models.emplace(CostLibrary::Domain::Site{ ordinal, interval, phase, transport }, ref);
+            auto phase = model.at("phase").get<std::string>();
+            auto transport = transport_identity(model.value("transport", Json()));
+            table.models.emplace(CostLibrary::Domain::Site{ ordinal, interval, std::move(phase), std::move(transport) }, ref);
         }
     }
     return CostLibrary(std::move(axes), std::move(models), std::move(routes), std::move(domains));

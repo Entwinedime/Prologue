@@ -1,6 +1,7 @@
 """Fast tests of the verification algorithms and isolation contracts."""
 
 import json
+from itertools import pairwise
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -78,7 +79,7 @@ class CausalityTests(TestCase):
         joint = CausalIndex()
         points = [(0, i) for i in range(4)]
         joint.add_events(points)
-        for source, target in zip(points, points[1:], strict=False):
+        for source, target in pairwise(points):
             joint.connect(source, target, Relation.ORDER)
         joint.prepare()
 
