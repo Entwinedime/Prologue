@@ -232,3 +232,79 @@
 **改动：**
 - **镜像冻结与空间清理**：将共用底座 `prologue-topology-m5-r12-sglang-env:ubuntu22.04` 标记为 `prologue-sglang-env:ubuntu22.04`；基于 `HEAD = b6527a2` 重建并通过无卡隔离冒烟校验 `prologue-sglang:ubuntu22.04`（`20b39fbb50e7`）与 `prologue-control:ubuntu22.04`（`50df75df3211`）；精准清理 40 个历史退出/占位容器、11 个过时标签、39 个悬空镜像与 40.18 GB Build Cache，净释放约 49.9 GB 磁盘空间（k8s 集群容器与系统镜像零触碰）。
 - **验证路线重构为 5 个独立动态 Phase（Phase 10–14）**：按用户指示将原单一 Phase 10 拆分为诊断轨（[phase-10](phases/phase-10-cold-start-closure-diagnosis.md) 冷启动最小闭环与 FA3 双计核验 → [phase-11](phases/phase-11-complex-scheduling-stress-diagnosis.md) 复杂调度/长流/轻量探针压力与封版冻结）+ 盲测与收官轨（[phase-12](phases/phase-12-single-config-extrapolation-blind-test.md) 同配置外推 → [phase-13](phases/phase-13-multi-topology-shared-library-blind-test.md) 跨模型/跨拓扑选型与三档共享降本 → [phase-14](phases/phase-14-baseline-ledger-and-closure.md) 对照 `4bd4bca` 基线总账），确立 Class 1/2/3 动态问题分流纪律，并将 **Phase 10–14 的 Step 3 实现全部绑定至原生 `gemini-4-carbon-high`**。立即启动 **Phase 10** 规划与实施。
+
+## 2026-12-04 — Phase 10 Sprint S01 敏捷诊断与窗口双模协作体系改造（`AUTONOMOUS` ──▶ `AGILE`）
+
+**范围：** Phase 10 诊断轨（基线 `699d9d3`，全程未 commit/push）；运行模式由初始重型无人值守切入 **`AGILE`（用户主导强动态敏捷）**，同时改造 [docs/windows/rules.md](../rules.md) 与本窗口治理文档以原生支持双模与动态换模型。
+
+**改动：**
+- **Phase 10 首次全链路诊断与 4 项 Class 1 根因修复**（Impl 由 `gemini-4-carbon-high` 切换为无盘 `gpt-6.1-sol xhigh`，提交策略锁定 `MANUAL_ONLY`）：修复 `common/timing.py` 零切换独占核丢窗、`replenishment.py` 波次内 `WorkPoint` 未去重、`sglang` 轻量 Host 计时缺 `install_leaves()` 以及 `shared/resources.py` / `observation/timing.py` 漏录 `released_pages` 4 处缺陷，补充根 `tests/python/` 回归并重建三镜像（`sglang f98fd92b54ad` / `control 2207a6b90650` / `modeling 714f7f2cf777`），产出敏捷审计报告 [phase10/agile-audit.md](phase10/agile-audit.md)。
+- **窗口目录与双模协作规程改造**：重构 [docs/windows/rules.md](../rules.md)、[swarm-workflow.md](swarm-workflow.md) 与 [status.md](status.md)，确立 **单一活体控制面板（`status.md`）+ 双模兼容执行目录（`plan.md` 活体/合同两态 + 按需 `sprints/SNN-*.md` + `reviews/`）+ 动态模型热切换协议 + `AUTONOMOUS ⇄ AGILE` 双向 5 步衔接清单**；同步清除 [outline.md](outline.md)、[phases/phase-10..14-*.md](phases/phase-10-cold-start-closure-diagnosis.md) 与 [phase10/plan.md](phase10/plan.md) 中的过时硬编码模型名，保留 §4 四层宪法锚点与 Phase 1–9 全部历史链接不变。
+
+**验证：**
+- 复用 `data/phase10/store/`（0 重采 Wave 0 模板与原语）完成 strict 0 外推 **2/2 complete**（release `31105fbe860842f08b2126292742778d`）；`verify structure`（`p10-short-c1` 补 `--resource-trace`）达成 **724/724 动作匹配、`counts={}`**；
+- 独立 1× `--latency-only` 真机参考：TPOT 偏差 `+9.57% / +8.68%`，TTFT 偏差 `+71.93% / +78.21%`（`+533 / +565 ms`），关键路径坐实全仓唯一特例 `fa3_api_envelope`（610.65 ms 包络 vs 36 层纯 `SplitFuse::FAInfer` 1.3 ms）与 Host/copy（618.62 ms）双计；
+- 全链路运行账本核清 `01 + 01b` 共 **49 容器 / 130 次 8B 模型重载 / 79.0 分钟（9,415.8 卡秒）**，根因聚焦为“1 个 tiny cut = 1 次容器与 8B 模型重载”、跨轮无法复用旧 `structure_session`（33.5 分钟）以及分布式初始化 600.6 s 挂起无栈。
+
+**结论与限制：** 本批保持零自动提交、完整保留 `data/phase10/store/` 与 [phase10/agile-audit.md](phase10/agile-audit.md)；待用户审阅报告后决定 Sprint `S02` 优先级（删 `fa3_api_envelope` 统一纯设备核 / 多 cut 复用 SGLang 启动与跨轮结构复用 / `collect-gaps` 停滞与 90 s 抓栈），并可随时按规程切回 `AUTONOMOUS` 无人值守闭环。
+
+## 2026-12-04 — 模型热切换与 Phase 10 Sprint S02 计划固化（`AGILE`）
+
+**范围：** Phase 10 Sprint `S02`（`AGILE` 模式、`MANUAL_ONLY` 零提交基线 `699d9d3` + S01 既有修复）。
+
+**改动：**
+- 按用户指令执行模型热切换：将 `Impl / 敏捷冲刺` 角色由 `gpt-6.1-sol xhigh` 切换为原生 **`gemini-4-neon-xhigh`**（同步更新 [status.md](status.md) 唯一活体控制面板）；
+- 确立并固化 Sprint `S02` 详细计划 [phase10/sprints/S02-acquisition-workflow-plan.md](phase10/sprints/S02-acquisition-workflow-plan.md)（按用户选择先做四步正交采集重构与稳定性加固，再在 `S03` 统一 FA3 纯设备核）：涵盖删除 `calibration_cuts`、统一 `Batched SchedulerRunner` 单次加载确定性 A/B 成对（消除墙钟竞态与跨轮 raw 索引膨胀）、Step 1 冷启建档 + Step 3B 同配置成批补采 + 纯残差 `config_residual` 过滤、`NativeRendezvous` 统一与 90 s 初始化看门狗抓栈，以及 `collect-gaps` 页释放尾部 `serving stalled` 根治。
+
+**验证：** 已核对 `local_runners.py`、`native_session.py`、`native_calls.cpp`、`session.cpp`、`evidence.py`、`host_samples.py` 等实时源码接缝；尚未改动源码或执行实测。
+
+**结论与限制：** Sprint `S02` 计划已落盘待用户确认放行后立即派生原生 `gemini-4-neon-xhigh` 实施；保留旧 `data/phase10/store/` 不动，S02 实测写入独立新库目录对照。
+
+## 2026-12-04 — Phase 10 Sprint S02 全面达成：四步正交采集重构与 910B3 全新空库实测提速 12×（`AGILE`）
+
+**范围：** Phase 10 Sprint `S02`（`AGILE` 模式、`MANUAL_ONLY` 零提交，由原生 `gemini-4-neon-xhigh` 执行 WP-1~WP-6；详见 [phase10/sprints/S02-acquisition-workflow-report.md](phase10/sprints/S02-acquisition-workflow-report.md)）。
+
+**改动：**
+- **WP-1（清场暗箱）**：彻底删除 `calibration_cuts`、`WorkerProbes.calibration`、`LocalHostWork` / `PairedHostService` / `LocalDeviceWork` 与跨轮 `structure_session` 查找链路；
+- **WP-2（统一批处理执行器）**：升级 `SchedulerRunner` 支持全钩子多 cut `batches`、cut 间 `flush_cache`、确定性同步 `episode` 切面与成对 Pass A/B 执行；在 `native_calls.cpp` 补齐跨 cut 目录切换的 SQ 生命周期重放，在各观察器补齐原地 `reset()`；
+- **WP-3（四步正交编排）**：落地空库新配置自动 Step 1 冷启建档（`c=1` + `c=4` + 按配置开关可选 chunk/prefix）、显式 `library bootstrap` CLI、Step 3B 同配置成批成对补采，以及 `evidence.py` 纯残差 `config_residual` 过滤；
+- **WP-4/5（稳定性底座）**：`SchedulerRunner.run()` 统一 `NativeRendezvous` + 90 s 初始化看门狗（`SIGUSR1` `faulthandler` + `/proc/<pid>/stack` + TCP/Unix 快照）；在 `native.cpp` / `session.cpp` 根治异步设备尾 `serving stalled` 并补 `tests/engine/serving_test.cpp` 回归。
+
+**验证：**
+- **纯 CPU 隔离门禁**：Release + ASan/UBSan CTest `5/5`、`clang-format`、`ruff check/format`、Py3.12（`53/53`，46 pass / 7 skip）与 Py3.11（`53/53`，48 pass / 5 skip）全部通过；重建 `data/phase10/build/prologue`（`ddc0eec12873...`）、`prologue-sglang`（`4ee8e407ce94`）、`prologue-control`（`58b06dfa6f4f`）；
+- **910B3 全新空库对比实测**（`data/phase10/store-s02-clean/`，单条 `predict explore --deployment --extrapolation strict`）：自动闭环 **`2/2 complete`**（0 外推、0 失败、0 `serving stalled`），对比 S01：原生容器 **`49 → 6`（-87.8%）**、8B 模型加载 **`130 → 8`（-93.8%）**、冷启原生耗时 **`79.0 min → 6.49 min`（-91.8%，全程墙钟 `9m15.6s`）**、设备卡时 **`9,415.8 → 717.4 card-s`**、0 裸轨迹入库、纯残差 `176/176`、同库复跑 `47.2 s`（0 采集）、`verify structure`（`p10-short-c1`）保持 **724/724 动作匹配**（模板录制源 `32 → 2`）。
+
+**结论与限制：** 旧 `data/phase10/store/` 与 `agile-audit.md` 零改动；未改 FA3 物理口径（单变量确认无语义回归）；工作区保持 `MANUAL_ONLY` 零提交，待用户审阅 S02 成果并拍板启动 Sprint `S03`（删 `fa3_api_envelope` 特例统一纯设备核）。
+
+## 2026-12-04 — Phase 10 Sprint S03 全面达成：删除 FA3 特例统一纯设备核，TTFT 误差直降至 0.45%–3.34%（`AGILE`）
+
+**范围：** Phase 10 Sprint `S03`（`AGILE` 模式、`MANUAL_ONLY` 零提交，由原生 `gemini-4-neon-xhigh` 执行 WP-1~WP-4；详见 [phase10/sprints/S03-fa3-pure-kernel-report.md](phase10/sprints/S03-fa3-pure-kernel-report.md)）。
+
+**改动：**
+- **WP-1（清零特例与冗余键）**：删除 `src/shared/performance_catalog.json` 中 `paged_attention` 冗余分区键 `timing_basis`（CMake 重生成 `catalog.hpp`），同步清理 `primitives.py`、`primitive_probes.py`、`docs/design/performance.md` 与单测，全仓 `fa3_api_envelope` 归零；
+- **WP-2（纯设备核冷 L2 探针）**：在 `primitive_probes.py` 实现 `NativeProbe.measure_fa3_kernels` + 纯提取函数 `read_fa3_profiler_db` / `extract_fa3_kernel_durations`，全作业共享单次 NPU-only `torch_npu.profiler`（`Level0` + `ExportType.Db` + `mstx=True`），每 repeat 严格前置 512 MiB L2 驱逐并按 MSTX 标签精确提取 `_ZN9SplitFuse7FAInfer*` 硬件起止时长（异常 fail-fast）。
+
+**验证：**
+- **纯 CPU 隔离门禁**：Release + ASan/UBSan CTest `5/5`、`ruff check/format`、Py3.12（`55/55`）与 Py3.11（`55/55`，含镜像字节一致校验）全通过；重建 `data/phase10/build/prologue`（`dcd548e6675f...`）、`prologue-sglang`（`2a2d3dceb4ea`）、`prologue-control`（`67e49af5d478`）；
+- **910B3 全新空库实测（`data/phase10/store-s03-clean/`）**：`6` 容器 / `8` 次加载 / `391.05 s` 原生（`717.04 card-s`、`9m15s` 墙钟）一次自动收敛 `2/2 complete`（0 外推）；FA3 decode/extend 均恢复真实 `affine` 物理模型（36 层 `c=4` Prefill `1.368 ms` 对齐 S01 SDK `1.268/1.340 ms`）；
+- **封印预测 vs 独立 `--latency-only` 真机参考（4 组 `verify autonomous --sealed-prediction` 全过）**：
+  - `p10-short-c1` P95 TTFT `722.15 ms`（vs S03 新参考 `726.61 ms` 误差 **`0.61%`**；vs S01 参考 `741.59 ms` 误差 **`2.62%`**），TPOT `98.76 ms`（`8.85% / 12.58%`），TPS `7.26`（`-5.25% / -6.61%`）；
+  - `p10-med-c4` P95 TTFT `726.10 ms`（vs S01 参考 `722.83 ms` 误差 **`0.45%`**；vs S03 新参考 `751.16 ms` 误差 **`3.34%`**），TPOT `98.78 ms`（`10.25% / 10.32%`），TPS `32.02`（`-7.15% / -6.24%`）。
+
+**结论与限制：** FA3 跨域双计彻底根治，TTFT 已落入真机自然波动范围；TPOT 剩余 `+8–11 ms/步` 100% 落在 Host 侧（`host-timing` 间接插桩残留），未作任何系数回调。旧库与工作区零自动提交，待用户决定下一步（Phase 10 正式 3× 收官双审、或先开 S04 降 `host-timing` 残留开销）。
+
+## 2026-12-04 — Phase 10（S01–S03）双独立四层审查收口：R1 4 项阻塞全部闭环，R2 一致裁决 PASS（待用户确认提交）
+
+**范围：** 对 `HEAD = 699d9d3` 以来全部 S01–S03 代码、探针、单测与静态设计文档改动执行双独立四层宪法审查与仲裁（[review-r1.md](phase10/reviews/review-r1.md) → `p10-fix-r2` 闭环修复 → [review-r2.md](phase10/reviews/review-r2.md)）。
+
+**改动：**
+- **MF-1 & S-2**：`src/probes/ascend/native_calls.cpp` 改用 `::stat()` 物理 `(st_dev, st_ino)` + `PreserveErrno` 对 `PROLOGUE_NATIVE_RUNTIME_DIR` 去重，修复 `dir` vs `dir/.` 路径别名重复重放 `halSqCqAllocate` 导致的 `native_calls_test` 回归，并在 `tests/probes/native_calls_test.cpp` 补充跨 cut 目录重放校验；
+- **MF-2**：`src/python/prologue/host/cli.py::bootstrap_library` 提前拒绝不可变固定发布目录，并改用无 `expected` 的锁内原子 `store.publish(increment)` 避免并发静默丢弃；补充 `tests/python/test_host_orchestration.py` 回归；
+- **MF-3 & S-1/S-3/S-4**：清零 `evidence.py`、`contracts.py`、`local_recipes.py`、`rules.py` 中 ~65 行旧单切面/已删规则残留，统一 `primitive_probes.py` SQLite `GLOB` + `pairwise`、`host_samples.py` 惰性读取与 `local_runners.py` 细节提纯；
+- **MF-4**：同步 `docs/design/development.md`（`5 域 13 命令`）与 `docs/design/user_contract.md` 补录公开命令 `library bootstrap`。
+
+**验证：**
+- R2 双独立审查（`p10-rev-a-r2` || `p10-rev-b-r2`）与独立仲裁（`p10-rev-merge-r2`）一致裁决 **`PASS`（0 Must Fix）**，全部临时 `.a/.b` 草稿已清理；
+- 全量纯 CPU 隔离门禁 100% 全绿：Probe Release & ASan/UBSan CTest `2/2`、Engine Release & ASan/UBSan CTest `5/5`、`clang-format`、`ruff check/format`、Py3.12 & Py3.11 互补覆盖 `56/56`、`src/` 0 测试文件；重建双镜像 `prologue-sglang:ubuntu22.04`（`1d174a649345`）与 `prologue-control:ubuntu22.04`（`542a75fc6533`）并完成 `.py`/`.so` 逐字节一致性核验。
+
+**结论与限制：** 严守 `MANUAL_ONLY`，未执行自动 `git commit` / `git push`；已整理 3 个按职责分层的原子提交方案，待用户审阅确认后执行提交。

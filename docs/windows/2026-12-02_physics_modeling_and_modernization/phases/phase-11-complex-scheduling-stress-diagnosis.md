@@ -1,7 +1,7 @@
 # Phase 11：复杂调度、长流压力与轻量探针诊断（诊断轨 · 封版前终审）
 
 **轨道**：诊断轨（封版前最后一个可修代码/抽象的诊断窗口；严禁触碰 Phase 12–13 留出盲测集）  
-**实施模型**：`gemini-4-carbon-high`（Plan / Review 沿用双独立 `gemini-4-neon-xhigh` + 仲裁）
+**执行模式与模型编制**：动态服从 [status.md](../status.md)（支持 `AUTONOMOUS` 无人值守与 `AGILE` 敏捷开发双向切换，规程见 [swarm-workflow.md](../swarm-workflow.md)）
 
 ---
 

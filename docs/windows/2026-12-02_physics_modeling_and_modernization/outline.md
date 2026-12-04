@@ -18,7 +18,7 @@
 - **Phase 1–4（已完成 PASS，基线 `54b2658`）**：完成 910B 物理摸底、性能层与 Host 粗化核心能力落地、探针硬化与 C++ 核心零 JSON 框架搭建；
 - **Phase 5–8（已完成 PASS，基线 `131efd5`）**：按四层宪法完成全仓 `src/` + `example/` + `docker/` + `docs/design/` 逐闭包重塑（Phase 5 验证与示例清场 → Phase 6 C++/探针瘦身 → Phase 7A/7B Python 底座/控制面/18 原语直出 → Phase 8 Host 批量 `--collect-gaps` 补采与文档收口）；
 - **Phase 9（已完成 PASS 收敛，基线 `b6527a2`）**：完成 3 轮串行独立全仓库四层提纯与统一根 `tests/` 改造（Impl 改用 `gemini-4-carbon-high`，三轮全部首轮 `PASS`）；
-- **Phase 10–14（动态递进实证与窗口收官，Impl 统一使用 `gemini-4-carbon-high`）**：拆分为“先诊断轨可修（Phase 10 冷启动闭环 → Phase 11 复杂调度与长流压力 → 冻结 SHA）→ 后冻结盲测与收官（Phase 12 同配置外推 → Phase 13 跨模型/跨拓扑与三档共享降本 → Phase 14 对照 `4bd4bca` 基线总账）”五阶段；每阶段独立起盘、按 Class 1/2/3 问题分流处置，完成后暂停复盘再动态规划下一阶段。
+- **Phase 10–14（动态递进实证与窗口收官）**：拆分为“先诊断轨可修（Phase 10 冷启动闭环 → Phase 11 复杂调度与长流压力 → 冻结 SHA）→ 后冻结盲测与收官（Phase 12 同配置外推 → Phase 13 跨模型/跨拓扑与三档共享降本 → Phase 14 对照 `4bd4bca` 基线总账）”五阶段；运行模式（`AUTONOMOUS` 无人值守 / `AGILE` 用户主导敏捷）、实时模型编制与提交策略统一由 [status.md](status.md) 动态维护，双向切换遵循 [swarm-workflow.md](swarm-workflow.md)。
 
 | Phase | 独立宏观指导 | 执行子目录 | 负责的逻辑代码闭包 | 核心产出 |
 | :--- | :--- | :--- | :--- | :--- |

@@ -1,7 +1,7 @@
 # Phase 12：同配置“以小搏大”外推扫描与风险诚实度盲测（冻结轨）
 
 **轨道**：冻结盲测轨（使用 Phase 11 冻结的代码 SHA 与三镜像，**严禁根据留出集误差回调任何代码、模型或参数**）  
-**实施模型**：`gemini-4-carbon-high`（Plan / Review 沿用双独立 `gemini-4-neon-xhigh` + 仲裁）
+**执行模式与模型编制**：动态服从 [status.md](../status.md)（支持 `AUTONOMOUS` 无人值守与 `AGILE` 敏捷开发双向切换，规程见 [swarm-workflow.md](../swarm-workflow.md)）
 
 ---
 
