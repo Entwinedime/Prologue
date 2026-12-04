@@ -5,7 +5,13 @@ description: Shared vocabulary and design discipline for deep modules in Prologu
 
 # Codebase Design (Prologue)
 
-Design **deep modules**: substantial cohesive capability behind a small, clear interface placed at a clean logical seam. The aim is leverage for callers, locality for maintainers, and effortless testability without defensive scaffolding.
+Design **deep modules** rooted in **real end-to-end workflows**: substantial cohesive capability behind a small, clear interface placed at a clean logical seam. Good design must hold together across all three levels — macro architecture, mid-level mechanism, and low-level execution — giving leverage to callers, locality to maintainers, and clean runtime behavior without defensive scaffolding.
+
+## Design Mindset (Before Choosing Seams)
+
+- **Design from real workflows, not static boxes**: Trace how a real user workflow actually executes end-to-end (lifecycles, ownership transitions, runtime frequency/cost, and cross-layer side effects) before settling on abstractions. Static tidiness that breaks down at runtime is bad design.
+- **Coherence across macro, mid-level, and low-level**: Never let convenient reuse of an unrelated abstraction or a quick one-off exception corrupt a mid-level boundary. When low-level implementation feels awkward, repetitive, or tightly coupled, treat it as a signal that the mid-level seam is wrong — redesign the seam instead of patching around it.
+- **Purpose over checklist compliance**: Every module, interface, and refactoring must serve a clear system purpose; do not design defensively around hypothetical edge cases or mechanical rules.
 
 ## Shared Vocabulary
 

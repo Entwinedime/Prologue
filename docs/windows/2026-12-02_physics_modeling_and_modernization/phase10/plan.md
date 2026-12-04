@@ -1,6 +1,9 @@
 # Phase 10 权威执行计划：冷启动最小全链路闭环与物理对齐诊断
 
-> **计划状态**：**`v1`（初始冷启规划 · `AGILE` 活体修订态）**——已由 Sprint `S01` [agile-audit.md](agile-audit.md) 完成首次端到端诊断并实测纠偏（原计划漏 `--resource-trace`、低估 FA3 603 ms 异步尾部、未计采集重复加载开销）；**当前运行模式、实时模型编制与 `MANUAL_ONLY` 提交策略唯一以 [../status.md](../status.md) 为准**。待用户拍板 FA3 纯核方案与采集架构优化后，再按 [../swarm-workflow.md](../swarm-workflow.md) 修订为 `v2` 合同或以短冲刺（`sprints/S02-*.md`）推进。
+> **计划状态**：**`v2`（`AUTONOMOUS` 冻结收口合同 · 2026-12-05 01:20 锁定）**——已承接并固化敏捷阶段 `S01`（[agile-audit.md](agile-audit.md)）、`S02`（四步正交采集重构，[S02-report](sprints/S02-acquisition-workflow-report.md)）、`S03`（纯核 FA3，[S03-report](sprints/S03-fa3-pure-kernel-report.md)）、R1/R2 终审通过并本地提交于 `0554b0c`（`cb76daf` / `5b56696` / `0554b0c`），以及 **`S04` 全栈采集开销最小化**（[S04-plan](sprints/S04-observation-overhead-plan.md) · [S04-report](sprints/S04-observation-overhead-report.md)）与双维度工程规范同步（`HEAD = 0554b0c` 工作区未提交改动）。
+> - **本批无人值守入口与出口合同**：入口步 = **`from Review`（跳过 Plan/Impl，直接对 `0554b0c` 之后全部 S04 源码/探针/单测/规范改动执行双独立四层审查 `review-r3.{a,b}.md` → 仲裁 `review-r3.md`）**；若 `REDO` 则挂载双只读顾问按阻塞项闭环修复（限 ≤2 轮）并复验；审查 `PASS` 后**不再补跑 3× 参考或 `p10-diag-c2`**，直接整理 [report.md](report.md)、按 `AUTO_LOCAL_COMMIT_ON_PASS` 显式本地 `git commit`（**严禁 `git push`**），随后无缝转入 **Phase 11（`from Plan`）→ 冻结 SHA/镜像 → Phase 12（`from Plan`）**。
+> - **实时模型、预算与护栏**：严格遵循 [../status.md](../status.md)（物理卡 `[0, 1]`、单 Phase 预算上限 `28,800 card-s` / 双卡 4 小时；全程保持 `< 6%` 精度目标与双维度工程约束；主干全程仅用 `gemini-4-neon-xhigh`，配额耗尽立即停机；`Impl` 伴随双只读顾问优先 `claude-opus-5-5-high`、耗尽热切 `gemini-4-neon-xhigh`；中小型机制缺陷可自主走完整 Plan→Impl→Review 闭环，遇重大架构推翻、物理前提不成立或 `REDO > 2` 立即停机；严禁清空 `data/phase10/store/`、`store-s02-clean/`、`store-s03-clean/`、`store-s04-clean/`）。
+> - **历史初版记录（v1）**：下方正文原样保留 `699d9d3` 初版规划与双案仲裁记录供追溯。
 > **初版制定方式**：独立规划仲裁定稿（`p10-plan-merge` 基于 `699d9d3` 仲裁合入 Draft A 与 Draft B）  
 > **所属窗口**：`2026-12-02_physics_modeling_and_modernization`  
 > **宏观依据**：[phases/phase-10-cold-start-closure-diagnosis.md](../phases/phase-10-cold-start-closure-diagnosis.md)、[outline.md](../outline.md)、[swarm-workflow.md](../swarm-workflow.md) §4 四层宪法、[phase7b/reviews/review-r3.md](../phase7b/reviews/review-r3.md) §5、[phase1/report.md](../phase1/report.md)  

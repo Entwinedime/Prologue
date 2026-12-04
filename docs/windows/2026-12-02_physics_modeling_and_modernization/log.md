@@ -308,3 +308,34 @@
 - 全量纯 CPU 隔离门禁 100% 全绿：Probe Release & ASan/UBSan CTest `2/2`、Engine Release & ASan/UBSan CTest `5/5`、`clang-format`、`ruff check/format`、Py3.12 & Py3.11 互补覆盖 `56/56`、`src/` 0 测试文件；重建双镜像 `prologue-sglang:ubuntu22.04`（`1d174a649345`）与 `prologue-control:ubuntu22.04`（`542a75fc6533`）并完成 `.py`/`.so` 逐字节一致性核验。
 
 **结论与限制：** 严守 `MANUAL_ONLY`，未执行自动 `git commit` / `git push`；已整理 3 个按职责分层的原子提交方案，待用户审阅确认后执行提交。
+
+
+## 2026-12-05 — Sprint S04 全栈观测减负达成（全指标 0.03%–3.67%）、工程宪法双维度升级与切换 `AUTONOMOUS` 无人值守
+
+**范围：** Phase 10 Sprint `S04`（基线本地提交 `0554b0c`：`cb76daf` / `5b56696` / `0554b0c` 领先远端未 push）、全仓 6 份工程规范双维度同步，以及由 `AGILE` 正式切换进入 `AUTONOMOUS` 无人值守模式（连续推进 Phase 10 收口 → Phase 11 → Phase 12）。
+
+**改动：**
+- **Sprint `S04`（WP-1 ~ WP-5，[S04-report](phase10/sprints/S04-observation-overhead-report.md)）**：将 6 类纯异步 NPU 叶子（`dense_gemm`、`rmsnorm`、`add_rmsnorm`、`swiglu`、`rope`、`kv_cache_write`）解耦为 `device_only` 标注，从 Pass B 移除 331 次 Python 钩子与 145 次 `torch_npu.get_npu_format()` 调用；重构 `NativeHostSamples`/`BatchTiming` 为扁平紧凑 tuple 录制并全模式启用 `GcIsolation`；C++ 探针切换 `SYS_membarrier` 非对称同步、裁剪计时模式无用 `aclrtRecord/DestroyEvent` 拦截、扩容 256 页 `perf` 环与线程过滤、`dumper.patch` 引入无锁线程局部 `TimingOpMarkStore` 并补齐多卡 profiler 启动后屏障对齐；同步 `docs/design/{development,performance}.md` 与 `tests/` 回归。
+- **双维度高质量工程规范同步**：将「逻辑设计维度（目的感、真实工作流与宏/中/底层运行逻辑贯通，拒绝机械查表与顺手凑合）」与「代码实现维度（现代 C++23/Python 3.11 工艺、深模块、单所有者去防御、排版呼吸感）」双支柱同步至 `AGENTS.md`、`.agents/skills/codebase-design/SKILL.md`、`docs/design/engineering_constraints.md`、`docs/windows/rules.md`、`swarm-workflow.md` 与 `outline.md`。
+- **`AGILE ──▶ AUTONOMOUS` 5 步切换准备**：冻结 [phase10/plan.md](phase10/plan.md) `v2` 合同，更新 [status.md](status.md) 为 `AUTONOMOUS` 就绪态：主干（Coordinator/Plan/Impl/Review）全程锁定 `gemini-4-neon-xhigh`（耗尽即停机）；在 [swarm-workflow.md](swarm-workflow.md) 与 [docs/windows/rules.md](../rules.md) 新增随每轮 `Impl` 同生共死的双独立只读顾问（`Advisor`：`pX-adv-{a,b}-rN`，优先 `claude-opus-5-5-high`，耗尽热切 `gemini-4-neon-xhigh`）；提交策略设为 `AUTO_LOCAL_COMMIT_ON_PASS`（每阶段双审 `PASS` 后自动本地显式 `git commit`，严禁 `git push`）；中小型机制缺陷允许自主走完整 Plan→Impl→Review 闭环；确认无残留旧 Worker 或临时草稿。
+
+**验证：**
+- **910B3 同进程消融**：`--host-timing` raw 膨胀 `+48.60% → +7.89%`（`aux 24.73 → 1.86 ms`），`L2` Prefill `+90 ms` 跳变归零且稳态净残留仅 `+0.96 ms (+1.07%)`；
+- **910B3 空库冷启与封印精度（`data/phase10/store-s04-clean/`）**：`2/2 complete`、0 外推、6 容器 / 8 加载 / `393.18 s` 原生 / `9m14s` 墙钟；`verify structure` **`724/724` 匹配且 `0` 次 nudge**；4 组封印 `verify autonomous` 对 S04 新参考误差 **`p10-short-c1` TTFT `-0.45%` / TPOT `+0.13%` / TPS `+0.09%`**、**`p10-med-c4` TTFT `-3.02%` / TPOT `+1.47%` / TPS `-0.28%`**（对 S03 参考亦全部 `≤ 3.67%`）；
+- **CPU 隔离门禁与双镜像**：Engine 5/5、Ascend Probes 2/2（Release + ASan/UBSan）、`clang-format`/`ruff`、Py3.12+3.11 58/58 全绿；重建 `prologue-sglang`（`fd5981e54b7c`）与 `prologue-control`（`698bec507726`）逐文件一致。
+
+**结论与交接：** 已完成 `AGILE ──▶ AUTONOMOUS` 全部文档与合同冻结，尚未启动任何新 Worker，等待用户主动确认后正式启动 Phase 10 R3 双独立审查 → Phase 11 → Phase 12 无人值守流水线。
+
+
+## 2026-12-05 — Phase 10 正式收官（R4 双审一致 PASS，本地显式提交）并启动 Phase 11 规划
+
+**范围：** Phase 10 R3→R4 独立双审闭环（[review-r3.md](phase10/reviews/review-r3.md) → `p10-impl-r4` + 伴随双只读顾问 `p10-adv-{a,b}-r4` → [review-r4.md](phase10/reviews/review-r4.md)）与阶段收官 [phase10/report.md](phase10/report.md)。
+
+**改动：**
+- `p10-impl-r4` 完整修复 R3 全部 2 项 `Must Fix` 与 3 项建议：提取单源 `src/probes/ascend/profiler/timing_op_mark_store.hpp` 修复 `TimingOpMarkStore` ARM64 退出释放屏障、`seq_cst` 停窗、`getpid()` 跨 `fork()` 重注册与 `SYS_membarrier` 失败 Dekker 回退并新增 `tests/probes/timing_op_mark_store_test.cpp`；收敛 `NativeHostSamples` 9 处复制状态机为单一 `_timed_call`（`-125` 行）、统一 `_sync_parent` 读写所有权、理顺 `DeviceCollectiveCuts` 公开契约并恢复 `ModelScopes.attention_{layer,call}_supported` 与 `BatchTensors.members()` 单源；修复 `AscendThreadActivity` 按 `checkpoints.thread.native_id` 排除时钟线程并删除零生产调用 `RuntimeSample::enter()`；同步更新 `S04-observation-overhead-report.md` 与 `phase10/report.md`。
+
+**验证：**
+- R4 双独立审查与仲裁（[review-r4.md](phase10/reviews/review-r4.md)）一致裁决 **`PASS`（`0 Must Fix`）**，全部 `.a.md`/`.b.md` 草稿已核验删除；
+- CPU 全门禁（Engine+Probes Release/ASan+UBSan `6/6`、Ascend Probes `3/3`、`clang-format` 0 违规、`ruff` 0 错、Py3.12+3.11 `60/60 OK`、`src/` 0 测试文件）、双镜像重建（`prologue-sglang` `cea8dd1ce3f9` / `prologue-control` `c554e5a1afbd` 逐字节一致）与 910B3 R4 同进程消融（`B_l2` net `+0.68%`、`E_l3b` raw `+9.12% < 10%`、`lost=0`、`unpaired=0`、`clock_tid_excluded=true`）全部通过。
+
+**结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 完成两笔职责清晰的本地显式提交（未推送），Phase 10 正式收官；立即基于最新 `HEAD` 严格中立启动 **Phase 11（复杂调度、长流压力与轻量探针诊断）** 双独立规划。
