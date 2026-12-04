@@ -97,7 +97,7 @@ std::expected<ServingResult, ServingGap> ServingSession::run() {
             throw std::runtime_error("serving stalled: no runnable event, future control boundary or native action");
         }
         ++event_count;
-        if (control_.notify(completion->event)) plan = true;
+        if (control_.notify(completion->event) || timeline_.done()) plan = true;
         const auto returned = pending.find(completion->event);
         if (returned == pending.end()) continue;
 

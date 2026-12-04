@@ -146,7 +146,10 @@ std::expected<std::optional<ServingAction>, ServingGap> NativeController::plan(s
 
         auto message = receive_call();
         if (std::holds_alternative<PeerWaiting>(message)) {
-            if (!try_shutdown()) return std::nullopt;
+            if (!try_shutdown()) {
+                peer_waiting_ = true;
+                return std::nullopt;
+            }
         }
         else if (auto * call = std::get_if<PeerCall>(&message)) {
             auto action = handle_message(std::move(*call), now_ns);

@@ -323,6 +323,61 @@ void external_cost_gaps() {
     };
     require(scan(100) && !scan(500), "changing fallback crosses the next arrival boundary");
 }
+
+void shutdown_after_async_device_tail() {
+    const Resource stream{
+        { ResourceKind::Stream, "execution", true },
+        0,
+        "stream"
+    };
+    struct AsyncTailGraphs final : ActionGraphs {
+        CoarseGraph graph;
+        std::expected<CoarseGraph, TemplateGapInfo> build(const ServingAction &, const InvocationBindings &, std::vector<TemplateInterval> *,
+                                                          InstantiationMode) override {
+            return graph;
+        }
+        std::expected<std::map<std::string, TensorLayout>, TemplateGapInfo> outputs(std::string_view, const CanonicalJson &,
+                                                                                    const Parameters &) const override {
+            return std::map<std::string, TensorLayout>{};
+        }
+        void append_retained_bindings(std::vector<std::string_view> &) const override {}
+    } graphs;
+
+    graphs.graph = invocation_graph();
+    graphs.graph.resources.push_back(stream);
+    graphs.graph.events.push_back({ 0, 1 });
+    graphs.graph.events.push_back({ 0, 1 });
+    graphs.graph.work.push_back({ 0, 1, WorkKind::Device, 2, 3 });
+    graphs.graph.edges.push_back({ 1, 2, Relation::Submission });
+
+    MemoryPeer peer;
+    peer.messages = {
+        PeerCall{ 0, "actor", false, ActorIdle{ true } },
+        PeerCall{ 1, "actor",  true,     peer_action() },
+        PeerCall{ 2, "actor",  true, ActorIdle{ true } },
+        PeerCall{ 3, "actor", false,    ActorStopped{} },
+    };
+    const ServingSettings capacity(1, 16, 4, 16);
+    const std::vector<Request> requests;
+    KvPool pool(0, capacity);
+    ResourceService resources(pool);
+    GraphDependencies dependencies(pool, resources, requests);
+    const std::vector<NativeInstance> instances{
+        { "instance", capacity, {}, { { "actor", 0, host, resources, graphs, dependencies } } }
+    };
+    Timeline timeline({ host, stream });
+    const ServiceCosts costs(std::nullopt);
+    ServiceTimes times(50, nullptr, costs, nullptr);
+    NativeController control(requests, instances, peer, { "{}" }, timeline, times, nullptr);
+    const auto result = ServingSession(control,
+                                       timeline,
+                                       times,
+                                       {
+                                           { "actor", { graphs, dependencies } }
+    })
+                            .run();
+    require(result && result->completed_ns == 100 && peer.messages.empty(), "session shuts down cleanly after an asynchronous device tail finishes past idle");
+}
 } // namespace
 
 int main() {
@@ -334,5 +389,6 @@ int main() {
         peer_session(true);
         raw_cost_gap_condition();
         external_cost_gaps();
+        shutdown_after_async_device_tail();
     });
 }
