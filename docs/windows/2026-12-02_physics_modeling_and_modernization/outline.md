@@ -13,12 +13,18 @@
 
 ---
 
-## 二、十四阶段宏观路线与全仓 100% 闭包矩阵
+## 二、二十八阶段宏观路线与全仓演进矩阵
 
-- **Phase 1–4（已完成 PASS，基线 `54b2658`）**：完成 910B 物理摸底、性能层与 Host 粗化核心能力落地、探针硬化与 C++ 核心零 JSON 框架搭建；
-- **Phase 5–8（已完成 PASS，基线 `131efd5`）**：按四层宪法完成全仓 `src/` + `example/` + `docker/` + `docs/design/` 逐闭包重塑（Phase 5 验证与示例清场 → Phase 6 C++/探针瘦身 → Phase 7A/7B Python 底座/控制面/18 原语直出 → Phase 8 Host 批量 `--collect-gaps` 补采与文档收口）；
-- **Phase 9（已完成 PASS 收敛，基线 `b6527a2`）**：完成 3 轮串行独立全仓库四层提纯与统一根 `tests/` 改造（Impl 改用 `gemini-4-carbon-high`，三轮全部首轮 `PASS`）；
-- **Phase 10–14（动态递进实证与窗口收官）**：拆分为“先诊断轨可修（Phase 10 冷启动闭环 → Phase 11 复杂调度与长流压力 → 冻结 SHA）→ 后冻结盲测与收官（Phase 12 同配置外推 → Phase 13 跨模型/跨拓扑与三档共享降本 → Phase 14 对照 `4bd4bca` 基线总账）”五阶段；运行模式（`AUTONOMOUS` 无人值守 / `AGILE` 用户主导敏捷）、实时模型编制与提交策略统一由 [status.md](status.md) 动态维护，双向切换遵循 [swarm-workflow.md](swarm-workflow.md)。
+- **大阶段 I · v1.0 底座与 Eager 全面实证（Phase 1–15）**：
+  - **Phase 1–4（已完成 PASS，基线 `54b2658`）**：完成 910B 物理摸底、性能层与 Host 粗化核心能力落地、探针硬化与 C++ 核心零 JSON 框架搭建；
+  - **Phase 5–8（已完成 PASS，基线 `131efd5`）**：按四层宪法完成全仓 `src/` + `example/` + `docker/` + `docs/design/` 逐闭包重塑；
+  - **Phase 9（已完成 PASS 收敛，基线 `b6527a2`）**：完成 3 轮串行独立全仓库四层提纯与统一根 `tests/` 改造；
+  - **Phase 10–13（诊断与多维实证）**：冷启动闭环（Phase 10）→ 复杂调度/长流压力与封版冻结（Phase 11）→ 冻结单配置外推与诚实度盲测（Phase 12）→ 跨模型/跨拓扑选型排序与三档共享降本盲测（Phase 13）；
+  - **Phase 14–15（v1.0 结账与分水岭重构）**：对照 `4bd4bca` 结清 v1.0 基线总账并归拢体验/架构建议蓄水池（Phase 14）→ **≥ 3 轮串行双准则全仓审查与重构（Phase 15）**，清净 Phase 10–13 修复期残留，封稳 v1.0 代码底座。
+- **大阶段 II · 统一入口、提速与风险建模补强（Phase 16–19）**：打通全拓扑统一 `predict explore` 自动补采与 `--local-shards` 一等开关（Phase 16）→ 建库/预测全链路提速（Phase 17）→ 耗时加权风险校准、长上下文非线性与纯经验曲线物理化（Phase 18）→ **≥ 3 轮串行分水岭全仓审查重构与体验/效率回归（Phase 19）**。
+- **大阶段 III · 单机 8× Ascend 910B3 生产核心计算范式（Phase 20–23）**：Ascend ACLGraph 图捕获模式（Phase 20）→ 量化原语与 W8A8/W4A16 模型（Phase 21）→ DeepSeek MLA 与单机 8 卡满载大模型含 8 卡 `--local-shards`（Phase 22）→ **≥ 3 轮串行分水岭全仓审查重构（Phase 23）**。
+- **大阶段 IV · 单机高阶调度特性与 v2.0 纯冻结大考（Phase 24–28）**：可组合调度开关骨架（Phase 24）→ 异步多流计算-通信重叠与资源争用建模（Phase 25）→ 投机解码（MTP/EAGLE）与动态流量/动态路由建模（Phase 26）→ **≥ 3 轮串行分水岭终审重构与 v2.0 发布冻结（Phase 27）** → v2.0 全生产栈纯冻结盲测大考与窗口总账收官（Phase 28）。
+- 运行模式（`AUTONOMOUS` / `AGILE`）、实时模型编制、提交推送策略（默认 `AUTO_ON_PASS`）与长冻结验证巡检机制统一由 [status.md](status.md) 与 [swarm-workflow.md](swarm-workflow.md) 动态维护。
 
 | Phase | 独立宏观指导 | 执行子目录 | 负责的逻辑代码闭包 | 核心产出 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -36,13 +42,28 @@
 | **Phase 11** | [复杂调度、长流压力与轻量探针诊断](phases/phase-11-complex-scheduling-stress-diagnosis.md) | `phase11/` | *诊断轨（封版前终审，可修抽象/代码）* | 长流/并发/驱逐/分块压力、因果 Host 粗化与轻量探针验证；收官冻结 SHA 与三镜像 |
 | **Phase 12** | [同配置“以小搏大”外推与风险诚实度盲测](phases/phase-12-single-config-extrapolation-blind-test.md) | `phase12/` | *冻结盲测轨（零改代码）* | 极少锚点横扫并发/KV/分块/长度放大，离线封存盲测对比 3× 无插桩参考与外推倍率诚实度 |
 | **Phase 13** | [跨模型、跨拓扑选型排序与三档共享降本](phases/phase-13-multi-topology-shared-library-blind-test.md) | `phase13/` | *短流排雷 → 冻结盲测轨* | 覆盖 TP4/Mistral/PP/PD/MoE-EP 帕累托排序一致性、Tier 1/2 共享降本量化与 `--local-shards` 实证 |
-| **Phase 14** | [对照 `4bd4bca` 基线总账与窗口收官](phases/phase-14-baseline-ledger-and-closure.md) | `phase14/` | *冻结轨（纯汇总与关窗）* | 对比 `4bd4bca` 全维度能力/机制/效率/工程瘦身总账与边界清单，完成本窗口关窗 |
+| **Phase 14** | [v1.0 对照 `4bd4bca` 基线总账](phases/phase-14-baseline-ledger-and-closure.md) | `phase14/` | *冻结轨（0 卡时纯汇总 + 归拢建议蓄水池）* | 对比 `4bd4bca` 全维度 v1.0 能力/机制/效率/工程总账与边界清单，移交 Phase 15 建议蓄水池 |
+| **Phase 15** | [【v1.0 分水岭】双准则全仓审查重构（≥3 轮）](phases/phase-15-v1-watershed-quality-refactor.md) | `phase15/` | *分水岭重构轨（全仓库 `src/` + `tests/` + `docker/` + `docs/design/`）* | 吸收 Phase 10–14 建议蓄水池 + 独立全仓四层双准则深审重构（≥3 轮串行），封稳 v1.0 代码底座 |
+| **Phase 16** | [全拓扑统一自动补采与 `--local-shards` 一等化](phases/phase-16-unified-auto-replenishment.md) | `phase16/` | `sglang/acquisition/` + `host/acquisition/` + `tests/` | 打破 `dense_worker()` 限制，补齐 PD/MoE `EvidenceRule`、`TP4` 自动探索闭环与 `--local-shards` 统一入口 |
+| **Phase 17** | [建库与预测全链路提速](phases/phase-17-acquisition-simulation-speedup.md) | `phase17/` | `host/{workflow,runtime,libraries,performance}/` + `sglang/{control,acquisition}/` | 常驻控制面消灭 `22 s` 冷启动、增量 `project`/`fit` 消除 CPU 空转、合并同构补采容器 |
+| **Phase 18** | [耗时加权风险校准、长上下文与曲线物理化](phases/phase-18-weighted-risk-and-long-context.md) | `phase18/` | `core/performance/` + `host/performance/` + `src/shared/` | 按预测耗时加权外推风险、`RadixCache` 等 `BoundedCurve` 物理化、长上下文（`6k–32k`）Attention 双体制特征与锚点 |
+| **Phase 19** | [【大阶段 II 分水岭】双准则全仓审查重构（≥3 轮）](phases/phase-19-epoch2-watershed-quality-refactor.md) | `phase19/` | *分水岭重构轨（全仓库 + 体验/效率回归）* | 吸收 Phase 16–18 建议蓄水池 + ≥3 轮全仓双准则审视重构，验证统一入口与提速达标后放行大阶段 III |
+| **Phase 20** | [Ascend ACLGraph 图捕获模式全栈建模与盲测](phases/phase-20-ascend-aclgraph-modeling.md) | `phase20/` | `sglang/{observation,acquisition}/` + `platforms/ascend/` + `src/engine/` | `graph_replay` 一等骨架、batch 分桶选图/回退 Eager 分支、固定 Replay 开销与低 Host 占比纯 Device 盲测 |
+| **Phase 21** | [量化原语与量化模型支持（W8A8 / W4A16）](phases/phase-21-quantization-primitives-and-models.md) | `phase21/` | `src/shared/` + `core/performance/` + `sglang/{observation,acquisition}/` | 解除量化拒止，新增 `quant_gemm`（含量化/反量化开销）原语与单机量化模型先封后解盲测 |
+| **Phase 22** | [DeepSeek MLA 与单机 8 卡满载大模型](phases/phase-22-deepseek-mla-and-8card-models.md) | `phase22/` | `sglang/{observation,acquisition}/` + `src/engine/` + `src/shared/` | MLA 吸收注意力/压缩 KV、`mla_attention` 原语、8 卡 HCCS Tier 2 与 8 卡 `--local-shards`（含权重泊车）实证 |
+| **Phase 23** | [【大阶段 III 分水岭】双准则全仓审查重构（≥3 轮）](phases/phase-23-epoch3-watershed-quality-refactor.md) | `phase23/` | *分水岭重构轨（全仓库）* | 吸收 Phase 20–22 建议蓄水池 + ≥3 轮全仓双准则审视重构，清除 ACLGraph/量化/MLA/8 卡带来的分支膨胀与耦合 |
+| **Phase 24** | [可组合调度开关骨架](phases/phase-24-composable-scheduling-templates.md) | `phase24/` | `src/engine/core/templates/` + `sglang/{observation,acquisition}/` | 将 `prefix_cache / chunked_prefill / mixed_batches` 重构为可组合子模板，消除组合爆炸式重采并实证 `< 6%` |
+| **Phase 25** | [异步多流计算-通信重叠与资源争用建模](phases/phase-25-async-overlap-and-contention.md) | `phase25/` | `sglang/observation/` + `platforms/ascend/` + `src/engine/` | 异步 collective 提交流+等待事件边界（Dual-Batch/DeepEP Async）、HBM/AI Core 并发争用折扣与 PP2 上游复验 |
+| **Phase 26** | [投机解码（MTP/EAGLE）与动态流量/路由建模](phases/phase-26-speculative-decoding-and-dynamic-traffic.md) | `phase26/` | `sglang/{observation,control,acquisition}/` + `src/engine/` | Draft+Verify 动态接受长度骨架、统计分布驱动 MoE 路由、多轮会话依赖与请求取消建模 |
+| **Phase 27** | [【大阶段 IV / v2.0 分水岭】双准则全仓终审重构（≥3 轮）与冻结](phases/phase-27-v2-watershed-refactor-and-freeze.md) | `phase27/` | *分水岭重构轨（全仓库 + 不可变发布冻结）* | 吸收 Phase 24–26 建议蓄水池 + ≥3 轮全仓双准则终审重构，落盘 v2.0 不可变冻结 SHA 与镜像清单 |
+| **Phase 28** | [v2.0 单机 8 卡全生产栈纯冻结大考与窗口收官](phases/phase-28-v2-production-blind-test-and-closure.md) | `phase28/` | *纯冻结盲测轨（0 代码改动 + 窗口关窗）* | 在 Phase 27 冻结基线上完成单机 8 卡全生产栈选型/外推大考，产出 v2.0 最终总账并关窗 |
 
 ---
 
 ## 三、明确取舍与科学纪律
 
-1. **明确搁置“模板泛化性”**：跨未见控制流分支的模板抽象属长期研究课题，本窗口不手写逆向调度特例。
-2. **彻底零历史兼容**：不做对外版本升级，不为迁就旧格式、旧匿名样本、旧固定图轨道或人工畸形负例保留双轨胶水与冗余防御。
-3. **拒绝局部补丁与盲测污染**：严禁手调倍率、残差补偿表或看留出残差回调模型；端到端盲测先离线封存无卡纯预测、再对照独立无插桩真机参考。
-4. **独立按现状规划**：每个 Phase 启动前由规划 Agent 独立审视最新源码制定 `plan.md`，确保每步决策基于实时代码事实而非过时假设。
+1. **聚焦单机 8× Ascend 910B3 单引擎全生产栈（本窗口不做多机/多实例集群路由）**：集中精力打穿单机 1–8 卡的统一自动补采、提速、ACLGraph、量化、MLA、组合开关、异步重叠与投机解码；多机 RDMA 与多实例 Router 留作后续独立窗口。
+2. **大阶段分水岭重构与建议蓄水池机制**：每完成一个大阶段必设一座独立分水岭重构 Phase（Phase 15 / 19 / 23 / 27），**每座分水岭至少执行 3 轮串行全仓双准则审视重构**；前序普通 Phase 在 `report.md` 末尾沉淀事实性体验与架构建议，由分水岭 Phase 吸收并叠加独立全仓审视，防止架构腐化与体验债累积。
+3. **彻底零历史兼容**：不做对外版本升级，不为迁就旧格式、旧匿名样本、旧固定图轨道或人工畸形负例保留双轨胶水与冗余防御。
+4. **拒绝局部补丁、盲测污染与长冻结空转**：严禁手调倍率、残差补偿表或看留出残差回调模型；大范围冻结验证前须通过“体验与效率准入门禁（Pre-Freeze Readiness Gate）”，长冻结验证期辅以三权分立只读巡检熔断（`Watchdog` → 双只读顾问 `2:0` 全票裁决 → `coordinator` 执行停机），确保不随意打断、也不闷头返工。
+5. **独立按现状规划**：每个 Phase 启动前由规划 Agent 独立审视最新源码制定 `plan.md`，确保每步决策基于实时代码事实而非过时假设。

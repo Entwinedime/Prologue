@@ -16,9 +16,9 @@ docs/windows/2026-12-02_physics_modeling_and_modernization/
 ├── log.md                     # [不可变时间事实日志] 阶段里程碑、关键诊断、模式/模型切换与决策记录
 ├── phases/                    # [宏观阶段基准] 仅定义阶段目标、轨道性质与出口门禁（不写死模型名）
 │   ├── phase-1..9-*.md        # 已完成历史（原样保留）
-│   └── phase-10..14-*.md      # 活动/后续动态实证阶段宏观基准
+│   └── phase-10..28-*.md      # 活动/后续实证、生产演进与分水岭重构阶段宏观基准
 ├── phase1/ .. phase9/         # 已完成历史执行目录（原样保留）
-└── phase10/ .. phase14/       # 活动阶段双模执行目录：
+└── phase10/ .. phase28/       # 活动/后续阶段双模执行目录：
     ├── plan.md                #   - AGILE：活体计划（允许原地修订 v1/v2/...，标注生效范围与变更原因）
     │                          #   - AUTONOMOUS：冻结可执行合同（含合同版本、验收门禁、排除项、预算与停机护栏）
     ├── sprints/               #   - [按需创建，不预建空目录] AGILE 敏捷短冲刺记录（S01-*.md, S02-*.md, ...）
@@ -47,7 +47,8 @@ docs/windows/2026-12-02_physics_modeling_and_modernization/
 | **`pX-plan-a` / `pX-plan-b`** | 见 `status.md` `Plan` 编制 | 并行短命，完即 `kill` | 两个**相互独立**的规划 Agent 互不偷看对方草稿，各自基于宏观指导、当前源码与 §4 四层宪法起草 `phaseX/plan.{a,b}.md` | 仅写各自草稿 `plan.{a,b}.md` |
 | **`pX-plan-merge`** | 见 `status.md` `Plan` 编制 | 单步短命，完即 `kill` | 第三位独立仲裁者：核验两份草稿与实时源码，合成定稿合同 `phaseX/plan.md` 后**立刻删除 `plan.{a,b}.md`** | 写 `phaseX/plan.md` 并删草稿 |
 | **`pX-impl-rN` / `pX-sNN-<tag>`** | 见 `status.md` `Impl` 编制（支持原生 Worker 或无盘外部 CLI） | 单轮/单冲刺短命，完即 `kill` | `AUTONOMOUS` 按冻结合同 `plan.md`（及重做时 `review-r(N-1).md`）实现与验证；遇高不确定性、需独立深度探索的问题时，可同时 `@` 当轮两位 `Advisor` 获取双路独立意见（常规问题自行处理，不滥问）；`AGILE` 按本轮冲刺目标完成诊断/改造/复测并落盘 `sprints/SNN-*.md` | 仓库源码/测试/实验资产与本轮冲刺报告（**严禁自行 `git commit`/`push`**） |
-| **`pX-adv-a-rN` / `pX-adv-b-rN`** | 见 `status.md` `Advisor` 编制 | **与当轮 `pX-impl-rN` 同生共死**（空等期 `swarm_wait` 零开销，随 `Impl` 结束一并 `kill`） | 伴随 `Impl` 存活的**两位独立只读顾问**；仅在 `Impl` 遇把握不准且值得独立深挖的问题（如复杂接缝权衡、真机异常根因、机制边界判断）同时 `@` 两人提问时触发，双方互不依赖、独立查码/查证据并回报精炼判断与建议，答完即回 `swarm_wait` | **全仓严格只读**（严禁改动任何源码、测试、文档或实验资产；仅可只读排查并在公告板回复） |
+| **`pX-adv-a-rN` / `pX-adv-b-rN`** | 见 `status.md` `Advisor` 编制 | **与当轮 `pX-impl-rN` 同生共死**（空等期 `swarm_wait` 零开销，随 `Impl` 结束一并 `kill`） | 伴随 `Impl` 存活的**两位独立只读顾问**：① 当 `Impl` 遇高不确定性深挖问题同时 `@` 两人时，各自独立查码/查证据并回报建议；② 在长冻结验证期收到 `Watchdog` 客观红线证据时，各自独立做技术复核并投票 `CONTINUE` / `ABORT`（仅 **2:0 全票 `ABORT`** 才向 `@coordinator` 发出正式熔断令） | **全仓严格只读**（严禁改动任何源码、测试、文档或实验资产；仅可只读排查并在公告板回复） |
+| **`pX-watchdog-rN`（按需）** | 见 `status.md` `Watchdog` 编制 | 仅在**长冻结代码验证期**随 `pX-impl-rN` 同生共死（低频定时休眠，完即一并 `kill`） | 客观只读巡检员：定时巡检账本、容器日志与新增脚本，**绝不干扰 `Impl`，绝不直接 `kill`，绝不向 `coordinator` 送技术判断**；仅在命中写死的客观硬红线（同配置返工脚本 ≥2 轮、单配置超预算 2×、重复超时/CPU 空转 >60%、预热阶段耗尽 >35% 预算、或越界隔离红线）时，将原始量化证据**同时发给两位只读顾问 `@pX-adv-a-rN @pX-adv-b-rN`** 独立裁决 | **全仓严格只读**（严禁改动任何文件，严禁操作容器或直接干预 `Impl`） |
 | **`pX-rev-a-rN` / `pX-rev-b-rN`** | 见 `status.md` `Review` 编制 | 并行短命，完即 `kill` | 两个**相互独立**的审查 Agent 互不偷看对方草稿，按 §4 四层宪法穿透审查改动与实证，输出 `phaseX/reviews/review-rN.{a,b}.md` | 源码只读；仅写各自草稿 |
 | **`pX-rev-merge-rN`** | 见 `status.md` `Review` 编制 | 单轮短命，完即 `kill` | 第三位独立仲裁者：逐条对照源码与 §4 宪法仲裁两份草稿（剔除安全审计式反例、历史兼容与多余防御），定稿 `review-rN.md` 后**立刻删除临时草稿** | 源码只读；写 `review-rN.md` 并删草稿 |
 | **外部 CLI 薄壳（按需）** | 见 `status.md` `Wrapper` 编制（选低配额消耗/满配额轻量模型） | 随单轮任务同生共死 | 仅当 `Impl`（或其它角色）使用外部 CLI（如 `codex exec --ephemeral --dangerously-bypass-approvals-and-sandbox -m <model> -c model_reasoning_effort=<level>`）时启用；严禁二次改写长提示词、严禁 `resume`、严禁把巨量终端日志读回上下文，仅检查退出码并回报 ≤6 行摘要 | 仅作为命令调度薄壳 |
@@ -91,11 +92,11 @@ Step 6 [Coordinator 终裁]
   └── REDO ──▶ N ≤ 2 携带确认阻塞项回 Step 3；N > 2 触发止损停机汇报
 ```
 
-**无人值守强制停机护栏（命中任一条立即暂停并回报用户）**：
-- 触发 **Class 2 物理/抽象分歧**（需用户拍板设计方向，严禁 Agent 自行魔改物理模型或降标）；
-- 同一合同连续 **`REDO > 2` 轮**未收敛；
-- 触及硬件/时间预算上限或当前模型配额耗尽；
-- 合同未覆盖的新阻塞或外部环境故障。
+**无人值守强制停机护栏与防长冻结返工协议（命中任一条立即暂停并回报用户）**：
+- **冻结前体验与效率准入门禁（Pre-Freeze Readiness Gate）**：任何进入大范围冻结盲测的 Phase，在冻结前必须通过代表性小流预演——确认各准入配置通过**正式统一入口、零外围绕路脚本**在预定墙钟/卡时阈值内收敛，否则退回修复，严禁带病冻结；
+- **长冻结验证期三权分立巡检熔断**：长冻结 `Impl` 可伴随只读 `pX-watchdog-rN` 低频巡检；命中客观硬红线时 `Watchdog` **仅把原始证据发给 `@pX-adv-a-rN @pX-adv-b-rN`**，`coordinator` 严禁进入生产技术区做技术复核；仅当双顾问独立投票达成 **2:0 全票 `ABORT`** 并联合发令时，`coordinator` 立即干净终止 `Impl`、保全现场并回报用户（`1:1` 或 `CONTINUE` 则绝不打断）；
+- **大阶段分水岭重构与建议蓄水池规程**：普通 Phase 收官时必须在 `report.md` 末尾单列《移交给下一重构 Phase 的体验与架构建议》（只记事实与位置，不在当期跑偏大改）；每座分水岭重构 Phase（Phase 15 / 19 / 23 / 27）须执行 **≥ 3 轮串行全仓双准则审视重构**（`iter-1` 吸收建议蓄水池 + 独立全仓深审重构 → `iter-2` 全仓二次独立审视 → `iter-3+` 收敛精修，直至双独立审查确认收敛）；
+- **常规硬停机线**：触发重大架构推翻或物理前提不成立、同一合同连续 **`REDO > 2` 轮**未收敛、触及硬件/时间预算上限或当前主力模型配额耗尽、或合同未覆盖的外部环境故障。
 
 ### 2. 模式二：`AGILE`（用户主导强动态敏捷开发）
 
@@ -181,7 +182,7 @@ Step 6 [Coordinator 终裁]
 - **验证迭代效率（中庸之道）**：`Impl` 在验证与诊断中若发觉采集或预测本身耗时过重、拖慢快速出结果与迭代反馈，应先务实寻找降低开销或复用已有资产的办法，同时把握分寸，不喧宾夺主陷入无止境支线优化；
 - **外部 CLI 极薄包装**：Wrapper 壳只执行单条 `--ephemeral` 命令，严禁二次改写长提示词或回灌巨量日志，回报 ≤6 行客观摘要；
 - **止损上限**：同一合同连续 `REDO > 2` 轮或暴露物理/架构前提不成立时，立即停机回报；
-- **提交与推送策略**：唯一服从 [status.md](status.md) 的 `Commit Policy`。当前 Phase 10–14 锁定为 **`MANUAL_ONLY`**——无论处于 `AUTONOMOUS` 还是 `AGILE` 模式，**任何 Worker 与 Coordinator 一律严禁自动执行 `git commit` 或 `git push`**，必须保留工作区并经用户明确指令后方可显式暂存提交（严禁 `git add -A`/`.`，严禁强推或直推 `main`，严禁触碰 `.personal/` 与 `docs/note.md`）。
+- **提交与推送策略**：唯一服从 [status.md](status.md) 的 `Commit Policy`。自 2026-12-05 用户授权起，默认策略放宽为 **`AUTO_ON_PASS`**——每个 Phase 经双独立审查仲裁 `PASS` 后，由 `coordinator` 按职责显式暂存本地 `git commit` 并 **`git push` 推送至当前开发分支**（严禁 `git add -A`/`.`，严禁强推或直推 `main`，严禁触碰 `.personal/` 与 `docs/note.md`；Worker 本身仍严禁自行执行 `git commit`/`push`）。
 
 ---
 

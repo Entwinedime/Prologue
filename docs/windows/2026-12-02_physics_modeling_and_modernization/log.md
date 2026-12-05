@@ -374,3 +374,32 @@
 - **主线 B（外推风险诚实度）**：`strict`（1/20）与 `r2`（6/20）**100% `< 6%`**，`Q4 False-Safety = 0/20`（全部 `>= 6%` 样本均被 `ExtrapolationLedger` 诚实标出 `ratio >= 2.99×`），3 项拒止探针 100% 诚实 fail-fast；实耗 `12,017.7 / 28,800 card-s`（`41.7%`）；R2 双审全票 `PASS`（`0 Must Fix, 0 Suggestions`）。
 
 **结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 本地显式提交 Phase 12 文档与双审记录（未推送）；立即严格中立启动 **Phase 13（跨模型、跨并行拓扑选型排序与三档共享降本盲测）** 双独立规划（收官后触及用户设定的停止屏障）。
+
+
+## 2026-12-05 — 规划落盘：Phase 14–28 单机 8 卡生产级演进路线、四座分水岭重构机制、三权分立巡检与 `AUTO_ON_PASS` 提交推送放宽
+
+**范围：** 窗口治理文档（[outline.md](outline.md)、[swarm-workflow.md](swarm-workflow.md)、[status.md](status.md)、[phases/phase-14..28-*.md](phases/)），经用户明确拍板落盘；不修改任何源码、测试或 Phase 13 冻结资产。
+
+**改动：**
+- **路线扩展至 Phase 14–28（聚焦单机 8× Ascend 910B3，不做多机/多实例）**：Phase 14（v1.0 `4bd4bca` 基线总账 + 建议蓄水池归拢）→ ⭐ **Phase 15（v1.0 分水岭 ≥3 轮全仓重构）** → 大阶段 II（Phase 16 全拓扑统一自动补采 → Phase 17 建库/预测全链路提速 → Phase 18 耗时加权风险与长上下文/曲线物理化 → ⭐ **Phase 19 大阶段 II 分水岭 ≥3 轮重构**）→ 大阶段 III（Phase 20 ACLGraph → Phase 21 量化 W8A8/W4A16 → Phase 22 DeepSeek MLA 与 8 卡大模型 → ⭐ **Phase 23 大阶段 III 分水岭 ≥3 轮重构**）→ 大阶段 IV（Phase 24 可组合开关骨架 → Phase 25 异步多流重叠与争用 → Phase 26 投机解码与动态流量 → ⭐ **Phase 27 v2.0 分水岭 ≥3 轮终审重构与冻结** → Phase 28 v2.0 纯冻结大考与关窗）；
+- **治理增强**：① 每座分水岭 Phase 强制执行 ≥3 轮串行全仓双准则审视重构，吸收前序 Phase `report.md` 沉淀的建议蓄水池并叠加独立全仓审视；② 大范围冻结验证前置“体验与效率准入门禁（Pre-Freeze Readiness Gate）”，长冻结期引入三权分立只读 `Watchdog`（命中硬红线**仅发双只读顾问 `@adv-a @adv-b`**，2:0 全票 `ABORT` 才发令 `@coordinator` 停机汇报，`coordinator` 严禁进入生产技术区）；
+- **提交/推送策略放宽**：[status.md](status.md) 与 [swarm-workflow.md](swarm-workflow.md) 正式切换为默认 **`AUTO_ON_PASS`**（每期双审 `PASS` 后由 `coordinator` 自动显式 `git commit` + `git push` 至开发分支，严禁 `git add -A`/`.`、强推、直推 `main` 及触碰 `.personal/`/`docs/note.md`）。为保持当前运行中 Phase 13 Stage B 冻结基线 `HEAD = 6c2b693` 不被提前变动，本批文档先落盘，待 Phase 13 双审 `PASS` 后按职责一并显式提交并推送。
+
+
+## 2026-12-05 — Phase 13 正式收官（R2 双审全票 PASS，分层提交并推送）并触及用户停止屏障
+
+**范围：** Phase 13 跨模型/跨并行拓扑选型排序与三档共享降本盲测（[phase13/plan.md](phase13/plan.md) → `p13-impl-r1` + 双 Opus 5.5 顾问 → [review-r1.md](phase13/reviews/review-r1.md) 4 项 `0 card-s` 纯 CPU 账本/报告核对 → `p13-impl-r2` → [review-r2.md](phase13/reviews/review-r2.md) 2:0 全票 `PASS`；详见 [phase13/report.md](phase13/report.md)）。
+
+**改动（Stage A 冻结前单点修复，Stage B 零回调）：**
+- **`P13-C1-01 (W-TP4-01)`**：[worker_layout.py](../../../src/python/prologue/integrations/frameworks/sglang/observation/worker_layout.py) 与 [model.py](../../../src/python/prologue/integrations/frameworks/sglang/observation/model.py) 共享词表分片几何键，修正 TP4 尾卡 rank 3（`last`）被错误折入 rank 1（`middle`）的问题；
+- **`P13-C1-02`**：[host_calls.py](../../../src/python/prologue/integrations/frameworks/sglang/acquisition/host_calls.py) 对无状态 `query` 叶子剥离易变 PD 队列快照以消除配对缺口；
+- **`P13-C2-01`**：[communications.py](../../../src/python/prologue/integrations/frameworks/sglang/observation/communications.py)、[workers.hpp](../../../src/engine/adapters/sglang/workers.hpp)、[workers.cpp](../../../src/engine/adapters/sglang/workers.cpp) 与 [spans.py](../../../src/python/prologue/integrations/platforms/ascend/analysis/spans.py) 闭环 MoE-EP2 DeepEP 异步 `all_to_all_single`、`peer_rows` 下传与复合通信降级，并补齐根 `tests/` 回归单测（[serving_test.cpp](../../../tests/engine/serving_test.cpp)、[test_sglang_primitives.py](../../../tests/python/test_sglang_primitives.py)）。
+
+**验证与实证结论：**
+- **Stage A 门禁与冻结**：Engine `6/6` + Ascend Probes `3/3`（Release & ASan/UBSan）、`clang-format` / `ruff` 0 错、三镜像跨版本 Python 单测 **`70/70 OK`**、`.py`/`.so`/二进制 SHA-256 100% 一致；上游裸跑 SGLang 对照证实 `qwen3-8b-pp2` 在 Ascend HCCL P2P 上发生环死锁（`scheduler_pp_mixin.py:1197`），按 Class 3 诚实排除；
+- **主线 A（跨配置排序、帕累托与盲测精度）**：18 份封印先封后解（`T_seal_max 09:27:56Z < T_ref_min 09:28:37Z`）；全稠密平均 Spearman **`ρ = 0.9583`**、Kendall **`τ_b = 0.9222`**、**Top-1 `12/12 (100%)`**、Top-2 `11/12 (91.7%)`；`Qwen3-8B` **12/12 帕累托前沿 `P=R=J=1.00, Regret=0.00%`**（含 `PD-1P1D` 在 `W2` 夺得 TPOT/TPS #1 且唯一 F2 胜者）；15 个物理盲测单元中位误差 **P95 TTFT `3.44%` / Mean TPOT `1.72%` / TPS `1.33%`**（8/8 稠密 `W1/W3` 全 `< 3.7%`，`PD-1P1D W2 = 3.44%`）；6 个 `>= 6%` 单元（`W2` ρ≈1 排队分叉与 `Qwen1.5-MoE` 辅助流 `shared_expert` 轻度低估）及 `PD W1/W3` `prepare_for_prebuilt` 循环缺口全部只读归因诚实披露；
+- **主线 B.1（三档共享降本）**：5 个新配置避开 Tier 1 微探针 **`-82.52%`**、Tier 2 **`-68.64%`**、Tier 1+2 合计 **`-78.69%`**、总探针点 **`-53.57%`**（参数化反事实 5 配置避开 `244.31 card-s`；`Mistral-7B` 直接实测跳过探针 `67.60 card-s`，占探针阶段 `5.97%` / 总建库 `3.63%`）；
+- **主线 B.2（`--local-shards` 单卡结构捕获）**：`Qwen3-8B TP4` 峰值卡数 `4→1`（**`-75%`**），同负载详细捕获卡时降 **`-35.7%`**（`605.4→389.5 card-s`），参考捕获卡时降 **`-41.2%`**（`321.5→189.1 card-s`），两项非法单卡真机参考请求 100% 诚实拒止，3/3 盲测 `W1/W2/W3` 对 4 卡 3× 真机中位误差全 **`< 4.7%`（`3.69% / 3.26% / 4.66%`）**；
+- **历史事实透明披露与洁净度**：138/138 `execution.json` 与环境变量 100% 核对一致，真实累计 **`29,608.96 card-s`**（超 28,800 上限 `+808.96` / `+2.81%`，因早期实时脚本漏乘多卡系数，发现后即停），`53/54` `verify autonomous` 通过（`0` 封印失配、`54/54 separate`，仅 `PD W2 rep-1` 含 1 次 `alloc_extend_kernel` JIT 加载按停机原则原样留档）；4 个历史受保护目录（56,505 文件）0 变更。
+
+**结论与交接：** 按 `AUTO_ON_PASS` 完成 Phase 13 代码/文档及 Phase 14–28 规划分层显式提交，将 `origin` 切至标准 SSH（`git@github.com:Entwinedime/Prologue.git`）并成功推送全部 11 笔提交至 `origin/physics-modeling-and-modernization`；**触及 Phase 13 收官停止屏障**，全部短命 Worker 已清理，向用户完整汇报 Phase 10–13 成果并等待确认启动 Phase 14。
