@@ -362,3 +362,15 @@
 - **R2 双审仲裁一致 `PASS`（`0 Must Fix`）**：CPU 全门禁（Engine+Probes `6/6`、Ascend Probes `3/3` Release+ASan/UBSan、`clang-format`/`ruff`、`src/` 0 测试文件、三镜像 Py3.12+3.11 `66/66 OK` 且 6/6 新增回归全跑 0 跳过、`.py`/`.so` 100% 一致）全绿。
 
 **结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 完成 Phase 11 两笔本地显式提交（未推送）并在 `data/phase11/freeze-manifest.json` 写死冻结 SHA 与三镜像；立即严格中立启动 **Phase 12（同配置“以小搏大”外推扫描与风险诚实度盲测，冻结轨零代码回调）** 双独立规划。
+
+
+## 2026-12-05 — Phase 12 正式收官（R2 双审一致 PASS，零代码回调，本地提交）并启动 Phase 13 规划
+
+**范围：** Phase 12 同配置“以小搏大”外推扫描与风险诚实度盲测（冻结轨，零源码/镜像/库改动；[phase12/plan.md](phase12/plan.md) → `p12-impl-r1` → [review-r1.md](phase12/reviews/review-r1.md) 3 项 `0 card-s` 报告与 Stage 4 台账勘误 → `p12-impl-r2` → [review-r2.md](phase12/reviews/review-r2.md) 全票 `PASS`；详见 [phase12/report.md](phase12/report.md)）。
+
+**验证：**
+- **冻结与先封后解完好**：`git diff cd50eb7 -- src/ tests/ docker/ docs/design/ AGENTS.md .agents/` 为 `0` 字节；48 份密码学封印（最晚 `00:52:11Z`）严格早于首次采集（`00:52:29Z`）与首次验真（`00:57:16Z`）；`132/132` `verify autonomous --sealed-prediction` 全过；跨镜像锚点最大核心差异 `0.484%`；
+- **主线 A（20 个单配置盲测留出场景）**：`17/20`（`85%`，含锚点 `18/21`）全核心指标 `< 6%`（`E_max` 中位 `4.15%`）；合成与 Azure-32/128 KV 驱逐拐点 TPS 跌幅吻合 `< 0.8 pp`；并发 `r4→r16` `1.90%`、Chunk `0..1024` 全 `<= 5.55%`、Decode `512` `4.69%`、Prefix-r8 `1.96%`；全部 `3/20 >= 6%` 均为极端二次 Prompt 阶梯（`6k -6.41%`、`8k -6.17%`、`12k -7.90%` @ `8.90×`）；
+- **主线 B（外推风险诚实度）**：`strict`（1/20）与 `r2`（6/20）**100% `< 6%`**，`Q4 False-Safety = 0/20`（全部 `>= 6%` 样本均被 `ExtrapolationLedger` 诚实标出 `ratio >= 2.99×`），3 项拒止探针 100% 诚实 fail-fast；实耗 `12,017.7 / 28,800 card-s`（`41.7%`）；R2 双审全票 `PASS`（`0 Must Fix, 0 Suggestions`）。
+
+**结论与交接：** 按 `AUTO_LOCAL_COMMIT_ON_PASS` 本地显式提交 Phase 12 文档与双审记录（未推送）；立即严格中立启动 **Phase 13（跨模型、跨并行拓扑选型排序与三档共享降本盲测）** 双独立规划（收官后触及用户设定的停止屏障）。
