@@ -17,6 +17,15 @@ if TYPE_CHECKING:
     from prologue.integrations.frameworks.sglang.shared.disaggregated_calls import PdPeerBindings
 
 
+def vocab_shard_position(module: Any) -> str:
+    shard = module.shard_indices
+    if shard.org_vocab_start_index == 0:
+        return "first"
+    if shard.org_vocab_end_index >= module.org_vocab_size:
+        return "last"
+    return "middle"
+
+
 class LayerCommunication:
     def __init__(self, native: Any) -> None:
         self.native = native
@@ -44,17 +53,25 @@ class LayerCommunication:
 
     @staticmethod
     def observe_hidden(
-        owner: "NativeModelObservation", rows: ShapeRule, original: Callable[..., Any],
-        hidden_states: "torch.Tensor", *args: Any, **kwargs: Any,
+        owner: "NativeModelObservation",
+        rows: ShapeRule,
+        original: Callable[..., Any],
+        hidden_states: "torch.Tensor",
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         if owner.active and owner.selected:
             import torch
+
             get_attn_tp_context = resolve(SYMBOLS.get_attn_tp_context)
 
             # The ordinary layer ABI owns a flat token axis and a fixed hidden width on this shard.
             with owner.tensors.metadata():
-                if isinstance(hidden_states,
-                    torch.Tensor) and hidden_states.ndim == 2 and not get_attn_tp_context().input_scattered:
+                if (
+                    isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.ndim == 2
+                    and not get_attn_tp_context().input_scattered
+                ):
                     owner.tensors.declare_shape(hidden_states, [rows, hidden_states.shape[1]])
         return original(hidden_states, *args, **kwargs)
 
@@ -64,8 +81,10 @@ class LayerCommunication:
         functions = {}
 
         for name in (
-            "_communicate_simple_fn", "_communicate_with_all_reduce_and_layer_norm_fn",
-            "_communicate_summable_tensor_pair_fn", "qkv_latent_func",
+            "_communicate_simple_fn",
+            "_communicate_with_all_reduce_and_layer_norm_fn",
+            "_communicate_summable_tensor_pair_fn",
+            "qkv_latent_func",
         ):
             function = getattr(native, name)
             modes = {}
@@ -75,20 +94,31 @@ class LayerCommunication:
                 modes = {parameter: mode.name for parameter, mode in bound.arguments.items()}
                 function = function.func
 
-            functions[name] = None if function is None else {
-                "implementation": f"{function.__module__}.{function.__qualname__}", "bound_modes": modes,
-            }
+            functions[name] = (
+                None
+                if function is None
+                else {
+                    "implementation": f"{function.__module__}.{function.__qualname__}",
+                    "bound_modes": modes,
+                }
+            )
 
         # Compare initialized policies, not rank placement or the communicator's mutable cache.
         return {
             "implementation": f"{type(native).__module__}.{type(native).__qualname__}",
             "modes": {name: mode.name for name, mode in vars(native.layer_scatter_modes).items()},
             "group_sizes": {mode.name: size for mode, size in context.process_group_sizes.items()},
-            "sizes": {name: getattr(context, name)
-                for name in ("attn_tp_size", "attn_dp_size", "attn_cp_size", "tp_size")},
-            "flags": {name: getattr(native, name) for name in (
-                "allow_reduce_scatter", "is_last_layer", "force_layernorm_before_dp_gather",
-            )},
+            "sizes": {
+                name: getattr(context, name) for name in ("attn_tp_size", "attn_dp_size", "attn_cp_size", "tp_size")
+            },
+            "flags": {
+                name: getattr(native, name)
+                for name in (
+                    "allow_reduce_scatter",
+                    "is_last_layer",
+                    "force_layernorm_before_dp_gather",
+                )
+            },
             "functions": functions,
         }
 
@@ -97,6 +127,7 @@ class ModuleStructure:
     @classmethod
     def read(cls, module: Any, layers: dict[int, int], storages: dict[int, int]) -> Any:
         import torch
+
         PPMissingLayer = resolve(SYMBOLS.pp_missing_layer)
 
         if isinstance(module, PPMissingLayer):
@@ -151,6 +182,12 @@ class ModuleStructure:
                     fields[name] = str(value)
                 case str() | int() | float() | bool() | None:
                     fields[name] = value
+                case _ if field == "shard_indices":
+                    fields[name] = (
+                        vocab_shard_position(module),
+                        value.num_org_elements,
+                        value.num_added_elements,
+                    )
                 case _ if field in {"quant_method", "dispatcher"}:
                     fields[name] = f"{type(value).__module__}.{type(value).__qualname__}"
 
@@ -162,7 +199,8 @@ class ModuleStructure:
 
     @staticmethod
     def _module_tensors(
-        module: Any, storages: dict[int, int],
+        module: Any,
+        storages: dict[int, int],
     ) -> list[tuple[str, tuple[int, ...], tuple[int, ...], int, str, str, int]]:
         tensors = []
         for name, value in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
@@ -196,9 +234,12 @@ class NativeWorkerLayout:
         layers = [m.layer_id for m in self.model.modules() if isinstance(m, RadixAttention)]
         self.parallel = {
             "rank": rank_offset + runner.pp_rank * runner.tp_size + runner.tp_rank,
-            "tp_rank": runner.tp_rank, "pp_rank": runner.pp_rank,
-            "logical_tp": runner.tp_size, "logical_pp": runner.pp_size,
-            "logical_ep": topology.moe_ep_size, "ep_rank": topology.moe_ep_rank,
+            "tp_rank": runner.tp_rank,
+            "pp_rank": runner.pp_rank,
+            "logical_tp": runner.tp_size,
+            "logical_pp": runner.pp_size,
+            "logical_ep": topology.moe_ep_size,
+            "ep_rank": topology.moe_ep_rank,
             "layer_range": [min(layers), max(layers) + 1],
         }
         args = runner.server_args
@@ -217,29 +258,42 @@ class NativeWorkerLayout:
         allocator_type, cache_type = type(allocator), type(pools.tree_cache)
         self.implementation.update(
             allocator=f"{allocator_type.__module__}.{allocator_type.__qualname__}",
-            cache={"type": f"{cache_type.__module__}.{cache_type.__qualname__}",
-                   "disabled": pools.disable_radix_cache, "eviction_policy": server_args.radix_eviction_policy.lower()},
+            cache={
+                "type": f"{cache_type.__module__}.{cache_type.__qualname__}",
+                "disabled": pools.disable_radix_cache,
+                "eviction_policy": server_args.radix_eviction_policy.lower(),
+            },
         )
         self.kv_layout = MhaKvLayout.from_pool(allocator.get_kvcache())
 
     def roles(
-        self, sites: Collection[str], expert_layers: list[JsonObject], conditions: Sequence[str],
+        self,
+        sites: Collection[str],
+        expert_layers: list[JsonObject],
+        conditions: Sequence[str],
     ) -> "WorkerRolePlan":
         facts = {
-            "parallel": self.parallel, "groups": self.groups.document(self.rank_offset),
-            "kv_layout": self.kv_layout.document(), "expert_layers": expert_layers,
+            "parallel": self.parallel,
+            "groups": self.groups.document(self.rank_offset),
+            "kv_layout": self.kv_layout.document(),
+            "expert_layers": expert_layers,
             "modules": [path for path, _ in self.model.named_modules() if path in sites],
         }
         return WorkerRolePlan(self.model, facts, conditions)
 
     def environment(self, scheduler: Any, roles: dict[str, JsonObject], runtime: JsonObject) -> JsonObject:
         self.implementation["scheduling"] = {
-            "chunked_prefill": scheduler.chunked_prefill_size is not None, "mixed_batches": scheduler.is_mixed_chunk,
+            "chunked_prefill": scheduler.chunked_prefill_size is not None,
+            "mixed_batches": scheduler.is_mixed_chunk,
         }
         role = roles[str(self.parallel["rank"])]
         return {
-            "framework": "sglang", **runtime, "parallel": self.parallel, "implementation": self.implementation,
-            "kv_layout": self.kv_layout.document(), "worker_roles": roles,
+            "framework": "sglang",
+            **runtime,
+            "parallel": self.parallel,
+            "implementation": self.implementation,
+            "kv_layout": self.kv_layout.document(),
+            "worker_roles": roles,
             **{key: role[key] for key in ("expert_layers", "kv_peers") if key in role},
         }
 
@@ -247,6 +301,7 @@ class NativeWorkerLayout:
 class WorkerRolePlan:
     def __init__(self, model: Any, facts: dict[str, Any], observation_conditions: Sequence[str]) -> None:
         import torch.distributed as distributed
+
         get_world_group = resolve(SYMBOLS.get_world_group)
 
         parallel = facts["parallel"]
@@ -280,8 +335,11 @@ class WorkerRolePlan:
     def observed_ranks(workers: Sequence[JsonObject], bindings: Mapping[str, JsonObject]) -> list[int]:
         selected = {worker["representative"] for worker in bindings.values()}
         for representative in sorted(selected):
-            group = {worker["parallel"]["rank"]: set(worker["observation_conditions"]) for worker in workers
-                     if bindings[str(worker["parallel"]["rank"])]["representative"] == representative}
+            group = {
+                worker["parallel"]["rank"]: set(worker["observation_conditions"])
+                for worker in workers
+                if bindings[str(worker["parallel"]["rank"])]["representative"] == representative
+            }
             missing = set().union(*group.values()) - group[representative]
             while missing:
                 rank = min(group, key=lambda rank: (-len(group[rank] & missing), rank))

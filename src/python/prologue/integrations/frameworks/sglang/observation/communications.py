@@ -39,7 +39,8 @@ class CollectiveOperand:
         operation = {"dimension": self.gather_dim} if self.gather_dim is not None else {"reduction": "sum"}
         return {
             "backend": ASCEND.collective_backend,
-            "input_layout": "contiguous", **operation,
+            "input_layout": "contiguous",
+            **operation,
         }
 
 
@@ -68,8 +69,10 @@ class DeviceCollectiveCuts:
         self.record_auxiliary = record_auxiliary
         self._observe_all_reduce = observe_all_reduce
         self.enclosing = ContextVar("native_communication", default=False)
+        self.in_expert_exchange = ContextVar("native_expert_exchange", default=False)
         self._single_thread = single_thread
         self._enclosing = False
+        self._in_expert_exchange = False
 
     def _guard_enclosing(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if self._single_thread:
@@ -85,12 +88,32 @@ class DeviceCollectiveCuts:
         finally:
             self.enclosing.reset(token)
 
+    def _guard_expert_exchange(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._single_thread:
+            self._in_expert_exchange = True
+            try:
+                return call(*args, **kwargs)
+            finally:
+                self._in_expert_exchange = False
+
+        token = self.in_expert_exchange.set(True)
+        try:
+            return call(*args, **kwargs)
+        finally:
+            self.in_expert_exchange.reset(token)
+
     def invoke_all_reduce(
-        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any,
+        self,
+        signature: inspect.Signature,
+        original: Callable[..., Any],
+        group: Any,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         scopes = self.scopes
         if (
-            not scopes.enabled or group.world_size == 1
+            not scopes.enabled
+            or group.world_size == 1
             or (self._enclosing if self._single_thread else self.enclosing.get())
         ):
             return original(group, *args, **kwargs)
@@ -118,10 +141,16 @@ class DeviceCollectiveCuts:
         return self.exchange(original, exchange, enter_ns, group, *args, **kwargs)
 
     def invoke(
-        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, *args: Any, **kwargs: Any,
+        self,
+        signature: inspect.Signature,
+        original: Callable[..., Any],
+        group: Any,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         if (
-            not self.scopes.enabled or group.world_size == 1
+            not self.scopes.enabled
+            or group.world_size == 1
             or (self._enclosing if self._single_thread else self.enclosing.get())
         ):
             return original(group, *args, **kwargs)
@@ -131,7 +160,11 @@ class DeviceCollectiveCuts:
         return self.exchange(original, exchange, enter_ns, group, *args, **kwargs)
 
     def group_operands(
-        self, signature: inspect.Signature, original: Callable[..., Any], group: Any, args: tuple[Any, ...],
+        self,
+        signature: inspect.Signature,
+        original: Callable[..., Any],
+        group: Any,
+        args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> CollectiveExchange | None:
         bound = signature.bind(group, *args, **kwargs)
@@ -156,8 +189,10 @@ class DeviceCollectiveCuts:
             source, target = arguments["input"], arguments["output"]
             rows = None
             if original.__name__ == "all_to_all_single":
-                rows = {"send": [source.shape[0] // group.world_size] * group.world_size,
-                        "receive": [target.shape[0] // group.world_size] * group.world_size}
+                rows = {
+                    "send": [source.shape[0] // group.world_size] * group.world_size,
+                    "receive": [target.shape[0] // group.world_size] * group.world_size,
+                }
             operand = CollectiveOperand(group, source, output=target, peer_rows=rows)
 
         return role, group.device_group, root_rank, operand
@@ -167,27 +202,33 @@ class DeviceCollectiveCuts:
             return original(*args, **kwargs)
 
         enter_ns = clock_gettime_ns(CLOCK_MONOTONIC_RAW) if self.record_auxiliary is not None else None
-        exchange = self.distributed_operands(signature, original, args, kwargs)
-        return self.exchange(original, exchange, enter_ns, *args, **kwargs)
+        exchange, wait_work = self.distributed_operands(signature, original, args, kwargs)
+        return self.exchange(original, exchange, enter_ns, *args, wait_work=wait_work, **kwargs)
 
     def distributed_operands(
-        self, signature: inspect.Signature, original: Callable[..., Any], args: tuple[Any, ...],
+        self,
+        signature: inspect.Signature,
+        original: Callable[..., Any],
+        args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> CollectiveExchange | None:
+    ) -> tuple[CollectiveExchange | None, bool]:
         arguments = signature.bind(*args, **kwargs)
         arguments.apply_defaults()
         tensors = tensor_ports(arguments.arguments, "arguments", self.proxy_type)
         if not any(tensor.device.type == self.device_type for _, tensor in tensors):
-            return None
+            return None, False
 
-        if arguments.arguments["async_op"]:
-            raise ValueError("asynchronous native collectives need an explicit work-completion boundary")
+        wait_work = bool(arguments.arguments["async_op"])
+        if wait_work:
+            in_expert = self._in_expert_exchange if self._single_thread else self.in_expert_exchange.get()
+            if not (in_expert and original.__name__ == "all_to_all_single"):
+                raise ValueError("asynchronous native collectives need an explicit work-completion boundary")
 
         group = arguments.arguments["group"]
         if group is None:
             group = distributed.group.WORLD
         if distributed.get_world_size(group) == 1:
-            return None
+            return None, False
 
         root_rank = arguments.arguments.get("src")
         if arguments.arguments.get("group_src") is not None:
@@ -212,10 +253,15 @@ class DeviceCollectiveCuts:
             case "all_reduce":
                 operand = CollectiveOperand(None, arguments.arguments["tensor"])
 
-        return "communication", group, root_rank, operand
+        return ("communication", group, root_rank, operand), wait_work
 
     def exchange(
-        self, original: Callable[..., Any], exchange: CollectiveExchange | None, entered: int | None, *args: Any,
+        self,
+        original: Callable[..., Any],
+        exchange: CollectiveExchange | None,
+        entered: int | None,
+        *args: Any,
+        wait_work: bool = False,
         **kwargs: Any,
     ) -> Any:
         if exchange is None:
@@ -224,7 +270,15 @@ class DeviceCollectiveCuts:
             return original(*args, **kwargs)
 
         # Public group methods may call each other; record one scope for each native exchange.
-        run = partial(original, *args, **kwargs)
+        if wait_work:
+
+            def run() -> Any:
+                work = original(*args, **kwargs)
+                work.wait()
+                return work
+        else:
+            run = partial(original, *args, **kwargs)
+
         if entered is None:
             return self._guard_enclosing(self.scopes.observe_exchange, original, *exchange, run)
         return self._guard_enclosing(self.scopes.observe_exchange, original, *exchange, run, entered=entered)
@@ -251,15 +305,22 @@ class DeviceCollectiveCuts:
             handler = self.invoke_all_reduce if name == "all_reduce" else self.invoke
             HookTable.around(target, partial(handler, sig))
 
-        for name in ("all_gather_into_tensor", "reduce_scatter_tensor", "all_to_all_single",
-                     "all_gather", "all_reduce", "broadcast"):
+        for name in (
+            "all_gather_into_tensor",
+            "reduce_scatter_tensor",
+            "all_to_all_single",
+            "all_gather",
+            "all_reduce",
+            "broadcast",
+        ):
             target = f"torch.distributed.{name}"
             HookTable.around(target, partial(self.distributed, inspect.signature(getattr(distributed, name))))
 
         if expert_exchange is not None:
+            guarded = partial(self._guard_expert_exchange, expert_exchange)
             for name in ("dispatch", "combine"):
                 target = f"{SYMBOLS.deep_ep_dispatcher}.{name}"
-                HookTable.around(target, expert_exchange)
+                HookTable.around(target, guarded)
 
 
 class NativeCommunications:
@@ -285,7 +346,10 @@ class NativeCommunications:
 
     @contextmanager
     def local_exchange(
-        self, operation: str, source: "torch.Tensor", outputs: Sequence["torch.Tensor"],
+        self,
+        operation: str,
+        source: "torch.Tensor",
+        outputs: Sequence["torch.Tensor"],
     ) -> Iterator[None]:
         owner = self.observation
         scope = owner.capture.current.get()
@@ -300,17 +364,27 @@ class NativeCommunications:
         end = runtime.point(scope, "exchange_end")
 
         with owner.tensors.metadata():
-            owner.capture.scopes[scope].setdefault("local_exchanges", []).append({
-                "operation": operation, "begin": begin, "end": end, "bytes": source.numel() * source.element_size(),
-                "dtype": str(source.dtype),
-            })
+            owner.capture.scopes[scope].setdefault("local_exchanges", []).append(
+                {
+                    "operation": operation,
+                    "begin": begin,
+                    "end": end,
+                    "bytes": source.numel() * source.element_size(),
+                    "dtype": str(source.dtype),
+                }
+            )
 
             for tensor in outputs:
                 owner.tensors.written(tensor)
 
     def observe_exchange(
-        self, original: Callable[..., Any], role: str, group: distributed.ProcessGroup, root_rank: int | None,
-        operand: CollectiveOperand | None, run: Callable[[], Any],
+        self,
+        original: Callable[..., Any],
+        role: str,
+        group: distributed.ProcessGroup,
+        root_rank: int | None,
+        operand: CollectiveOperand | None,
+        run: Callable[[], Any],
     ) -> Any:
         self.observation.close_pre_collective_leaf()
         if operand is None:
@@ -370,7 +444,10 @@ class NativeCommunications:
             return result
 
     def buffer_exchange(
-        self, original: Callable[..., Any], group: distributed.ProcessGroup, operand: CollectiveOperand,
+        self,
+        original: Callable[..., Any],
+        group: distributed.ProcessGroup,
+        operand: CollectiveOperand,
         run: Callable[[], Any],
     ) -> Any:
         owner = self.observation
@@ -397,10 +474,23 @@ class NativeCommunications:
 
     @staticmethod
     def buffer_shapes(
-        parent: JsonObject, operation: str, operand: CollectiveOperand, peers: int,
+        parent: JsonObject,
+        operation: str,
+        operand: CollectiveOperand,
+        peers: int,
     ) -> tuple[list[ShapeRule], list[ShapeRule]] | None:
         source, target = list(operand.tensor.shape), list(operand.output.shape)
         if operand.peer_rows is not None:
+            parent_op = parent.get("communication", {}).get("operation")
+            if parent_op in {"dispatch", "combine"}:
+                params = parent["parameters"]
+                local_tokens = params["expert_input_tokens"]
+                received_tokens = params["expert_received_tokens"]
+                routed, received = (source, target) if parent_op == "dispatch" else (target, source)
+                if local_tokens > 0 and routed[0] % local_tokens == 0 and received[0] == received_tokens:
+                    top_k = routed[0] // local_tokens
+                    routed[0] = "expert_input_tokens" if top_k == 1 else ["mul", top_k, "expert_input_tokens"]
+                    received[0] = "expert_received_tokens"
             return source, target
         if parent["role"] == "layer":
             # TP scatter and gather exchange the same hidden width across whole or sharded batch rows.
@@ -415,13 +505,18 @@ class NativeCommunications:
             return source, target
 
         # Scheduler metadata and the native expert histogram have a fixed ABI for this domain.
-        if (parent["implementation"] == SYMBOLS.mlp_sync_batch_info_all_gather
-                or parent.get("communication", {}).get("operation") == "dispatch"):
+        if (
+            parent["implementation"] == SYMBOLS.mlp_sync_batch_info_all_gather
+            or parent.get("communication", {}).get("operation") == "dispatch"
+        ):
             return source, target
         return None
 
     def reduce(
-        self, original: Callable[..., Any], group: distributed.ProcessGroup, operand: CollectiveOperand,
+        self,
+        original: Callable[..., Any],
+        group: distributed.ProcessGroup,
+        operand: CollectiveOperand,
         run: Callable[[], Any],
     ) -> Any:
         tensors = self.observation.tensors
@@ -452,7 +547,10 @@ class NativeCommunications:
 
     @staticmethod
     def bind_reduction(
-        call: CapturedCall, parameters: dict[str, int], source: JsonObject, implementation: JsonObject | None,
+        call: CapturedCall,
+        parameters: dict[str, int],
+        source: JsonObject,
+        implementation: JsonObject | None,
         parent_shape: list[ShapeRule],
     ) -> None:
         call.record["parameters"] = parameters
@@ -462,7 +560,12 @@ class NativeCommunications:
         call.port("input.layout", "input", {**source, "shape_rule": list(parameters)}, use="metadata")
 
     def row_projection(
-        self, original: Callable[..., Any], layer: Any, input_: "torch.Tensor", *args: Any, **kwargs: Any,
+        self,
+        original: Callable[..., Any],
+        layer: Any,
+        input_: "torch.Tensor",
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         if not self.enabled or layer.tp_size == 1:
             return original(layer, input_, *args, **kwargs)
@@ -508,8 +611,13 @@ class NativeCommunications:
 
     @contextmanager
     def exchange(
-        self, original: Callable[..., Any], group: distributed.ProcessGroup, *, root_rank: int | None = None,
-        role: str = "communication", parameters: dict[str, int] | None = None,
+        self,
+        original: Callable[..., Any],
+        group: distributed.ProcessGroup,
+        *,
+        root_rank: int | None = None,
+        role: str = "communication",
+        parameters: dict[str, int] | None = None,
         arguments: dict[str, ShapeRule] | None = None,
     ) -> Iterator[CapturedCall]:
         owner = self.observation
@@ -531,9 +639,12 @@ class NativeCommunications:
         with owner.call(role, original, parameters=parameters, arguments=arguments, work=work, device=True) as call:
             call.record["bindings"]["collective_group"] = group_role
             call.record["communication"] = {
-                "channel": channel, "operation": original.__name__, "members": members,
+                "channel": channel,
+                "operation": original.__name__,
+                "members": members,
                 "required": members if root_rank is None else [offset + root_rank],
-                "rank": offset + distributed.get_rank(), "order": order,
+                "rank": offset + distributed.get_rank(),
+                "order": order,
             }
             yield call
 
@@ -570,7 +681,8 @@ class NativeCommunications:
 
             exchange = call.record["communication"]
             exchange["required"] = [
-                rank for rank, send, receive in zip(exchange["members"], sent, received, strict=True)
+                rank
+                for rank, send, receive in zip(exchange["members"], sent, received, strict=True)
                 if rank == exchange["rank"] or send or receive
             ]
             parameter = ScopeParameters(owner.capture.scopes).resolve("expert_received_tokens", call.identity)

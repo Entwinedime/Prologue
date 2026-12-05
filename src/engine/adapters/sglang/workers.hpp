@@ -29,7 +29,7 @@ public:
     std::map<std::string, StateBindings> state_inputs(const InvocationBindings & bindings, const ActionRuntimeInputs & work) const;
 
 private:
-    void bind_worker(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work) const;
+    void bind_worker(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work, const PeerRows * inherited_rows = nullptr) const;
     const TemplateLibrary & library_;
     WorkerPlacement placement_;
     std::map<std::string, std::map<std::string, StateBindings>> states_;

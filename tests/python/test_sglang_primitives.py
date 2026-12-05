@@ -1105,6 +1105,202 @@ def bind_communication(facts: JsonObject, name: str, operation: str, feature: st
     ]
 
 
+class MultiTopologyObservationTests(TestCase):
+    @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
+    def test_vocab_shard_position_and_module_structure_distinguish_tp4_roles(self) -> None:
+        from prologue.integrations.frameworks.sglang.observation.worker_layout import (
+            LayerCommunication,
+            ModuleStructure,
+            vocab_shard_position,
+        )
+
+        class FakeShard:
+            def __init__(self, start: int, end: int, added: int = 0) -> None:
+                self.org_vocab_start_index = start
+                self.org_vocab_end_index = end
+                self.num_org_elements = end - start
+                self.num_added_elements = added
+
+        class FakeEmbedding:
+            def __init__(self, start: int, end: int, org_size: int) -> None:
+                self.org_vocab_size = org_size
+                self.shard_indices = FakeShard(start, end)
+
+        ranks = [
+            FakeEmbedding(0, 32, 128),
+            FakeEmbedding(32, 64, 128),
+            FakeEmbedding(64, 96, 128),
+            FakeEmbedding(96, 128, 128),
+        ]
+        self.assertEqual([vocab_shard_position(m) for m in ranks], ["first", "middle", "middle", "last"])
+
+        with patch.object(LayerCommunication, "read", return_value=None):
+            fields = [ModuleStructure._module_fields(m, {}) for m in ranks]
+        self.assertEqual(fields[1], fields[2])
+        self.assertNotEqual(fields[0], fields[1])
+        self.assertNotEqual(fields[1], fields[3])
+        self.assertEqual(fields[3]["shard_indices"], ("last", 32, 0))
+
+    @skipUnless(find_spec("torch"), "requires the SGLang worker's PyTorch")
+    def test_device_collective_cuts_async_alltoall_allowed_only_in_expert_exchange(self) -> None:
+        import inspect
+
+        import torch
+        from prologue.integrations.frameworks.sglang.observation.communications import DeviceCollectiveCuts
+
+        class FakeWork:
+            def __init__(self) -> None:
+                self.waited = 0
+
+            def wait(self) -> bool:
+                self.waited += 1
+                return True
+
+        events: list[str] = []
+
+        class FakeScopes:
+            enabled = True
+
+            def observe_exchange(
+                self, original: object, role: str, group: object, root: object, operand: object, run: object
+            ) -> object:
+                events.append("enter")
+                result = run()
+                events.append("exit")
+                return result
+
+        def all_to_all_single(
+            output: object,
+            input: object,
+            output_split_sizes: list[int] | None = None,
+            input_split_sizes: list[int] | None = None,
+            group: object = None,
+            async_op: bool = False,
+        ) -> FakeWork:
+            events.append("submit")
+            return FakeWork()
+
+        cuts = DeviceCollectiveCuts(FakeScopes(), single_thread=True)
+        cuts.device_type = "cpu"
+        cuts.proxy_type = tuple
+        sig = inspect.signature(all_to_all_single)
+        out_t, in_t = torch.zeros((8, 16)), torch.zeros((8, 16))
+        group = object()
+
+        with (
+            patch("torch.distributed.get_world_size", return_value=2),
+            self.assertRaisesRegex(ValueError, "work-completion boundary"),
+        ):
+            cuts.distributed(sig, all_to_all_single, out_t, in_t, [4, 4], [4, 4], group, True)
+
+        with patch("torch.distributed.get_world_size", return_value=2):
+            work = cuts._guard_expert_exchange(
+                cuts.distributed, sig, all_to_all_single, out_t, in_t, [4, 4], [4, 4], group, True
+            )
+        self.assertEqual(work.waited, 1)
+        self.assertEqual(events, ["enter", "submit", "exit"])
+
+        from prologue.integrations.frameworks.sglang.observation.communications import (
+            CollectiveOperand,
+            NativeCommunications,
+        )
+
+        dispatch_parent = {
+            "communication": {"operation": "dispatch"},
+            "parameters": {"expert_input_tokens": 32, "expert_received_tokens": 192},
+        }
+        combine_parent = {
+            "communication": {"operation": "combine"},
+            "parameters": {"expert_input_tokens": 32, "expert_received_tokens": 192},
+        }
+        d_op = CollectiveOperand(
+            None,
+            torch.zeros((128, 2048)),
+            output=torch.zeros((192, 2048)),
+            peer_rows={"send": [64, 64], "receive": [128, 64]},
+        )
+        c_op = CollectiveOperand(
+            None,
+            torch.zeros((192, 2048)),
+            output=torch.zeros((128, 2048)),
+            peer_rows={"send": [128, 64], "receive": [64, 64]},
+        )
+        self.assertEqual(
+            NativeCommunications.buffer_shapes(dispatch_parent, "all_to_all_single", d_op, 2),
+            ([["mul", 4, "expert_input_tokens"], 2048], ["expert_received_tokens", 2048]),
+        )
+        self.assertEqual(
+            NativeCommunications.buffer_shapes(combine_parent, "all_to_all_single", c_op, 2),
+            (["expert_received_tokens", 2048], [["mul", 4, "expert_input_tokens"], 2048]),
+        )
+
+    def test_host_calls_pair_stateless_queries_across_queue_drift(self) -> None:
+        from prologue.integrations.frameworks.sglang.acquisition.host_calls import NativeHostCalls
+
+        read = {"kind": "state_slots", "field": "metadata", "operation": "available"}
+        det_scopes = [
+            {"id": 0, "parent": None, "role": "root", "site": "root", "implementation": "root", "work": {}},
+            {
+                "id": 1,
+                "parent": 0,
+                "role": "query",
+                "site": "ReqToMetadataIdxAllocator.available_size",
+                "implementation": "alloc.available_size",
+                "work": {"context": {"bootstrap": [{"id": "a"}, {"id": "b"}], "query": "resource", "read": read}},
+                "parameters": {},
+            },
+        ]
+        host_scopes = [
+            {"id": 0, "parent": None, "role": "root", "site": "root", "implementation": "root", "work": {}},
+            {
+                "id": 1,
+                "parent": 0,
+                "role": "query",
+                "site": "ReqToMetadataIdxAllocator.available_size",
+                "implementation": "alloc.available_size",
+                "work": {"context": {"bootstrap": [{"id": "a"}], "query": "resource", "read": read}},
+            },
+        ]
+        source = NativeHostCalls(det_scopes)
+        observed = NativeHostCalls(host_scopes)
+        exact, _ = source.exact_pairs(observed)
+        self.assertEqual(exact, {})
+
+        local = source.local_pairs(observed, exact)
+        self.assertEqual(local, {1: 1})
+
+        graph_scope = {"bindings": {"source_scopes": [1]}, "slot_accesses": [], "kv_accesses": []}
+        features = {"axes": {}, "phase": ""}
+        self.assertEqual(source.local_features(graph_scope, features, observed, local), features)
+
+    def test_composite_communication_parent_demotes_local_stream_spans_to_device(self) -> None:
+        from prologue.integrations.platforms.ascend.analysis.spans import ObservedSpans, ResourceSlot, SpanDraft
+
+        builder = ObservedSpans.__new__(ObservedSpans)
+        builder.raw = {
+            "scopes": [
+                {"parent": None},
+                {"parent": 0, "communication": {"operation": "dispatch"}},
+                {"parent": 1, "communication": {"operation": "all_to_all_single"}},
+            ]
+        }
+        builder.payload = []
+        builder.resources = [ResourceSlot("stream", 0, "execution", "stream/0", True)]
+        builder.spans = [
+            SpanDraft(1, 0, 10, 20, "communication"),
+            SpanDraft(1, 0, 30, 40, "communication"),
+            SpanDraft(2, 0, 20, 30, "collective"),
+        ]
+        builder.waited_work = {}
+        builder.peer_services = {}
+        builder.collectives = {2: (0, 20, 30, None)}
+        builder.collective_notifications = {}
+        builder.device = {1: 0, 2: 2}
+        builder.collective_spans()
+
+        self.assertEqual([span.kind for span in builder.spans], ["device", "device", "collective"])
+
+
 @skipUnless(os.environ.get("PROLOGUE_BINARY"), "requires the Prologue Release binary")
 class EngineRoundtripTests(TestCase):
     def test_fa3_projection_preserves_attention_across_a_metadata_fence(self) -> None:

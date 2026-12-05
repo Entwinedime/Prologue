@@ -58,8 +58,15 @@ class NativeHostCalls:
 
         elif role == "segment":
             detail = [work["continuation"], scope["bindings"]["condition"]]
-        elif role in {"invocation", "query", "host_read", "batch_transform",
-                      "cache_match", "cache_insert", "kv_reservation"}:
+        elif role in {
+            "invocation",
+            "query",
+            "host_read",
+            "batch_transform",
+            "cache_match",
+            "cache_insert",
+            "kv_reservation",
+        }:
             detail = work.get("context")
         elif role == "metadata_collective":
             detail = [scope["parameters"], scope["bindings"]["condition"], work["context"].get("poll_requests")]
@@ -68,8 +75,12 @@ class NativeHostCalls:
         elif role in {"transfer_send_wait", "transfer_receive_wait", "signal_wait"}:
             context = work["context"]
             producer = context["producer"]
-            detail = [context["device_wait"], context.get("wait_stream"),
-                      producer.get("record_stream"), producer["message"]]
+            detail = [
+                context["device_wait"],
+                context.get("wait_stream"),
+                producer.get("record_stream"),
+                producer["message"],
+            ]
         elif role == "stream_wait":
             detail = work["context"]["streams"]
         elif role == "signal_record":
@@ -80,7 +91,9 @@ class NativeHostCalls:
         return role, scope["implementation"], scope["site"], cost_identity(detail)
 
     def index(
-        self, paths: dict[tuple[int, CallSite | CallIdentity], int], typed: set[CallSite],
+        self,
+        paths: dict[tuple[int, CallSite | CallIdentity], int],
+        typed: set[CallSite],
     ) -> dict[tuple[int, CallIdentity, str | CallIdentity | None, tuple[CallIdentity, ...]], list[int]]:
         routes = {0: 0}
         indexed = defaultdict(list)
@@ -114,8 +127,11 @@ class NativeHostCalls:
         measured = observed.index(paths, typed)
 
         # Polling may change multiplicity. Each physical call can service at most one detailed call.
-        pairs = {left: right for key, source in self.index(paths, typed).items()
-                 for left, right in zip(source, measured.get(key, ()), strict=False)}
+        pairs = {
+            left: right
+            for key, source in self.index(paths, typed).items()
+            for left, right in zip(source, measured.get(key, ()), strict=False)
+        }
         return pairs, len(self.calls) - 1 - len(pairs)
 
     def local_pairs(self, observed: "NativeHostCalls", exact: dict[int, int]) -> dict[int, int]:
@@ -159,8 +175,22 @@ class NativeHostCalls:
 
                 boundary = scope["work"]["continuation"]
                 physical = geometry if geometry is not None else cost_identity(parameters)
-                operands = (boundary["owner"], boundary["entry"], boundary["exit"],
-                            cost_identity(scope["bindings"]["condition"]), physical)
+                operands = (
+                    boundary["owner"],
+                    boundary["entry"],
+                    boundary["exit"],
+                    cost_identity(scope["bindings"]["condition"]),
+                    physical,
+                )
+            elif call[0] == "query":
+                context = scope["work"].get("context")
+                if not isinstance(context, dict) or "query" not in context or "read" not in context:
+                    continue
+                operands = (
+                    context["query"],
+                    cost_identity(context["read"]),
+                    cost_identity(scope.get("parameters") or {}),
+                )
             else:
                 continue
 
@@ -174,16 +204,22 @@ class NativeHostCalls:
         parent = self.scopes[scope["parent"]]
         work = parent["work"]
         members = work.get("members")
-        if (self.batch_of[scope["id"]] is None and parent["role"] == "invocation" and "phase" in work and members
-                and all({"new_tokens", "phase"} <= member.keys() for member in members)):
+        if (
+            self.batch_of[scope["id"]] is None
+            and parent["role"] == "invocation"
+            and "phase" in work
+            and members
+            and all({"new_tokens", "phase"} <= member.keys() for member in members)
+        ):
             return self.batch_key(parent)
         return None
 
     def pair_subtree(self, observed: "NativeHostCalls", original: int, timed: int, pairs: dict[int, int]) -> None:
         work = [(original, timed)]
         for source, target in work:
-            if (self.local_call(source) != observed.local_call(target)
-                    or self.child_keys(source, local=True) != observed.child_keys(target, local=True)):
+            if self.local_call(source) != observed.local_call(target) or self.child_keys(
+                source, local=True
+            ) != observed.child_keys(target, local=True):
                 continue
 
             measured = observed.scopes[target]
@@ -193,17 +229,24 @@ class NativeHostCalls:
             work.extend(zip(self.children[source], observed.children[target], strict=True))
 
     def local_features(
-        self, scope: JsonObject, features: JsonObject, observed: "NativeHostCalls", aligned_scopes: dict[int, int],
+        self,
+        scope: JsonObject,
+        features: JsonObject,
+        observed: "NativeHostCalls",
+        aligned_scopes: dict[int, int],
     ) -> JsonObject | None:
         sources = scope["bindings"]["source_scopes"]
         if len(sources) != 1 or sources[0] not in aligned_scopes:
             return None
 
-        source, = sources
+        (source,) = sources
         timed = aligned_scopes[source]
         measured_scope = observed.scopes[timed]
-        slots = {access["members"]: access["requests"] for access in scope["slot_accesses"]
-                 if (access["space"], access["pool"]) == ("slot", "local")}
+        slots = {
+            access["members"]: access["requests"]
+            for access in scope["slot_accesses"]
+            if (access["space"], access["pool"]) == ("slot", "local")
+        }
 
         # Runtime pairing proves timing ownership. Mutable operands also need a native witness on both sides.
         if len(slots) != len(scope["slot_accesses"]) or slots != measured_scope.get("slot_operands", {}):
@@ -211,6 +254,8 @@ class NativeHostCalls:
 
         axes = features["axes"]
         stateful = bool(scope["kv_accesses"])
+        if not axes and not stateful:
+            return features
 
         # The timing trace records both enclosing tensor sizes and explicit local operands.
         parameters = observed.dimensions[timed] | measured_scope.get("parameters", {})
@@ -221,15 +266,20 @@ class NativeHostCalls:
         source_batch = self.batch_of[source]
         target_batch = observed.batch_of[timed]
         if source_batch is None:
-            geometry = (observed.detached_batch(measured_scope)
-                        if measured_scope["role"] in {"segment", "host_read"} else None)
+            geometry = (
+                observed.detached_batch(measured_scope) if measured_scope["role"] in {"segment", "host_read"} else None
+            )
             if stateful or geometry is None:
                 return None
 
             phase, members = geometry
             tokens = sum(count for count, _ in members)
-            measured = {"batch.members": len(members), "batch.query_tokens": tokens,
-                        "parameter.members": len(members), "parameter.input_tokens": tokens}
+            measured = {
+                "batch.members": len(members),
+                "batch.query_tokens": tokens,
+                "parameter.members": len(members),
+                "parameter.input_tokens": tokens,
+            }
             return features if axes and phase == features["phase"] and axes.items() <= measured.items() else None
 
         if target_batch is None or not self.local_batch_axes <= axes.keys():
@@ -313,7 +363,10 @@ class PdNotificationSamples:
 
     @staticmethod
     def sample(
-        operation: str, request: str, completion: tuple[int, int], prerequisites: Sequence[tuple[int, int] | None],
+        operation: str,
+        request: str,
+        completion: tuple[int, int],
+        prerequisites: Sequence[tuple[int, int] | None],
         **identity: object,
     ) -> JsonObject:
         bounds = None
@@ -324,8 +377,13 @@ class PdNotificationSamples:
 
             bounds = low, high
 
-        return {"operation": operation, "request": request, "dependencies": len(prerequisites),
-                "duration_bounds_ns": bounds, **identity}
+        return {
+            "operation": operation,
+            "request": request,
+            "dependencies": len(prerequisites),
+            "duration_bounds_ns": bounds,
+            **identity,
+        }
 
     def intervals(self, rank: int) -> Iterator[JsonObject]:
         for (recipient, request), receipts in self.receipts.items():
@@ -334,8 +392,9 @@ class PdNotificationSamples:
             for publisher, received in receipts.items():
                 sent = self.reservations[recipient, request].get(publisher)
                 prerequisites = () if sent is None else ((sent, sent),)
-                yield self.sample("kv_reservation_received", request, (received, received), prerequisites,
-                                  publisher=publisher)
+                yield self.sample(
+                    "kv_reservation_received", request, (received, received), prerequisites, publisher=publisher
+                )
 
         for (actor, request, state), completion in self.states.items():
             if actor != rank or (state == 2 and (rank, request) not in self.chunks):

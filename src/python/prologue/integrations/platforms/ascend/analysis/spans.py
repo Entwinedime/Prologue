@@ -43,7 +43,11 @@ class SpanDraft:
 
     def document(self) -> dict:
         result = {
-            "scope": self.scope, "resource": self.resource, "begin": self.begin, "end": self.end, "kind": self.kind,
+            "scope": self.scope,
+            "resource": self.resource,
+            "begin": self.begin,
+            "end": self.end,
+            "kind": self.kind,
         }
         if self.copy is not None:
             result.update(copy=self.copy, operand_bytes=self.operand_bytes)
@@ -70,8 +74,15 @@ class ResourceSlot:
                 payload[-1][1] = max(payload[-1][1], end)
             elif begin < end:
                 payload.append([begin, end])
-        return {"kind": self.kind, "rank": self.rank, "role": self.role, "identity": self.identity,
-                "serial": self.serial, "observed": True, "payload": payload}
+        return {
+            "kind": self.kind,
+            "rank": self.rank,
+            "role": self.role,
+            "identity": self.identity,
+            "serial": self.serial,
+            "observed": True,
+            "payload": payload,
+        }
 
 
 class ObservedSpans:
@@ -434,6 +445,14 @@ class ObservedSpans:
             self.collectives[scope] = (resource, begin, end, self.trace.dequeue[correlation])
             if self.evidence and (signals := self.trace.notifications.observed(tasks, self.trace.device_interval)):
                 self.collective_notifications[str(scope)] = signals
+
+        # A composite communication scope delegates peer exchanges to child collectives; its own stream kernels are
+        # local device work.
+        delegated = {self.raw["scopes"][child]["parent"] for child in (*self.collectives, *self.peer_services)}
+        for scope in delegated:
+            if scope is not None and scope not in self.collectives and scope not in self.peer_services:
+                for span in spans.get(scope, ()):
+                    span.kind = "device"
 
         self.device_index = self.span_index("stream")
 

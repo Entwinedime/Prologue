@@ -18,7 +18,7 @@ from prologue.integrations.frameworks.sglang.observation.call_ports import (
     enabled_hook,
     tensor_ports,
 )
-from prologue.integrations.frameworks.sglang.observation.worker_layout import LayerCommunication
+from prologue.integrations.frameworks.sglang.observation.worker_layout import LayerCommunication, vocab_shard_position
 from prologue.integrations.platforms.ascend.spec import ASCEND
 
 if TYPE_CHECKING:
@@ -38,8 +38,18 @@ class ModuleBinding:
 
 class ModelScopes:
     token_arguments = {
-        "input_ids", "positions", "input_embeds", "hidden_states", "residual", "post_residual_addition",
-        "captured_last_layer_outputs", "pp_proxy_tensors", "input_", "q", "k", "v",
+        "input_ids",
+        "positions",
+        "input_embeds",
+        "hidden_states",
+        "residual",
+        "post_residual_addition",
+        "captured_last_layer_outputs",
+        "pp_proxy_tensors",
+        "input_",
+        "q",
+        "k",
+        "v",
     }
     attention_kernels: tuple[tuple[str, primitives.AttentionBackend], ...] = (
         (SYMBOLS.flash_attn_with_kvcache, "fa3"),
@@ -49,9 +59,16 @@ class ModelScopes:
         ("torch_npu.npu_fused_infer_attention_score_v2", "fia"),
     )
     # Pure-async NPU primitive leaves annotate the device stream without splitting host billing scopes.
-    device_only_primitives: frozenset[str] = frozenset({
-        "dense_gemm", "rmsnorm", "add_rmsnorm", "swiglu", "rope", "kv_cache_write",
-    })
+    device_only_primitives: frozenset[str] = frozenset(
+        {
+            "dense_gemm",
+            "rmsnorm",
+            "add_rmsnorm",
+            "swiglu",
+            "rope",
+            "kv_cache_write",
+        }
+    )
 
     @staticmethod
     def install_batch_hooks(observer: NativeModelObservation) -> None:
@@ -73,8 +90,11 @@ class ModelScopes:
 
         selected = {"": "model_body"}
         containers = [name for name, module in modules.items() if isinstance(module, torch.nn.ModuleList)]
-        outer = [name for name in containers
-            if not any(name.startswith(parent + ".") for parent in containers if parent != name)]
+        outer = [
+            name
+            for name in containers
+            if not any(name.startswith(parent + ".") for parent in containers if parent != name)
+        ]
 
         for container in outer:
             for name, layer in modules[container].named_children():
@@ -99,10 +119,14 @@ class ModelScopes:
         layers = []
         for path, module in experts.items():
             # The enclosing MoE block pairs its routing module with the expert executor; executor top_k is optional.
-            router, = [child for child in modules[path.rpartition(".")[0]].children() if isinstance(child, TopK)]
-            layers.append({
-                "layer": module.layer_id, "experts": module._num_global_routed, "top_k": router.topk_config.top_k,
-            })
+            (router,) = [child for child in modules[path.rpartition(".")[0]].children() if isinstance(child, TopK)]
+            layers.append(
+                {
+                    "layer": module.layer_id,
+                    "experts": module._num_global_routed,
+                    "top_k": router.topk_config.top_k,
+                }
+            )
 
         return experts, layers
 
@@ -126,8 +150,9 @@ class ModelScopes:
 
         for path, role in self.selected(modules).items():
             module = modules[path]
-            expert_layers = {child.layer_id for child in module.modules()
-                if child in experts} if role == "layer" else set()
+            expert_layers = (
+                {child.layer_id for child in module.modules() if child in experts} if role == "layer" else set()
+            )
 
             if len(expert_layers) > 1:
                 raise ValueError("decoder scope contains multiple expert layers with independent routes")
@@ -144,9 +169,13 @@ class ModelScopes:
             rows = communicator.observe(self.observation)
 
         self.bindings[path] = ModuleBinding(
-            rows, expert_layer, role, inspect.signature(original),
+            rows,
+            expert_layer,
+            role,
+            inspect.signature(original),
             f"{type(module).__module__}.{type(module).__qualname__}",
-            [name for name, _ in module.named_parameters(recurse=False)], module,
+            [name for name, _ in module.named_parameters(recurse=False)],
+            module,
         )
 
         # Native capability checks inspect forward's signature after instrumentation is installed.
@@ -171,20 +200,31 @@ class ModelScopes:
             if self.observation.active and self.observation.selected and self.observation.capture.current.get():
                 return callback(original, *args, **kwargs)
             return original(*args, **kwargs)
+
         return invoke
 
     def leaf(
-        self, step: primitives.PrimitiveStep, original: Callable[..., Any], *args: Any, **kwargs: Any,
+        self,
+        step: primitives.PrimitiveStep,
+        original: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         role = step["primitive"]
         with self.observation.call(
-            role, original, device=True, device_only=role in self.device_only_primitives, primitives=[step],
+            role,
+            original,
+            device=True,
+            device_only=role in self.device_only_primitives,
+            primitives=[step],
         ):
             return original(*args, **kwargs)
 
     @staticmethod
     def gemm_layout(
-        weight: "torch.Tensor", tensor: "torch.Tensor", dtype_bytes: Mapping[str, int],
+        weight: "torch.Tensor",
+        tensor: "torch.Tensor",
+        dtype_bytes: Mapping[str, int],
     ) -> tuple[str, str] | None:
         import torch_npu
 
@@ -196,9 +236,11 @@ class ModelScopes:
 
     @staticmethod
     def logits_supported(original: Callable[..., Any], lm_head: Any) -> bool:
-        return (getattr(lm_head, "weight", None) is not None
-                and not original.__self__.use_fp32_lm_head
-                and not hasattr(lm_head, "apply_lora"))
+        return (
+            getattr(lm_head, "weight", None) is not None
+            and not original.__self__.use_fp32_lm_head
+            and not hasattr(lm_head, "apply_lora")
+        )
 
     @staticmethod
     def attention_layer_supported(layer: Any) -> bool:
@@ -218,29 +260,42 @@ class ModelScopes:
         return cls.attention_layer_supported(layer) and cls.attention_call_supported(backend, kwargs)
 
     def gemm(
-        self, weight: "torch.Tensor", tensor: "torch.Tensor", rows: ShapeRule | None,
+        self,
+        weight: "torch.Tensor",
+        tensor: "torch.Tensor",
+        rows: ShapeRule | None,
     ) -> primitives.PrimitiveStep | None:
         if rows is None or (resolved := self.gemm_layout(weight, tensor, self.dtype_bytes)) is None:
             return None
         dtype, layout = resolved
         return primitives.dense_gemm(dtype, layout, *weight.shape, rows)
 
-    def linear(self, original: Callable[..., Any], method: Any, layer: Any, x: "torch.Tensor",
-               bias: "torch.Tensor | None" = None) -> Any:
+    def linear(
+        self,
+        original: Callable[..., Any],
+        method: Any,
+        layer: Any,
+        x: "torch.Tensor",
+        bias: "torch.Tensor | None" = None,
+    ) -> Any:
         step = self.gemm(layer.weight, x, self.observation.symbolic_dim(x))
         if step is None:
             return original(method, layer, x, bias)
         return self.leaf(step, original, method, layer, x, bias)
 
-    def logits(self, original: Callable[..., Any], hidden_states: "torch.Tensor", lm_head: Any,
-               *args: Any, **kwargs: Any) -> Any:
+    def logits(
+        self, original: Callable[..., Any], hidden_states: "torch.Tensor", lm_head: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         owner = self.observation
         if not owner.active or not owner.selected:
             return original(hidden_states, lm_head, *args, **kwargs)
 
         parameters = owner.capture.scopes[owner.capture.current.get()]["parameters"]
-        rows = ("model_members" if hidden_states.shape[0] == parameters["model_members"]
-                else owner.symbolic_dim(hidden_states))
+        rows = (
+            "model_members"
+            if hidden_states.shape[0] == parameters["model_members"]
+            else owner.symbolic_dim(hidden_states)
+        )
         step = self.gemm(lm_head.weight, hidden_states, rows) if self.logits_supported(original, lm_head) else None
         if step is None:
             result = original(hidden_states, lm_head, *args, **kwargs)
@@ -252,8 +307,14 @@ class ModelScopes:
                 owner.tensors.declare_shape(result, [rows, result.shape[1]])
         return result
 
-    def norm(self, original: Callable[..., Any], module: Any, x: "torch.Tensor",
-             residual: "torch.Tensor | None" = None, post_residual_addition: "torch.Tensor | None" = None) -> Any:
+    def norm(
+        self,
+        original: Callable[..., Any],
+        module: Any,
+        x: "torch.Tensor",
+        residual: "torch.Tensor | None" = None,
+        post_residual_addition: "torch.Tensor | None" = None,
+    ) -> Any:
         dtype = str(x.dtype).removeprefix("torch.")
         if post_residual_addition is not None or dtype not in self.dtype_bytes:
             return original(module, x, residual, post_residual_addition)
@@ -279,20 +340,37 @@ class ModelScopes:
         step = primitives.swiglu(dtype, x.shape[-1] // 2, rows)
         return self.leaf(step, original, module, x)
 
-    def rotary(self, original: Callable[..., Any], module: Any, positions: "torch.Tensor",
-               query: "torch.Tensor", key: "torch.Tensor", *args: Any, **kwargs: Any) -> Any:
+    def rotary(
+        self,
+        original: Callable[..., Any],
+        module: Any,
+        positions: "torch.Tensor",
+        query: "torch.Tensor",
+        key: "torch.Tensor",
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         dtype = str(query.dtype).removeprefix("torch.")
         rows = self.observation.symbolic_dim(query)
         if rows is None or dtype not in self.dtype_bytes:
             return original(module, positions, query, key, *args, **kwargs)
         head = module.head_size
-        step = primitives.rope(dtype, "separate", prod(query.shape[1:]) // head, prod(key.shape[1:]) // head,
-                               head, rows)
+        step = primitives.rope(
+            dtype, "separate", prod(query.shape[1:]) // head, prod(key.shape[1:]) // head, head, rows
+        )
         return self.leaf(step, original, module, positions, query, key, *args, **kwargs)
 
     def fused_rope(
-        self, original: Callable[..., Any], qkv: "torch.Tensor", sin: "torch.Tensor", cos: "torch.Tensor",
-        q_size: int, kv_size: int, head_dim: int, *args: Any, **kwargs: Any,
+        self,
+        original: Callable[..., Any],
+        qkv: "torch.Tensor",
+        sin: "torch.Tensor",
+        cos: "torch.Tensor",
+        q_size: int,
+        kv_size: int,
+        head_dim: int,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         dtype = str(qkv.dtype).removeprefix("torch.")
         rows = self.observation.symbolic_dim(qkv)
@@ -316,11 +394,22 @@ class ModelScopes:
                 return None
 
     def kv_write(
-        self, original: Callable[..., Any], pool: Any, layer: Any, loc_info: Any,
-        cache_k: "torch.Tensor", cache_v: "torch.Tensor", *args: Any, **kwargs: Any,
+        self,
+        original: Callable[..., Any],
+        pool: Any,
+        layer: Any,
+        loc_info: Any,
+        cache_k: "torch.Tensor",
+        cache_v: "torch.Tensor",
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
-        if (self.attention is None or self.phase() is None
-                or cache_k.dtype != pool.dtype or pool.store_dtype != pool.dtype):
+        if (
+            self.attention is None
+            or self.phase() is None
+            or cache_k.dtype != pool.dtype
+            or pool.store_dtype != pool.dtype
+        ):
             return original(pool, layer, loc_info, cache_k, cache_v, *args, **kwargs)
         _, cache = self.attention
         rows = self.observation.symbolic_dim(cache_k)
@@ -331,7 +420,11 @@ class ModelScopes:
         return self.leaf(step, original, pool, layer, loc_info, cache_k, cache_v, *args, **kwargs)
 
     def attention_kernel(
-        self, backend: primitives.AttentionBackend, original: Callable[..., Any], *args: Any, **kwargs: Any,
+        self,
+        backend: primitives.AttentionBackend,
+        original: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         phase = self.phase()
         if self.attention is None or phase is None:
@@ -340,8 +433,13 @@ class ModelScopes:
         if not self.attention_supported(layer, backend, kwargs):
             return original(*args, **kwargs)
         step = primitives.paged_attention(
-            cache.layout.dtype.removeprefix("torch."), phase, backend, cache.page_size,
-            layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim,
+            cache.layout.dtype.removeprefix("torch."),
+            phase,
+            backend,
+            cache.page_size,
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.head_dim,
         )
         return self.leaf(step, original, *args, **kwargs)
 
@@ -350,12 +448,14 @@ class ModelScopes:
         if weight is None or str(weight.dtype).removeprefix("torch.") not in self.dtype_bytes:
             return original(*args, **kwargs)
         rows = "model_tokens"
-        shard = module.shard_indices
-        position = ("first" if shard.org_vocab_start_index == 0 else
-                    "last" if shard.org_vocab_end_index >= module.org_vocab_size else "middle")
-        step = primitives.embedding(weight.shape[1] * weight.element_size(), rows,
-                                    ["min", rows, weight.shape[0]], "tp1" if module.tp_size == 1 else "tp_local",
-                                    position)
+        position = vocab_shard_position(module)
+        step = primitives.embedding(
+            weight.shape[1] * weight.element_size(),
+            rows,
+            ["min", rows, weight.shape[0]],
+            "tp1" if module.tp_size == 1 else "tp_local",
+            position,
+        )
         owner = self.observation
         if module.tp_size == 1:
             owner.capture.scopes[owner.capture.current.get()]["primitives"] = [step]
@@ -388,8 +488,9 @@ class ModelScopes:
         axis = "model_members" if output and ".next_token_" in name else "model_tokens"
         if not output and name.startswith("argument.pp_proxy_tensors."):
             axis = self.proxy_rows
-        if spec.role == "layer" and (output
-            or name.split(".", 2)[1] in {"hidden_states", "residual", "post_residual_addition"}):
+        if spec.role == "layer" and (
+            output or name.split(".", 2)[1] in {"hidden_states", "residual", "post_residual_addition"}
+        ):
             axis = spec.rows["output" if output else "input"]
 
         shape[0] = axis
@@ -434,16 +535,22 @@ class ModelScopes:
         scope = {}
         if spec.role == "embedding":
             tokens = arguments["input_"]
-            scope = {"parameters": {"model_tokens": int(tokens.shape[0])},
-                     "arguments": {"model_tokens": "model_tokens"} if owner.capture.current.get() else {}}
+            scope = {
+                "parameters": {"model_tokens": int(tokens.shape[0])},
+                "arguments": {"model_tokens": "model_tokens"} if owner.capture.current.get() else {},
+            }
         elif spec.role == "layer" and owner.routing is not None:
             enclosing = owner.capture.scopes[owner.capture.current.get()]
             parameters, relations = owner.routing.geometry.scope(enclosing, spec.expert_layer)
             scope = {"parameters": parameters, "arguments": relations, "constants": enclosing["constants"]}
 
         with owner.capture.call(
-            spec.role, path, spec.implementation,
-            bindings={"weights": spec.weights}, device=True, **scope,
+            spec.role,
+            path,
+            spec.implementation,
+            bindings={"weights": spec.weights},
+            device=True,
+            **scope,
         ) as call:
             self.ports(call, spec, "input", inputs, cache)
             if cache is not None:
@@ -462,7 +569,11 @@ class ModelScopes:
             return result
 
     def ports(
-        self, call: CapturedCall, spec: ModuleBinding, direction: str, tensors: Iterable[tuple[str, "torch.Tensor"]],
+        self,
+        call: CapturedCall,
+        spec: ModuleBinding,
+        direction: str,
+        tensors: Iterable[tuple[str, "torch.Tensor"]],
         cache: AttentionCachePorts | None,
     ) -> None:
         if cache is not None:

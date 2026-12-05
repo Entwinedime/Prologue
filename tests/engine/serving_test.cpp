@@ -150,6 +150,62 @@ void measured_timing_and_transport() {
         { 1, 2 }
     };
     expect_throw([&] { return worker.bind(transport, "worker", work); }, "communication");
+
+    sglang::WorkerPlacement ep_placement{ 0, {}, {}, {}, { { "tp", sglang::WorkerPlacement::Group{ "collective/tp", "tp", { 0, 1 } } } } };
+    sglang::WorkerBindings ep_worker(library, ep_placement);
+    ActionRuntimeInputs ep_work;
+    ep_work.expert_traffic.emplace("ep_rows",
+                                   PeerRows{
+                                       { 16,  4 },
+                                       { 16, 12 }
+    });
+
+    TemplateFrame child_a2a;
+    child_a2a.bindings = read_scope_bindings(Json{
+        {     "collective_group",                          "tp" },
+        { "local_implementation", { { "backend", "hccl_a2a" } } }
+    });
+    child_a2a.communication = CommunicationGroup{
+        "collective/tp", "all_to_all_single", { 0, 1 },
+          { 0, 1 },
+          0, 0
+    };
+
+    TemplateFrame dispatch_frame;
+    dispatch_frame.bindings = read_scope_bindings(Json{
+        {     "collective_group",                        "tp" },
+        { "local_implementation", { { "backend", "deepep" } } },
+        {       "required_peers",                   "ep_rows" }
+    });
+    dispatch_frame.communication = CommunicationGroup{
+        "collective/tp", "dispatch", { 0, 1 },
+          { 0, 1 },
+          0, 0
+    };
+    dispatch_frame.children.push_back(child_a2a);
+
+    ep_worker.bind(dispatch_frame, "serving", ep_work);
+    const auto & dispatch_child_comm = *dispatch_frame.children.front().communication;
+    require(dispatch_child_comm.peer_rows.has_value(), "dispatch propagates peer_rows to hccl_a2a child");
+    require(dispatch_child_comm.peer_rows->send == std::vector<std::int64_t>{ 16, 12 }
+                && dispatch_child_comm.peer_rows->receive == std::vector<std::int64_t>{ 16, 4 },
+            "dispatch child inherits swapped send/receive orientation");
+    require(dispatch_child_comm.required == std::vector<std::int64_t>{ 0, 1 }, "hccl_a2a keeps full group members in required");
+
+    TemplateFrame combine_frame;
+    combine_frame.bindings = dispatch_frame.bindings;
+    combine_frame.communication = CommunicationGroup{
+        "collective/tp", "combine", { 0, 1 },
+          { 0, 1 },
+          0, 0
+    };
+    combine_frame.children.push_back(child_a2a);
+
+    ep_worker.bind(combine_frame, "serving", ep_work);
+    const auto & combine_child_comm = *combine_frame.children.front().communication;
+    require(combine_child_comm.peer_rows.has_value() && combine_child_comm.peer_rows->send == std::vector<std::int64_t>{ 16, 4 }
+                && combine_child_comm.peer_rows->receive == std::vector<std::int64_t>{ 16, 12 },
+            "combine child inherits unswapped send/receive orientation");
 }
 
 class MemoryPeer final : public ControlPeer {

@@ -73,11 +73,12 @@ void WorkerBindings::bind(TemplateFrame & frame, const std::string & instance, c
     }
 }
 
-void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work) const {
+void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & instance, const ActionRuntimeInputs & work, const PeerRows * inherited_rows) const {
     if (const auto site = placement_.sites.find(frame.site); site != placement_.sites.end()) frame.site = site->second;
 
     // Local and remote pools each use their own initialized layer correspondence.
     for (auto & value : frame.state.kv) value.layer = placement_.layers.at(value.pool).at(value.layer);
+    const PeerRows * child_rows = inherited_rows;
     if (frame.communication) {
         auto & communication = *frame.communication;
         communication.rank = placement_.rank;
@@ -102,10 +103,12 @@ void WorkerBindings::bind_worker(TemplateFrame & frame, const std::string & inst
                 // Dispatch and combine traverse the same row split in opposite directions.
                 if (communication.operation == "dispatch") std::swap(rows.send, rows.receive);
                 communication.bind_rows(std::move(rows));
+                child_rows = &*communication.peer_rows;
             }
+            else if (inherited_rows && frame.bindings->collective_backend == CollectiveBackend::HcclAllToAll) { communication.peer_rows = *inherited_rows; }
             communication.validate();
         }
     }
-    for (auto & child : frame.children) bind_worker(child, instance, work);
+    for (auto & child : frame.children) bind_worker(child, instance, work, child_rows);
 }
 } // namespace prologue::sglang
